@@ -8,7 +8,8 @@ Subcommands:
   oracle DIR MICROKIT SDFGEN   capacity.json in DIR agrees with DIR/system.sdf
   delta BASE DIR PROFILE       DIR differs from the production BASE by exactly
                                PROFILE's test affordances
-  ram MACHINE_PY DIR           the testbed's QEMU -m equals the board's RAM
+  ram MACHINE_PY DIR PLATFORM  the board is the SDK's memory, the testbed's
+                               QEMU covers it, and -smp stays within its cores
 """
 
 import importlib.util
@@ -191,17 +192,45 @@ def delta(base_dir: Path, sdf_dir: Path, profile: str) -> None:
     mo = json.loads((sdf_dir / "capacity.json").read_text())
     expect(f"{profile} PD delta", pds, mo["base"]["pds"] - mb["base"]["pds"])
     expect(f"{profile} reserved", mb["reserved"], mo["reserved"])
+    # The manifest names what the SDF delta shows: the crasher or the peer as a
+    # PD, the debug channels, and nomap's missing control pages.
+    affordances = {"restart_debug"} | affordance_pds
+    expect(f"{profile} affordances", sorted(affordances), sorted(mo["affordances"]))
+    expect("production affordances", [], mb["affordances"])
+    expect(f"{profile} control pages", profile != "nomap", mo["control_pages"])
+    expect("production control pages", True, mb["control_pages"])
     print(f"{profile}: production plus exactly its affordances")
 
 
-def ram(machine_py: Path, sdf_dir: Path) -> None:
+# QEMU's virt machine places its RAM here, whatever -m says.
+QEMU_VIRT_RAM_BASE = 0x4000_0000
+
+
+def ram(machine_py: Path, sdf_dir: Path, platform_gen: Path) -> None:
+    manifest = json.loads((sdf_dir / "capacity.json").read_text())
+    board = manifest["board"]
+    ram_base, ram_end = board["ram_base"], board["ram_base"] + board["ram_size"]
+
+    # The board's memory is the SDK's, as the Microkit tool's boot emulation reads it.
+    memory = json.loads(platform_gen.read_text())["memory"]
+    sdk = [(region["start"], region["end"]) for region in memory]
+    expect("board memory", sdk, [(ram_base, ram_end)])
+
     text = machine_py.read_text()
     found = re.findall(r'"-m",\s*"size=([0-9]+)G"', text)
     if len(found) != 1:
         fail(f"{machine_py}: expected one -m size=<n>G, found {found}")
-    manifest = json.loads((sdf_dir / "capacity.json").read_text())
-    expect("QEMU -m bytes", int(found[0]) << 30, manifest["board"]["ram_size"])
-    print("QEMU -m matches the board's RAM")
+    qemu_end = QEMU_VIRT_RAM_BASE + (int(found[0]) << 30)
+    if ram_base < QEMU_VIRT_RAM_BASE or ram_end > qemu_end:
+        fail(
+            f"QEMU RAM [{QEMU_VIRT_RAM_BASE:#x}, {qemu_end:#x}) does not cover "
+            f"the board's [{ram_base:#x}, {ram_end:#x})"
+        )
+    for smp in re.findall(r'"-smp",\s*"([^"]+)"', text):
+        cpus = int(smp.split(",")[0].removeprefix("cpus="))
+        if cpus > board["cores"]:
+            fail(f"QEMU -smp {smp} exceeds the board's {board['cores']} core(s)")
+    print("QEMU RAM covers the SDK's memory, with no more CPUs than the board")
 
 
 def main() -> None:
@@ -211,7 +240,7 @@ def main() -> None:
     elif command == "delta":
         delta(Path(args[0]), Path(args[1]), args[2])
     elif command == "ram":
-        ram(Path(args[0]), Path(args[1]))
+        ram(Path(args[0]), Path(args[1]), Path(args[2]))
     else:
         fail(f"unknown subcommand {command}")
 

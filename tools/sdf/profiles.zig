@@ -7,15 +7,16 @@
 //! debug channels without the control pages).
 //!
 //! The board, the policy and the versions below are the inputs capacity.zig
-//! checks against. The policy's two declared figures come from the test
-//! image's report.txt and are replaced per image by the image gate:
-//! - pd_kernel_bytes, 128 KiB: the report lists 14 TCBs (13 PDs plus the
-//!   monitor), 27 CNodes 16 KiB apart, 116 page tables of 4 KiB, 14
-//!   scheduling contexts, 14 replies, 13 notifications, 3 endpoints and 14
-//!   IPC buffers, about 0.95 MiB against 14 x 128 KiB = 1.75 MiB
-//! - kernel_image_reserve, 128 MiB: the image is 41.7 MiB (loader, kernel,
-//!   capDL initialiser, spec and every ELF) and the ELF segments load into
-//!   9043 frames of 4 KiB (35.3 MiB), about 77 MiB together
+//! checks against. The policy's two declared figures are upper bounds that
+//! nix/check-image.py holds every assembled image to, measuring its
+//! report.txt with the SDK's object sizes:
+//! - pd_kernel_bytes, 128 KiB: the test image's kernel objects (TCBs, CNodes
+//!   of 512 and 64 slots, VSpaces, page tables, scheduling contexts, replies,
+//!   notifications, endpoints) plus IPC buffers and the monitor's stack take
+//!   0.86 MiB against 13 x 128 KiB = 1.63 MiB
+//! - kernel_image_reserve, 128 MiB: the image file (loader, kernel, capDL
+//!   initialiser, spec and every ELF) plus the frames the ELF segments load
+//!   into take 75 MiB in the largest image
 //!
 //! Laws (in this file), each killed by the planted defect beside it:
 //! - P1 parse(["--profile", name(p)]) is p for every profile, and every other
@@ -23,6 +24,10 @@
 //! - P2 a spec with cpus other than 1 is rejected (cpus = 2 accepted)
 //! - P3 production carries no test affordance and keeps the control pages,
 //!   and every other profile adds at least one (crasher left in production)
+//! - P4 the manifest names exactly the affordances the profile's spec sets
+//!   (write emits a constant list)
+//! - U7 on the shipped board a fixed region below the SDK's memory, in its
+//!   device window, costs no RAM (RAM starting at QEMU's 0x40000000)
 
 const std = @import("std");
 const cap = @import("capacity.zig");
@@ -52,6 +57,30 @@ pub fn spec(p: Profile) Spec {
 }
 
 pub const SpecError = error{ UnsupportedCpuCount, InvalidCombination };
+
+/// The test affordances a profile adds to production, named as Spec's fields.
+/// control_pages is not one: production has them, and nomap removes them.
+pub const affordance_names = [_][]const u8{ "crasher", "restart_debug", "fallback_peer" };
+
+/// The names of p's affordances, from its spec.
+pub fn affordances(comptime p: Profile) []const []const u8 {
+    const names = comptime blk: {
+        const s = spec(p);
+        var list: []const []const u8 = &.{};
+        for (affordance_names) |name| {
+            if (@field(s, name)) list = list ++ .{name};
+        }
+        break :blk list;
+    };
+    return names;
+}
+
+/// affordances for a profile known only at run time.
+pub fn affordancesOf(p: Profile) []const []const u8 {
+    return switch (p) {
+        inline else => |q| affordances(q),
+    };
+}
 
 /// The generator emits a one-core image only. SMP enters with its own profile.
 pub fn validate(s: Spec) SpecError!void {
@@ -84,12 +113,16 @@ pub fn parse(args: []const []const u8) error{Usage}!Args {
 pub const microkit_version = "2.3.0";
 pub const sdfgen_version = "0.35.0";
 
-/// qemu_virt_aarch64 in the SDK's debug configuration. RAM is a kernel
-/// build-time constant of the board, not QEMU's -m.
+/// qemu_virt_aarch64 in the SDK's debug configuration. The memory is what the
+/// SDK's board/qemu_virt_aarch64/debug/platform_gen.json gives the kernel,
+/// which the Microkit tool's boot emulation also reads: [0x60000000,
+/// 0xc0000000). QEMU's -m 2G starts at 0x40000000, and the SDK treats the 512
+/// MiB below 0x60000000 as device memory. check-capacity-manifest holds these
+/// numbers to that file.
 pub const board: cap.Board = .{
     .name = "qemu_virt_aarch64",
-    .ram_base = 0x4000_0000,
-    .ram_size = 0x8000_0000,
+    .ram_base = 0x6000_0000,
+    .ram_size = 0x6000_0000,
     .paddr_top = 0xa000_0000,
     .cores = 1,
 };
@@ -224,4 +257,61 @@ test "tiers carve the pool from the worker classes" {
     var total: cap.Usage = .zero;
     for (t) |tier| total = try total.add(tier.usage);
     try std.testing.expectEqual(25, total.pds);
+}
+
+test "P4 the manifest names exactly the profile's affordances" {
+    const pds = [_]cap.Pd{
+        .{ .name = "root" },
+        .{ .name = "beam_server", .parent = "root", .child_id = @enumFromInt(5) },
+    };
+    const mrs = [_]cap.Mr{.{ .name = "heap", .size = 0x1000 }};
+    const t: cap.Topology = .{ .pds = &pds, .mrs = &mrs, .maps = &.{}, .channels = &.{}, .irqs = &.{} };
+    const in: cap.Input = .{ .root = "root", .board = board, .policy = policy, .cpus = 1, .tiers = &.{}, .reservations = &.{} };
+    var d: cap.Diagnostic = .{};
+    const m = try cap.check(t, in, &d);
+    inline for (@typeInfo(Profile).@"enum".fields) |field| {
+        const p: Profile = @enumFromInt(field.value);
+        const s = spec(p);
+        var buf: [16 * 1024]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try cap.write(&m, t, in, .{
+            .profile = @tagName(p),
+            .microkit = microkit_version,
+            .sdfgen = sdfgen_version,
+            .affordances = affordancesOf(p),
+            .control_pages = s.control_pages,
+        }, &w);
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, w.buffered(), .{});
+        defer parsed.deinit();
+        const listed = parsed.value.object.get("affordances").?.array.items;
+        var count: usize = 0;
+        inline for (affordance_names) |name| {
+            var found = false;
+            for (listed) |item| {
+                if (std.mem.eql(u8, item.string, name)) found = true;
+            }
+            try std.testing.expectEqual(@field(s, name), found);
+            count += @intFromBool(@field(s, name));
+        }
+        try std.testing.expectEqual(count, listed.len);
+        try std.testing.expectEqual(s.control_pages, parsed.value.object.get("control_pages").?.bool);
+    }
+}
+
+test "U7 a fixed region in the SDK's device window costs no RAM" {
+    const pds = [_]cap.Pd{
+        .{ .name = "root" },
+        .{ .name = "beam_server", .parent = "root", .child_id = @enumFromInt(5) },
+    };
+    const in: cap.Input = .{ .root = "root", .board = board, .policy = policy, .cpus = 1, .tiers = &.{}, .reservations = &.{} };
+    const plain = [_]cap.Mr{.{ .name = "heap", .size = 0x1000 }};
+    const windowed = plain ++ [_]cap.Mr{.{ .name = "window", .size = 0x1000, .paddr = 0x5000_0000 }};
+    var d: cap.Diagnostic = .{};
+    const before = try cap.check(.{ .pds = &pds, .mrs = &plain, .maps = &.{}, .channels = &.{}, .irqs = &.{} }, in, &d);
+    const after = try cap.check(.{ .pds = &pds, .mrs = &windowed, .maps = &.{}, .channels = &.{}, .irqs = &.{} }, in, &d);
+    try std.testing.expectEqual(before.mr_bytes, after.mr_bytes);
+    try std.testing.expectEqual(before.mmio_bytes + 0x1000, after.mmio_bytes);
+    // The kernel's memory starts where the SDK says, not where QEMU's RAM does.
+    try std.testing.expectEqual(0x6000_0000, board.ram_base);
+    try std.testing.expectEqual(0xc000_0000, board.ram_base + board.ram_size);
 }

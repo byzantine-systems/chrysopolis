@@ -361,7 +361,7 @@
       "every profile's capacity.json agrees with an independent parse of its system.sdf",
       "a second generation in another directory, time zone, locale and umask is byte-identical",
       "each test profile is production plus exactly its affordances",
-      "the testbed's QEMU RAM equals the board's RAM",
+      "the board's memory is the SDK's platform_gen.json memory, the testbed's QEMU RAM covers it, and QEMU has no more CPUs than the board",
       "old flags, an unknown profile, memory overflow and a reserved-id collision are refused for their own reasons"
     ]
   },

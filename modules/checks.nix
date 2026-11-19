@@ -636,9 +636,9 @@
         # independent parse (nix/check-capacity-manifest.py over the
         # phase-zero parser). Also: a second generation from another directory,
         # time zone, locale and umask is byte-identical, each test profile is
-        # production plus exactly its affordances, the testbed's QEMU RAM
-        # equals the board's, and each rejection fires for its own reason after
-        # a passing control.
+        # production plus exactly its affordances, the board is the SDK's
+        # memory and the testbed's QEMU covers it with one CPU, and each
+        # rejection fires for its own reason after a passing control.
         check-capacity-manifest =
           let
             profiles = {
@@ -653,6 +653,7 @@
                 ${config.packages.lionsos-src}/dep/sddf \
                 ${out} --profile ${profile}
             '';
+            platformGen = "${chryso.boardDir}/platform_gen.json";
             # Run from the build directory, beside the phase-zero parser it imports.
             oracle = "${pkgs.python3}/bin/python ./check-capacity-manifest.py";
             # Runs a command that must fail with the given status and message.
@@ -698,10 +699,11 @@
                   "nomap"
                 ]
             )}
-            ${oracle} ram ${../tools/testbed/src/chryso_testbed/machine.py} ${config.packages.sdf}
+            ${oracle} ram ${../tools/testbed/src/chryso_testbed/machine.py} ${config.packages.sdf} ${platformGen}
 
             # The oracle can fail: one page more in a copy of the manifest,
-            # production read as a test profile, and a smaller QEMU.
+            # production read as a test profile, a smaller QEMU, a second CPU,
+            # and the SDK's memory moved.
             cp -r ${config.packages.sdf} drift
             chmod -R u+w drift
             ${pkgs.python3}/bin/python - <<'EOF'
@@ -716,7 +718,17 @@
             }
             ${mustFail 1 "added PDs" "${oracle} delta ${config.packages.sdf} ${config.packages.sdf} restart"}
             sed 's/size=2G/size=1G/' ${../tools/testbed/src/chryso_testbed/machine.py} > machine.py
-            ${mustFail 1 "QEMU -m bytes" "${oracle} ram machine.py ${config.packages.sdf}"}
+            ${mustFail 1 "does not cover" "${oracle} ram machine.py ${config.packages.sdf} ${platformGen}"}
+            sed 's/"-m", "size=2G",/"-m", "size=2G", "-smp", "2",/' \
+              ${../tools/testbed/src/chryso_testbed/machine.py} > machine-smp.py
+            grep -q '"-smp", "2"' machine-smp.py
+            ${mustFail 1 "exceeds the board"
+              "${oracle} ram machine-smp.py ${config.packages.sdf} ${platformGen}"
+            }
+            sed 's/"start": 1610612736/"start": 1073741824/' ${platformGen} > platform_gen.json
+            ${mustFail 1 "board memory"
+              "${oracle} ram ${../tools/testbed/src/chryso_testbed/machine.py} ${config.packages.sdf} platform_gen.json"
+            }
 
             # The generator refuses: an old flag, an unknown profile, and the
             # two planted capacity violations.

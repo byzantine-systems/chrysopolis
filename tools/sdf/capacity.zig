@@ -416,6 +416,9 @@ pub const Meta = struct {
     profile: []const u8,
     microkit: []const u8,
     sdfgen: []const u8,
+    /// The test affordances the profile adds, by name.
+    affordances: []const []const u8,
+    control_pages: bool,
 };
 
 fn lessByName(comptime T: type) fn ([]const T, u16, u16) bool {
@@ -462,6 +465,12 @@ pub fn write(m: *const Manifest, t: Topology, in: Input, meta: Meta, w: *std.Io.
     try s.write(meta.sdfgen);
     try s.objectField("cpus");
     try s.write(in.cpus);
+    try s.objectField("affordances");
+    try s.beginArray();
+    for (meta.affordances) |name| try s.write(name);
+    try s.endArray();
+    try s.objectField("control_pages");
+    try s.write(meta.control_pages);
 
     try s.objectField("board");
     try s.beginObject();

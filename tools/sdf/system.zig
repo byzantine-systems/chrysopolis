@@ -210,6 +210,8 @@ pub fn main() !void {
         .profile = @tagName(args.profile),
         .microkit = profiles.microkit_version,
         .sdfgen = profiles.sdfgen_version,
+        .affordances = profiles.affordancesOf(args.profile),
+        .control_pages = spec.control_pages,
     }, &json.writer);
 
     var out = try std.fs.cwd().openDir(args.out, .{});

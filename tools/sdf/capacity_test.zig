@@ -154,7 +154,7 @@ fn expectRule(rule: cap.Rule, t: cap.Topology, in: cap.Input) !void {
 fn manifestBytes(t: cap.Topology, in: cap.Input, buf: []u8) ![]const u8 {
     const m = try accept(t, in);
     var w: std.Io.Writer = .fixed(buf);
-    try cap.write(&m, t, in, .{ .profile = "test", .microkit = "2.3.0", .sdfgen = "0.35.0" }, &w);
+    try cap.write(&m, t, in, .{ .profile = "test", .microkit = "2.3.0", .sdfgen = "0.35.0", .affordances = &.{}, .control_pages = true }, &w);
     return w.buffered();
 }
 
