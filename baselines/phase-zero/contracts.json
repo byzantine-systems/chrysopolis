@@ -111,6 +111,15 @@
       "guest Erlang probes compile with warnings as errors"
     ]
   },
+  "tools-sdf-test": {
+    "kind": "host-test",
+    "protects": [
+      "capacity usage is a commutative monoid that fails on overflow, and fitting is downward closed",
+      "memory counts each region once at whole pages, MMIO is free, fixed RAM regions are contained and disjoint",
+      "ids, reserved blocks, the PD and child limits, budgets and the headroom are enforced at their edges",
+      "gen-sdf accepts exactly one named profile, one CPU, and production carries no test affordance"
+    ]
+  },
   "trace-absent": {
     "kind": "generated-artifact",
     "protects": [
@@ -344,6 +353,16 @@
     ],
     "forbidden_markers": [
       "unexpected PD fault"
+    ]
+  },
+  "check-capacity-manifest": {
+    "kind": "generated-artifact",
+    "protects": [
+      "every profile's capacity.json agrees with an independent parse of its system.sdf",
+      "a second generation in another directory, time zone, locale and umask is byte-identical",
+      "each test profile is production plus exactly its affordances",
+      "the testbed's QEMU RAM equals the board's RAM",
+      "old flags, an unknown profile, memory overflow and a reserved-id collision are refused for their own reasons"
     ]
   },
   "check-contracts": {

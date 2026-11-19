@@ -615,6 +615,129 @@
         # The trace is built and linked here so its hooks cannot rot, and
         # shipped ELFs must carry none of its storage. The traced ELF is the
         # control that proves the symbol test can see it.
+        # The capacity and profile laws (tools/sdf/capacity_test.zig and
+        # profiles.zig), in Debug and ReleaseSafe. The pure core imports
+        # nothing but std, so plain `zig test` runs it with no dependency cache.
+        tools-sdf-test =
+          pkgs.runCommand "chrysopolis-tools-sdf-test" { nativeBuildInputs = [ chryso.zig ]; }
+            ''
+              export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache" ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local"
+              cp -r ${../tools/sdf}/. sdf
+              chmod -R u+w sdf
+              cd sdf
+              for mode in Debug ReleaseSafe; do
+                zig test -O"$mode" capacity_test.zig
+                zig test -O"$mode" profiles.zig
+              done
+              touch $out
+            '';
+
+        # Every profile's capacity.json against the SDF it describes, by an
+        # independent parse (nix/check-capacity-manifest.py over the
+        # phase-zero parser). Also: a second generation from another directory,
+        # time zone, locale and umask is byte-identical, each test profile is
+        # production plus exactly its affordances, the testbed's QEMU RAM
+        # equals the board's, and each rejection fires for its own reason after
+        # a passing control.
+        check-capacity-manifest =
+          let
+            profiles = {
+              production = config.packages.sdf;
+              restart = config.packages.sdf-restart;
+              fallback = config.packages.sdf-fallback;
+              nomap = config.packages.sdf-nomap;
+            };
+            genSdf = tool: out: profile: ''
+              ${tool}/bin/gen-sdf \
+                ${config.packages.lions-stack}/${chryso.microkitBoard}.dtb \
+                ${config.packages.lionsos-src}/dep/sddf \
+                ${out} --profile ${profile}
+            '';
+            # Run from the build directory, beside the phase-zero parser it imports.
+            oracle = "${pkgs.python3}/bin/python ./check-capacity-manifest.py";
+            # Runs a command that must fail with the given status and message.
+            mustFail = status: message: command: ''
+              set +e
+              {
+                ${command}
+              } 2> err.txt
+              got=$?
+              set -e
+              cat err.txt
+              if [ "$got" != ${toString status} ] || ! grep -q -- ${pkgs.lib.escapeShellArg message} err.txt; then
+                echo "expected exit ${toString status} with '${message}', got $got" >&2
+                exit 1
+              fi
+            '';
+          in
+          pkgs.runCommand "chrysopolis-check-capacity-manifest" { } ''
+            set -euo pipefail
+            cp ${../nix/capture-phase-zero-baseline.py} capture-phase-zero-baseline.py
+            cp ${../nix/check-capacity-manifest.py} check-capacity-manifest.py
+            ${pkgs.lib.concatStrings (
+              pkgs.lib.mapAttrsToList (profile: sdf: ''
+                ${oracle} oracle ${sdf} ${chryso.microkitVersion} ${pkgs.lib.fileContents ../tools/sdf/VERSION}
+                mkdir -p "$TMPDIR/again/${profile}" "$TMPDIR/elsewhere"
+                (
+                  cd "$TMPDIR/elsewhere"
+                  umask 077
+                  export TZ=Pacific/Kiritimati LC_ALL=C.UTF-8
+                  ${genSdf config.packages.sdf-tool "$TMPDIR/again/${profile}" profile}
+                )
+                ${sameTree sdf "$TMPDIR/again/${profile}"}
+              '') profiles
+            )}
+            ${pkgs.lib.concatStrings (
+              map
+                (profile: ''
+                  ${oracle} delta ${config.packages.sdf} ${profiles.${profile}} ${profile}
+                '')
+                [
+                  "restart"
+                  "fallback"
+                  "nomap"
+                ]
+            )}
+            ${oracle} ram ${../tools/testbed/src/chryso_testbed/machine.py} ${config.packages.sdf}
+
+            # The oracle can fail: one page more in a copy of the manifest,
+            # production read as a test profile, and a smaller QEMU.
+            cp -r ${config.packages.sdf} drift
+            chmod -R u+w drift
+            ${pkgs.python3}/bin/python - <<'EOF'
+            import json, pathlib
+            p = pathlib.Path("drift/capacity.json")
+            m = json.loads(p.read_text())
+            m["memory"]["mr_bytes"] += 4096
+            p.write_text(json.dumps(m))
+            EOF
+            ${mustFail 1 "RAM region bytes"
+              "${oracle} oracle drift ${chryso.microkitVersion} ${pkgs.lib.fileContents ../tools/sdf/VERSION}"
+            }
+            ${mustFail 1 "added PDs" "${oracle} delta ${config.packages.sdf} ${config.packages.sdf} restart"}
+            sed 's/size=2G/size=1G/' ${../tools/testbed/src/chryso_testbed/machine.py} > machine.py
+            ${mustFail 1 "QEMU -m bytes" "${oracle} ram machine.py ${config.packages.sdf}"}
+
+            # The generator refuses: an old flag, an unknown profile, and the
+            # two planted capacity violations.
+            mkdir -p refused
+            ${mustFail 2 "usage: gen-sdf"
+              "${config.packages.sdf-tool}/bin/gen-sdf ${config.packages.lions-stack}/${chryso.microkitBoard}.dtb ${config.packages.lionsos-src}/dep/sddf refused --with-crasher"
+            }
+            ${mustFail 2 "usage: gen-sdf" (genSdf config.packages.sdf-tool "refused" "smp")}
+            ${mustFail 1 "capacity rule memory_overflow" (
+              genSdf config.packages.sdf-tool-capacity-overflow "refused" "production"
+            )}
+            ${mustFail 1 "capacity rule reserved_id at pool channels" (
+              genSdf config.packages.sdf-tool-capacity-collision "refused" "production"
+            )}
+            if [ -e refused/system.sdf ] || [ -e refused/capacity.json ]; then
+              echo "a refused run wrote system.sdf or capacity.json" >&2
+              exit 1
+            fi
+            touch $out
+          '';
+
         trace-build = config.packages.trace-image;
         trace-absent = pkgs.runCommand "chrysopolis-trace-absent" { } ''
           nm=${chryso.llvm.libllvm}/bin/llvm-nm

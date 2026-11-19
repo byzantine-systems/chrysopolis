@@ -80,6 +80,15 @@
           ${out} \
           --profile ${profile}
       '';
+      mkSdfTestTool =
+        plant:
+        chryso.zigEnv.package {
+          src = sdfToolSource;
+          zigBuildFlags = [
+            "-Doptimize=ReleaseSafe"
+            "-Dcapacity-test=${plant}"
+          ];
+        };
       mkSdf =
         profile:
         pkgs.runCommand sdfNames.${profile} { } ''
@@ -852,6 +861,12 @@
         #               crasher, whose boot-time faults would only add noise to
         #               the latency samples
         #   nomap       the restart channels with Root's control pages unmapped
+        # gen-sdf itself, and two test-only builds whose topology must fail the
+        # capacity check (check-capacity-manifest). The shipped SDFs use the
+        # plain build, which plants nothing.
+        sdf-tool = zigSdfTool;
+        sdf-tool-capacity-overflow = mkSdfTestTool "overflow";
+        sdf-tool-capacity-collision = mkSdfTestTool "collision";
         sdf = mkSdf "production";
         sdf-restart = mkSdf "restart";
         sdf-fallback = mkSdf "fallback";
