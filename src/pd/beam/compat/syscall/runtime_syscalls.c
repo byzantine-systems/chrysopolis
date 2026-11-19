@@ -83,8 +83,13 @@ struct syscall_replacement {
 };
 
 /* Slots libc_init or libc_init_file already claimed. The lifecycle seeds the
- * DRBG right after registration. */
+ * DRBG right after registration. The memory syscalls only observe and chain
+ * to libc's mem.c (runtime_sys_mem.c). */
 static const struct syscall_replacement replaced_syscalls[] = {
+    {SYS_brk, runtime_sys_mem_brk, runtime_sys_mem_brk_chain},
+    {SYS_mmap, runtime_sys_mem_mmap, runtime_sys_mem_mmap_chain},
+    {SYS_munmap, runtime_sys_mem_munmap, runtime_sys_mem_munmap_chain},
+    {SYS_mprotect, runtime_sys_mem_mprotect, runtime_sys_mem_mprotect_chain},
     {SYS_clock_gettime, runtime_sys_clock_gettime,
      runtime_sys_clock_gettime_chain},
     {SYS_getrandom, runtime_sys_getrandom, nullptr},

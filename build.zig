@@ -135,6 +135,7 @@ const beam_include_dirs = [_][]const u8{
     "src/pd/beam/restart",
     "src/pd/beam/security",
     "src/pd/beam/control",
+    "src/pd/beam/memory",
     // The shared status reader behind /dev/chrysostat.
     "src/lib/abi",
 };
@@ -663,10 +664,12 @@ pub fn build(b: *std.Build) void {
             "compat/syscall/runtime_sys_sync.c",
             "compat/syscall/runtime_sys_identity.c",
             "compat/syscall/runtime_sys_devices.c",
+            "compat/syscall/runtime_sys_mem.c",
             "restart/runtime_pd_restart.c",
             "restart/runtime_pd_restart_parse.c",
             "control/runtime_control_dev.c",
             "control/runtime_ctl_device.c",
+            "memory/runtime_mem_stats.c",
             "compat/pthread/runtime_cothread.c",
             "compat/pthread/runtime_stack.c",
             "compat/pthread/runtime_wait.c",

@@ -80,6 +80,12 @@ long runtime_sys_exit(va_list ap);
 long runtime_sys_getrandom(va_list ap);
 long runtime_sys_openat(va_list ap);
 
+/* Memory syscalls, observed and chained to libc's mem.c (runtime_sys_mem.c). */
+long runtime_sys_mem_brk(va_list ap);
+long runtime_sys_mem_mmap(va_list ap);
+long runtime_sys_mem_munmap(va_list ap);
+long runtime_sys_mem_mprotect(va_list ap);
+
 /*
  * Record the handler libc_redefine_syscall displaced so the replacement can
  * chain to it. Called once during registration, before the slot can be
@@ -87,5 +93,9 @@ long runtime_sys_openat(va_list ap);
  */
 void runtime_sys_clock_gettime_chain(muslcsys_syscall_t previous);
 void runtime_sys_openat_chain(muslcsys_syscall_t previous);
+void runtime_sys_mem_brk_chain(muslcsys_syscall_t previous);
+void runtime_sys_mem_mmap_chain(muslcsys_syscall_t previous);
+void runtime_sys_mem_munmap_chain(muslcsys_syscall_t previous);
+void runtime_sys_mem_mprotect_chain(muslcsys_syscall_t previous);
 
 #endif

@@ -1,0 +1,86 @@
+#ifndef CHRYSOPOLIS_RUNTIME_MEM_STATS_H
+#define CHRYSOPOLIS_RUNTIME_MEM_STATS_H 1
+
+#include <chrysopolis/beam_memory.h>
+
+#include <stdbool.h>
+#include <stdint.h>
+
+/*
+ * Counters over the arena's memory syscalls (brk, mmap, munmap, mprotect),
+ * kept to measure churn before deciding whether the arena needs a recycler.
+ * Pure: the caller owns the state and describes each call as an event, with
+ * the result the libc handler returned. Observing never changes that result.
+ * A zero-initialised state is empty.
+ *
+ * A result in [-4095, -1] is a negative errno, as in the Linux syscall ABI,
+ * and the call is refused. Any other value is a result, so an address is
+ * never read as an error by its sign. brk follows Linux and reports failure
+ * by returning the current break: a brk asking for a nonzero break and
+ * getting another one is refused, and brk(0) is a query.
+ *
+ * A MAP_FIXED mmap is relocated when it succeeds at an address other than
+ * the one asked for. The pinned LionsOS mmap ignores the address, so this
+ * counts the requests it did not honour.
+ *
+ * Every counter saturates at UINT64_MAX instead of wrapping. Until it
+ * saturates, seq rises by exactly one per observed event, so a reader
+ * comparing two snapshots knows how many calls happened in between.
+ *
+ * O(1). An event whose call is not a runtime_mem_call leaves the state
+ * unchanged. Unchecked errors: a null state or event.
+ *
+ * runtime_mem_stats_encode writes the generated ArenaStatus record that
+ * /dev/chrysomem serves. Every state encodes to a record its checker
+ * accepts. last_refused_call is none until the first refusal.
+ */
+
+typedef enum : uint8_t {
+  runtime_mem_brk,
+  runtime_mem_mmap,
+  runtime_mem_munmap,
+  runtime_mem_mprotect,
+  runtime_mem_call_count,
+} runtime_mem_call;
+
+typedef struct {
+  runtime_mem_call call;
+  /* MAP_FIXED, for mmap only. */
+  bool fixed;
+  /* The requested break for brk, the hint for mmap, the range start for
+   * munmap and mprotect. */
+  uint64_t addr;
+  uint64_t len;
+  long result;
+} runtime_mem_event;
+
+typedef struct {
+  uint64_t seq;
+  uint64_t calls[runtime_mem_call_count];
+  uint64_t refused;
+  uint64_t fixed;
+  uint64_t fixed_relocated;
+  /* Lengths of successful mmap and munmap calls, as requested. */
+  uint64_t mapped_bytes;
+  uint64_t unmapped_bytes;
+  /* Highest break returned, and lowest address a successful mmap returned
+   * (0 until the first; the arena never starts at 0). */
+  uint64_t brk_high;
+  uint64_t map_low;
+  /* The most recent refused call: its errno (positive, 0 if none, and 0 for
+   * a refused brk, which has no errno), its call and its length. */
+  uint32_t last_refused_errno;
+  runtime_mem_call last_refused_call;
+  uint64_t last_refused_len;
+} runtime_mem_stats;
+
+[[__nodiscard__]] bool runtime_mem_is_errno(long result);
+
+void runtime_mem_stats_observe(runtime_mem_stats *stats,
+                               const runtime_mem_event *event);
+
+void runtime_mem_stats_encode(const runtime_mem_stats *stats,
+                              uint64_t arena_base, uint64_t arena_size,
+                              chryso_arena_status *out);
+
+#endif
