@@ -557,6 +557,8 @@ pub fn build(b: *std.Build) void {
     root_pd.root_module.addCSourceFile(.{ .file = b.path("src/pd/root/restart_plan.c"), .flags = first_party_flags });
     root_pd.root_module.addIncludePath(b.path("src/pd/root"));
     root_pd.root_module.addIncludePath(b.path("src/pd/root/policy"));
+    // exit_cause.h: the BEAM's exit cause, encoded by beam_server and read here.
+    root_pd.root_module.addIncludePath(b.path("src/lib/abi"));
     if (diagnostic) {
         root_pd.root_module.addCSourceFile(.{
             .file = b.path("src/pd/root/policy/header_probe.c"),
@@ -588,6 +590,7 @@ pub fn build(b: *std.Build) void {
         test_root.root_module.addCSourceFile(.{ .file = b.path("src/pd/root/restart_plan.c"), .flags = test_root_flags });
         test_root.root_module.addIncludePath(b.path("src/pd/root"));
         test_root.root_module.addIncludePath(b.path("src/pd/root/policy"));
+        test_root.root_module.addIncludePath(b.path("src/lib/abi"));
         test_root.root_module.addConfigHeader(generated_abi);
         abi_probes.addGenerated(b, test_root.root_module);
         test_root.link_gc_sections = false;
@@ -652,6 +655,7 @@ pub fn build(b: *std.Build) void {
             "io/network/runtime_network.c",
             "payload/runtime_payload.c",
             "payload/runtime_boot_select.c",
+            "payload/runtime_erts_args.c",
             "compat/syscall/runtime_syscalls.c",
             "io/console/runtime_console.c",
             "compat/fd/runtime_fd.c",
@@ -785,6 +789,7 @@ pub fn build(b: *std.Build) void {
         beam_test.root_module.addCSourceFile(.{ .file = b.path("src/pd/test_support/spec_fixture.c"), .flags = first_party_flags });
         beam_test.root_module.addCSourceFile(.{ .file = b.path("src/lib/abi/spec_writer.c"), .flags = first_party_flags });
         beam_test.root_module.addCSourceFile(.{ .file = b.path("src/pd/test_support/command_fixture.c"), .flags = first_party_flags });
+        beam_test.root_module.addCSourceFile(.{ .file = b.path("src/pd/test_support/arena_fixture.c"), .flags = first_party_flags });
         beam_test.root_module.addIncludePath(b.path("src/lib/abi"));
         beam_test.root_module.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/include", .{board_dir}) });
         beam_test.root_module.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/include", .{lions_libc}) });

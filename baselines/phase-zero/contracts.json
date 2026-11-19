@@ -117,6 +117,13 @@
       "shipped beam_server and beam_test ELFs carry no trace storage, checked against a traced control ELF"
     ]
   },
+  "test-only-patches": {
+    "kind": "pure",
+    "protects": [
+      "ERTS flags and the arena zero fixture patch only beam_test.elf images, never a production image",
+      "each measurement arm changes exactly one ERTS flag"
+    ]
+  },
   "trace-build": {
     "kind": "generated-artifact",
     "protects": [

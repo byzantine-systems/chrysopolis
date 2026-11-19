@@ -96,6 +96,7 @@ def permitted_framework(path: str, kind: str) -> bool:
         "src/pd/test_support/status_probe.c",
         "src/pd/test_support/spec_fixture.c",
         "src/pd/test_support/command_fixture.c",
+        "src/pd/test_support/arena_fixture.c",
     ):
         return kind == "kernel"
     if path == "src/pd/smp/smp.c":

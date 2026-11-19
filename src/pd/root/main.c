@@ -61,6 +61,7 @@
  *     logged nor evented, and a token bucket bounds accepted work.
  */
 #include "command.h"
+#include "exit_cause.h"
 #include "restart_plan.h"
 #include "root_policy.h"
 #include "spec.h"
@@ -79,6 +80,9 @@
 
 #include <stddef.h>
 #include <stdint.h>
+
+static_assert(exit_cause_max_offset < BEAM_EXIT_FAULT_SIZE,
+              "every exit cause fits the BEAM's exit fault range");
 
 /* Compile-time fallback child ELF entry point from system_abi.zig. Image
  * assembly replaces it with the actual linked child entry after checking that
@@ -1018,6 +1022,26 @@ seL4_Bool fault(microkit_child raw_child, microkit_msginfo msginfo,
     put_hex(microkit_mr_get(1));
   }
   microkit_dbg_puts("\n");
+
+  /* A VM fault from the BEAM inside its reserved exit range is a requested
+   * restart, and the offset says why (exit_cause.h). Logged on its own line so
+   * the fault line keeps its format. The restart decision below does not use
+   * it, as an OTP supervisor logs an exit reason without branching on it. */
+  if (raw_child == ROOT_CHILD_BEAM && label == seL4_Fault_VMFault &&
+      count >= 2) {
+    const uint64_t addr = microkit_mr_get(1);
+    if (addr >= BEAM_EXIT_FAULT_BASE &&
+        addr - BEAM_EXIT_FAULT_BASE < BEAM_EXIT_FAULT_SIZE) {
+      const exit_cause cause = exit_cause_decode(addr - BEAM_EXIT_FAULT_BASE);
+      microkit_dbg_puts("ROOT|exit|child=");
+      put_dec(raw_child);
+      microkit_dbg_puts("|cause=");
+      microkit_dbg_puts(exit_cause_name(cause.kind));
+      microkit_dbg_puts("|code=");
+      put_dec(cause.code);
+      microkit_dbg_puts("\n");
+    }
+  }
 
   /* A child id the ABI does not declare has no budget slot, and
    * BASE_TCB_CAP + id may not be its TCB (or any TCB), so no capability is

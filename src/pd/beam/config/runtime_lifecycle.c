@@ -36,6 +36,8 @@ extern void root_status_probe(void) __attribute__((weak));
 extern void spec_fixture_run(void) __attribute__((weak));
 /* Also test-image only: drives Root's PPC commands before ERTS starts. */
 extern void command_fixture_run(void) __attribute__((weak));
+/* Also test-image only: probes calloc's zero-fill after libc, before ERTS. */
+extern void arena_fixture_run(void) __attribute__((weak));
 
 /* Leftover ready cothreads resume on the next timer tick. */
 static void drain_cothreads(void) {
@@ -107,6 +109,10 @@ runtime_status_t runtime_lifecycle_start(void) {
   /* lwIP comes last among services. Its callbacks need libc and its periodic
    * work needs both the timer and the Microkit event lifecycle. */
   runtime_network_init(network_enabled);
+  /* After libc, cothreads and the filesystem, so calloc works. */
+  if (arena_fixture_run != NULL) {
+    arena_fixture_run();
+  }
   status = runtime_payload_start(network_enabled);
   if (status != RUNTIME_STATUS_OK) {
     return status;

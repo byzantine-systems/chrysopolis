@@ -8,12 +8,15 @@
  *
  * The boot script comes from runtime_boot_select: the patched
  * `.orchestrator_boot_config` asks for a profile, and Root's page and the
- * disk are consulted only for a valid `orch` request.
+ * disk are consulted only for a valid `orch` request. Extra emulator flags
+ * come from runtime_erts_args: a test image may patch `.erts_args_config`,
+ * and an unpatched or invalid record adds nothing.
  */
 #include "runtime_boot.h"
 #include "runtime_boot_select.h"
 #include "runtime_control_dev.h"
 #include "runtime_cothread.h"
+#include "runtime_erts_args.h"
 #include "runtime_network.h"
 #include "runtime_restart.h"
 #ifdef CHRYSO_DIAGNOSTIC
@@ -36,6 +39,10 @@ static volatile uint8_t orchestrator_boot_config[boot_config_size]
     __attribute__((__section__(".orchestrator_boot_config"), aligned(8),
                    used)) = {};
 
+/* Zero until a test image patches it (runtime_erts_args.h has the rules). */
+static volatile uint8_t erts_args_config[erts_args_size]
+    __attribute__((__section__(".erts_args_config"), aligned(8), used)) = {};
+
 #define RELEASE_DIR "/releases/" CHRYSO_OTP_RELEASE
 
 /* Per profile: the -boot argument, its file on disk, and an optional -config.
@@ -51,17 +58,19 @@ static const struct {
                            RELEASE_DIR "/orch"},
 };
 
-/* -MIscs caps the literal super carrier so it fits the configured heap.
- * -Bd disables the break-handler thread, which would block forever on this
- * console. erlexec normally translates +M flags and supplies the release
- * paths after --; this PD calls erl_start directly, so it passes both. */
-static char *erts_argv[] = {
-    "beam", "-MIscs", "256",      "-Bd",   "--",    "-root", "/",     "-bindir",
-    "/bin", "-mode",  "embedded", "-boot", nullptr, nullptr, nullptr, nullptr,
-};
-/* Index of -boot's value, then the optional -config pair and the null. */
-static constexpr size_t argv_boot = 12;
-static_assert(sizeof erts_argv / sizeof erts_argv[0] >= argv_boot + 4);
+/* erts_argv_build supplies the prefix: -MIscs caps the literal super carrier
+ * so it fits the configured heap, and -Bd disables the break-handler thread,
+ * which would block forever on this console. erlexec normally translates +M
+ * flags and supplies the release paths after --. This PD calls erl_start
+ * directly, so it passes both. */
+static constexpr size_t boot_args_max = 10;
+static constexpr size_t erts_argv_cap = 32;
+/* prefix, every extra pair, "--", the boot arguments, and the null. */
+static_assert(4 + 2 * erts_args_capacity + 1 + boot_args_max + 1 <=
+              erts_argv_cap);
+/* erts_argv_build copies every string here, so ERTS gets mutable strings. */
+static char erts_pool[1024];
+static char *erts_argv[erts_argv_cap];
 static int erts_argc;
 
 static boot_choice choose_boot(void) {
@@ -81,17 +90,31 @@ static boot_choice choose_boot(void) {
   return boot_select(config, observation);
 }
 
-/* Fill erts_argv for profile. The casts only fit argv's char ** type: the
- * strings are static literals, as the hard-coded argv held before. */
-static void set_boot(boot_profile profile) {
-  erts_argv[argv_boot] = (char *)boot_table[profile].boot;
-  size_t argc = argv_boot + 1;
-  if (boot_table[profile].config != nullptr) {
-    erts_argv[argc++] = "-config";
-    erts_argv[argc++] = (char *)boot_table[profile].config;
+static erts_args_decoded read_erts_args(void) {
+  uint8_t bytes[erts_args_size];
+  for (size_t i = 0; i < erts_args_size; i++) {
+    bytes[i] = erts_args_config[i];
   }
-  erts_argv[argc] = nullptr;
+  return erts_args_decode(bytes);
+}
+
+/* Fill erts_argv for profile and the image's extra flags. Returns false if
+ * the pointers or erts_pool would not fit. The static_assert above bounds the
+ * pointers, and the strings are short static paths. */
+static bool set_argv(boot_profile profile, const erts_args_decoded *extra) {
+  const char *boot[boot_args_max] = {
+      "-root", "/",        "-bindir", "/bin",
+      "-mode", "embedded", "-boot",   boot_table[profile].boot};
+  size_t boot_count = 8;
+  if (boot_table[profile].config != nullptr) {
+    boot[boot_count++] = "-config";
+    boot[boot_count++] = boot_table[profile].config;
+  }
+  const size_t argc =
+      erts_argv_build(extra, boot, boot_count, erts_pool, sizeof erts_pool,
+                      erts_argv, erts_argv_cap);
   erts_argc = (int)argc;
+  return argc != 0;
 }
 
 static void beam_erl_entry(void) {
@@ -99,9 +122,17 @@ static void beam_erl_entry(void) {
   beam_request_restart(0);
 }
 
+/* ERL_CRASH_DUMP_SECONDS=0: no crash dump. Unset, ERTS would write one with
+ * no time or size limit (break.c), through one blocking FAT round trip per
+ * write, and a positive limit needs alarm(), which LionsOS lacks. ERTS exits at
+ * once instead, and restart.c leaves a one-line arena breadcrumb. It is set
+ * only if empty: the environment starts empty, so every image gets 0 unless a
+ * test fixture set it first (arena_fixture.c's dump mode, the negative
+ * control). */
 static runtime_status_t set_erts_environment(void) {
   if (setenv("BINDIR", "/bin", 1) != 0 || setenv("ROOTDIR", "/", 1) != 0 ||
-      setenv("EMU", "beam", 1) != 0 || setenv("PROGNAME", "beam", 1) != 0) {
+      setenv("EMU", "beam", 1) != 0 || setenv("PROGNAME", "beam", 1) != 0 ||
+      setenv("ERL_CRASH_DUMP_SECONDS", "0", 0) != 0) {
     return RUNTIME_STATUS_ENVIRONMENT;
   }
   return RUNTIME_STATUS_OK;
@@ -120,10 +151,15 @@ runtime_status_t runtime_payload_start(bool network_enabled) {
     }
 
     const boot_choice choice = choose_boot();
-    set_boot(choice.profile);
+    const erts_args_decoded extra = read_erts_args();
+    if (!set_argv(choice.profile, &extra)) {
+      return RUNTIME_STATUS_PAYLOAD_SPAWN;
+    }
     printf("BEAM|boot|profile=%s|reason=%s|remaining=%u\n",
            boot_profile_name(choice.profile), boot_reason_name(choice.reason),
            (unsigned int)choice.remaining);
+    printf("BEAM|args|outcome=%s|count=%u\n",
+           erts_args_outcome_name(extra.outcome), (unsigned int)extra.count);
     printf("Handing off to ERTS core loop...\n");
     if (microkit_cothread_spawn(beam_erl_entry, NULL) ==
         LIBMICROKITCO_NULL_HANDLE) {

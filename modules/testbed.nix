@@ -30,6 +30,10 @@
         "orch-image-nc"
         "fallback-image"
         "fallback-nomap-image"
+        "arena-zero-image"
+        "arena-dump-image"
+        "arena-mcs0-image"
+        "arena-sbc-image"
       ];
 
       manifest = pkgs.writeText "testbed-manifest.json" (

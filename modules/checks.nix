@@ -647,6 +647,10 @@
           ${checkTopology "production" config.packages.command-image config.packages.sdf}
           ${checkTopology "production" config.packages.orch-image config.packages.sdf}
           ${checkTopology "production" config.packages.orch-image-nc config.packages.sdf}
+          ${checkTopology "production" config.packages.arena-zero-image config.packages.sdf}
+          ${checkTopology "production" config.packages.arena-dump-image config.packages.sdf}
+          ${checkTopology "production" config.packages.arena-mcs0-image config.packages.sdf}
+          ${checkTopology "production" config.packages.arena-sbc-image config.packages.sdf}
           ${checkTopology "restart" config.packages.restart-image config.packages.sdf-restart}
           ${checkTopology "restart" config.packages.budget-decay-image config.packages.sdf-restart}
           ${checkTopology "fallback" config.packages.fallback-image config.packages.sdf-fallback}

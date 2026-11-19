@@ -25,12 +25,16 @@ void beam_boot_capture(uintptr_t sp);
 
 /* Query and report restart state after normal runtime initialisation begins. */
 [[__nodiscard__]] bool beam_warm_start(void);
+/* The snapshot generation: 1 on the cold boot, one more per restart, 0 when
+ * the image has no snapshot region. */
+[[__nodiscard__]] uint64_t beam_restart_generation(void);
 void beam_boot_banner(void);
 
 /*
- * Report status to Root by deliberately faulting. Only the low eight bits are
- * carried in the fault address. This function never returns or performs
- * caller-visible cleanup.
+ * Report status to Root by deliberately faulting inside the exit fault range.
+ * The offset carries the exit cause (exit_cause.h): the status's low eight
+ * bits, in the oom range when the arena refused an mmap with ENOMEM. This
+ * function never returns or performs caller-visible cleanup.
  */
 [[__noreturn__]] void beam_request_restart(int status);
 

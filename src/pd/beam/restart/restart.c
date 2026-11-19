@@ -68,7 +68,9 @@
  */
 #include "beam_restart_layout.h"
 #include "beam_snapshot_codec.h"
+#include "exit_cause.h"
 #include "runtime_restart.h"
+#include "runtime_sys_mem.h"
 
 #include <microkit.h>
 
@@ -370,6 +372,11 @@ bool beam_warm_start(void) {
   return beam_snapshot_warm(hdr->magic, hdr->generation);
 }
 
+uint64_t beam_restart_generation(void) {
+  uint8_t *base = snapshot_base();
+  return base == NULL ? 0 : snapshot_hdr(base)->generation;
+}
+
 /*
  * Counts entries into init(). An ordinary .bss counter, which puts it INSIDE
  * the range beam_reset_restore zeroes, so it must read 1 on every boot, warm or
@@ -468,16 +475,37 @@ static void beam_restart_report(void) {
  * anyway (brk, which root also sees as a fault) instead of running on with
  * ERTS half torn down.
  */
-_Noreturn void beam_request_restart(int status) {
+[[__noreturn__]] void beam_request_restart(int status) {
   /* microkit_dbg_puts, not printf: this is a direct kernel putchar, whereas
    * printf enqueues into the serial TX ring that the driver drains later. We
    * are about to fault, so a queued line might never be drained, and the line
    * announcing why the PD died is the one that must not be lost. */
+  /* The breadcrumb that replaces a crash dump (images set
+   * ERL_CRASH_DUMP_SECONDS=0): the arena's last refusal, read from counters
+   * without allocating. ERTS printed its own "Cannot allocate" slogan first. */
+  const runtime_mem_stats *mem = runtime_mem_stats_current();
+  const bool enomem = runtime_mem_saw_enomem(mem);
+  const exit_cause cause = exit_cause_classify(status, enomem);
+  microkit_dbg_puts("BEAM|arena|refused=");
+  put_dec(mem->refused);
+  microkit_dbg_puts("|last_errno=");
+  put_dec(mem->refused != 0 ? mem->last_refused_errno : 0);
+  microkit_dbg_puts("|last_len=");
+  put_dec(mem->refused != 0 ? mem->last_refused_len : 0);
+  microkit_dbg_puts("|mapped_pages=");
+  put_dec(mem->mapped_pages);
+  microkit_dbg_puts("\n");
+
+  /* The code Root will decode, so both log lines agree for any status. */
   microkit_dbg_puts("BEAM|exit|code=");
-  put_dec((uint64_t)(unsigned int)status);
+  put_dec(cause.code);
   microkit_dbg_puts("|requesting-restart\n");
 
-  *(volatile uint8_t *)beam_exit_fault_addr(BEAM_EXIT_FAULT_BASE, status) = 0;
+  /* exit codes keep their old offsets (exit_cause.h identity law), so only an
+   * exit after an ENOMEM refusal lands in the oom range. */
+  const uintptr_t addr =
+      (uintptr_t)BEAM_EXIT_FAULT_BASE + exit_cause_offset(cause);
+  *(volatile uint8_t *)addr = 0;
   __builtin_trap();
 }
 

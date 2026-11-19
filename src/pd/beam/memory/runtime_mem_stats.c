@@ -5,6 +5,10 @@
 
 static constexpr long max_errno = 4095;
 
+bool runtime_mem_saw_enomem(const runtime_mem_stats *stats) {
+  return stats->enomem_refused != 0;
+}
+
 bool runtime_mem_is_errno(long result) {
   return result < 0 && result >= -max_errno;
 }
@@ -14,7 +18,22 @@ static uint64_t saturating_add(uint64_t a, uint64_t b) {
   return ckd_add(&sum, a, b) ? UINT64_MAX : sum;
 }
 
+static uint64_t saturating_mul(uint64_t a, uint64_t b) {
+  uint64_t product = 0;
+  return ckd_mul(&product, a, b) ? UINT64_MAX : product;
+}
+
 static void bump(uint64_t *counter) { *counter = saturating_add(*counter, 1); }
+
+/* Pages a length occupies once rounded up. Division and remainder cannot
+ * overflow, so the round-up needs no checked add. A zero page size counts no
+ * pages, since unsigned / and % need a nonzero divisor. */
+static uint64_t pages_of(uint64_t len, uint64_t page_size) {
+  if (page_size == 0) {
+    return 0;
+  }
+  return len / page_size + (len % page_size != 0 ? 1 : 0);
+}
 
 static bool refused(const runtime_mem_event *event) {
   if (runtime_mem_is_errno(event->result)) {
@@ -27,6 +46,10 @@ static bool refused(const runtime_mem_event *event) {
 static void record_refusal(runtime_mem_stats *stats,
                            const runtime_mem_event *event) {
   bump(&stats->refused);
+  if (event->call == runtime_mem_mmap &&
+      event->result == -(long)runtime_mem_enomem) {
+    bump(&stats->enomem_refused);
+  }
   stats->last_refused_errno =
       runtime_mem_is_errno(event->result) ? (uint32_t)-event->result : 0;
   stats->last_refused_call = event->call;
@@ -34,7 +57,8 @@ static void record_refusal(runtime_mem_stats *stats,
 }
 
 void runtime_mem_stats_observe(runtime_mem_stats *stats,
-                               const runtime_mem_event *event) {
+                               const runtime_mem_event *event,
+                               uint64_t page_size) {
   if (event->call >= runtime_mem_call_count) {
     return;
   }
@@ -55,15 +79,24 @@ void runtime_mem_stats_observe(runtime_mem_stats *stats,
       stats->brk_high = value;
     }
     return;
-  case runtime_mem_mmap:
+  case runtime_mem_mmap: {
+    const uint64_t pages = pages_of(event->len, page_size);
     if (event->fixed && value != event->addr) {
       bump(&stats->fixed_relocated);
+      stats->relocated_pages = saturating_add(stats->relocated_pages, pages);
     }
     stats->mapped_bytes = saturating_add(stats->mapped_bytes, event->len);
+    stats->mapped_pages = saturating_add(stats->mapped_pages, pages);
+    if (stats->map_low == 0) {
+      /* The top before this first mapping, under a bump allocator. */
+      stats->map_start =
+          saturating_add(value, saturating_mul(pages, page_size));
+    }
     if (stats->map_low == 0 || value < stats->map_low) {
       stats->map_low = value;
     }
     return;
+  }
   case runtime_mem_munmap:
     stats->unmapped_bytes = saturating_add(stats->unmapped_bytes, event->len);
     return;
@@ -97,7 +130,7 @@ static chryso_arena_call wire_call(runtime_mem_call call) {
 
 void runtime_mem_stats_encode(const runtime_mem_stats *stats,
                               uint64_t arena_base, uint64_t arena_size,
-                              chryso_arena_status *out) {
+                              uint64_t incarnation, chryso_arena_status *out) {
   /* Written in place: no 256-byte temporary on the caller's cothread stack.
    * The record has no padding (the generated header pins every offset), so
    * the memset leaves every byte the members do not set, the reserved ones
@@ -123,4 +156,8 @@ void runtime_mem_stats_encode(const runtime_mem_stats *stats,
   out->unmapped_bytes = stats->unmapped_bytes;
   out->brk_high = stats->brk_high;
   out->map_low = stats->map_low;
+  out->mapped_pages = stats->mapped_pages;
+  out->incarnation = incarnation;
+  out->relocated_pages = stats->relocated_pages;
+  out->map_start = stats->map_start;
 }

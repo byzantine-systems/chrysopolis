@@ -158,6 +158,23 @@
           '';
         };
 
+      # Extra ERTS flags (src/pd/beam/payload/runtime_erts_args.h), as an
+      # attrset of ErtsFlag tags such as { mm_mcs = 0; }. The bytes come from
+      # the ABI tool, which writes the canonical record and refuses anything
+      # beam_server would refuse, so no layout is written here by hand.
+      patchErtsArgs =
+        flags:
+        patchSection {
+          section = ".erts_args_config";
+          size = 128;
+          align = 8;
+          emit = "${config.packages.abi-tool}/bin/gen-orchestrator-abi erts-args $blob ${
+            pkgs.lib.concatStringsSep " " (
+              pkgs.lib.mapAttrsToList (flag: value: "${flag}=${toString value}") flags
+            )
+          }";
+        };
+
       # Synthesize a bootable image from a beam_server ELF: gather every
       # PD ELF into the search path, embed the per-PD config blobs the
       # metaprogram emitted into the matching ELF sections (the LionsOS
@@ -200,7 +217,20 @@
           # { profile = "orch"; safeBelow = N; } (version for negative controls).
           # null leaves the section zero, so the BEAM boots start.boot.
           orchBoot ? null,
+          # Extra ERTS flags for one measurement arm, as { mm_mcs = 0; }. Test
+          # images only, and exactly one flag, so each arm changes one variable.
+          ertsArgs ? null,
+          # The beam_test-only arena fixture (src/pd/test_support/arena_fixture.c):
+          # "zero" runs the calloc zero probe, "dump" turns crash dumps back on
+          # for the out-of-memory negative control. null leaves it off.
+          arenaFixture ? null,
         }:
+        assert pkgs.lib.assertMsg (
+          (ertsArgs != null || arenaFixture != null) -> pkgs.lib.hasSuffix "/beam_test.elf" beamElf
+        ) "${imgName}: ertsArgs and arenaFixture are for test images (beam_test.elf) only";
+        assert pkgs.lib.assertMsg (
+          ertsArgs == null || builtins.length (builtins.attrNames ertsArgs) == 1
+        ) "${imgName}: an arm sets exactly one ERTS flag";
         pkgs.stdenvNoCC.mkDerivation {
           name = imgName;
           dontUnpack = true;
@@ -583,6 +613,18 @@
               magic = "0x3130584946444d43";
             })}
             ${pkgs.lib.optionalString (orchBoot != null) (patchOrchBoot orchBoot)}
+            ${pkgs.lib.optionalString (ertsArgs != null) (patchErtsArgs ertsArgs)}
+            # "ARENAFX1" or "ARENADMP" little-endian. The section exists only in
+            # beam_test.elf.
+            ${pkgs.lib.optionalString (arenaFixture != null) (patchFixture {
+              section = ".arena_fixture_config";
+              magic =
+                {
+                  zero = "0x315846414e455241";
+                  dump = "0x504d44414e455241";
+                }
+                .${arenaFixture};
+            })}
             # Generated from the configSections list above.
             ${pkgs.lib.concatMapStringsSep "\n            " (
               c: "oc ${c.section} ${c.blob} ${c.elf}"
@@ -927,6 +969,38 @@
           };
         };
 
+        # The arena measurement. arena-zero-image runs the zero fixture, which
+        # asks whether calloc hands a warm incarnation dirty memory.
+        # The two arms add one allocator flag each to the default topology:
+        # no mseg cache, so cached carriers cannot hide munmap churn, and binary
+        # single-block carriers from sys_alloc, so oldmalloc is exercised.
+        arena-zero-image = mkSel4Image {
+          imgName = "sel4-beam-arena-zero-image";
+          beamElf = "${config.packages.beam-zig}/bin/beam_test.elf";
+          arenaFixture = "zero";
+        };
+        # The out-of-memory negative control: crash dumps on, as images had
+        # before ERL_CRASH_DUMP_SECONDS=0.
+        arena-dump-image = mkSel4Image {
+          imgName = "sel4-beam-arena-dump-image";
+          beamElf = "${config.packages.beam-zig}/bin/beam_test.elf";
+          arenaFixture = "dump";
+        };
+        arena-mcs0-image = mkSel4Image {
+          imgName = "sel4-beam-arena-mcs0-image";
+          beamElf = "${config.packages.beam-zig}/bin/beam_test.elf";
+          ertsArgs = {
+            mm_mcs = 0;
+          };
+        };
+        arena-sbc-image = mkSel4Image {
+          imgName = "sel4-beam-arena-sbc-image";
+          beamElf = "${config.packages.beam-zig}/bin/beam_test.elf";
+          ertsArgs = {
+            mb_mmsbc = 0;
+          };
+        };
+
         # The ERTS test topology with the wake-path trace built in. For
         # debugging the cothread and poll paths; see runtime_trace.h.
         trace-image = mkSel4Image {
@@ -994,5 +1068,43 @@
           restartDebug = true;
         }) [ "testbed-restart" ];
       };
+
+      # Test-only patches stay test-only: a production image (beam_server.elf)
+      # carrying ERTS flags or the zero fixture must fail to evaluate, and so
+      # must an arm that changes two flags. Each refusal is checked after the
+      # passing control evaluates.
+      checks.test-only-patches =
+        let
+          refused =
+            args: !(builtins.tryEval (mkSel4Image ({ imgName = "refused"; } // args)).drvPath).success;
+          production = "${config.packages.beam-zig}/bin/beam_server.elf";
+          testElf = "${config.packages.beam-zig}/bin/beam_test.elf";
+          control = mkSel4Image {
+            imgName = "control";
+            beamElf = testElf;
+            ertsArgs = {
+              mm_mcs = 0;
+            };
+          };
+        in
+        assert builtins.isString control.drvPath;
+        assert refused {
+          beamElf = production;
+          ertsArgs = {
+            mm_mcs = 0;
+          };
+        };
+        assert refused {
+          beamElf = production;
+          arenaFixture = "zero";
+        };
+        assert refused {
+          beamElf = testElf;
+          ertsArgs = {
+            mm_mcs = 0;
+            mm_sco = 1;
+          };
+        };
+        pkgs.runCommand "chrysopolis-test-only-patches" { } "touch $out";
     };
 }

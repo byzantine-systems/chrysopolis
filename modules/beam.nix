@@ -376,6 +376,7 @@
               ../src/lib/abi/spec_writer.h
               ../src/lib/abi/root_status_reader.c
               ../src/lib/abi/root_status_reader.h
+              ../src/lib/abi/exit_cause.h
               abiGeneratorFiles
             ];
           };

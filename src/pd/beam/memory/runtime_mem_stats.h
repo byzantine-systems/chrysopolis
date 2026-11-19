@@ -21,19 +21,39 @@
  *
  * A MAP_FIXED mmap is relocated when it succeeds at an address other than
  * the one asked for. The pinned LionsOS mmap ignores the address, so this
- * counts the requests it did not honour.
+ * counts the requests it did not honour, and relocated_pages the pages they
+ * consumed.
+ *
+ * Lengths also count in pages of the caller's page size, rounded up.
+ * map_start is the top before the first successful mmap (its address plus
+ * its pages). Under a bump allocator every mapping lowers the top by exactly
+ * its pages, so map_start - map_low == mapped_pages * page_size. A recycler
+ * breaks that equality on purpose.
  *
  * Every counter saturates at UINT64_MAX instead of wrapping. Until it
  * saturates, seq rises by exactly one per observed event, so a reader
  * comparing two snapshots knows how many calls happened in between.
  *
- * O(1). An event whose call is not a runtime_mem_call leaves the state
- * unchanged. Unchecked errors: a null state or event.
+ * enomem_refused counts mmap refusals with ENOMEM, whenever they happened, so
+ * runtime_mem_saw_enomem stays true after a later refusal of another kind.
+ * Non-law: LionsOS refuses a file-backed mmap with ENOMEM too, which also
+ * counts. ERTS maps only anonymous memory here.
+ *
+ * A page_size of 0 counts no pages (unsigned / and % need a nonzero divisor),
+ * so mapped_pages, relocated_pages and the page part of map_start stay 0.
+ *
+ * O(1). An event whose call is runtime_mem_call_count or above leaves the
+ * state unchanged. Unchecked errors: a null stats, event or out.
  *
  * runtime_mem_stats_encode writes the generated ArenaStatus record that
  * /dev/chrysomem serves. Every state encodes to a record its checker
- * accepts. last_refused_call is none until the first refusal.
+ * accepts. last_refused_call is none until the first refusal, which relies
+ * on refused saturating rather than wrapping back to 0.
  */
+
+/* ENOMEM as the Linux AArch64 syscall ABI and musl number it. Pure units do
+ * not include <errno.h>, and the adapter static_asserts the two agree. */
+static constexpr uint32_t runtime_mem_enomem = 12;
 
 typedef enum : uint8_t {
   runtime_mem_brk,
@@ -58,6 +78,7 @@ typedef struct {
   uint64_t seq;
   uint64_t calls[runtime_mem_call_count];
   uint64_t refused;
+  uint64_t enomem_refused;
   uint64_t fixed;
   uint64_t fixed_relocated;
   /* Lengths of successful mmap and munmap calls, as requested. */
@@ -67,6 +88,10 @@ typedef struct {
    * (0 until the first; the arena never starts at 0). */
   uint64_t brk_high;
   uint64_t map_low;
+  /* Page-rounded counterparts, and the top before the first mapping. */
+  uint64_t mapped_pages;
+  uint64_t relocated_pages;
+  uint64_t map_start;
   /* The most recent refused call: its errno (positive, 0 if none, and 0 for
    * a refused brk, which has no errno), its call and its length. */
   uint32_t last_refused_errno;
@@ -76,11 +101,15 @@ typedef struct {
 
 [[__nodiscard__]] bool runtime_mem_is_errno(long result);
 
+/* True once any mmap was refused with ENOMEM in this incarnation. */
+[[__nodiscard__]] bool runtime_mem_saw_enomem(const runtime_mem_stats *stats);
+
 void runtime_mem_stats_observe(runtime_mem_stats *stats,
-                               const runtime_mem_event *event);
+                               const runtime_mem_event *event,
+                               uint64_t page_size);
 
 void runtime_mem_stats_encode(const runtime_mem_stats *stats,
                               uint64_t arena_base, uint64_t arena_size,
-                              chryso_arena_status *out);
+                              uint64_t incarnation, chryso_arena_status *out);
 
 #endif
