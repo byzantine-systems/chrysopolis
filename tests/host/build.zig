@@ -91,6 +91,8 @@ const suites = [_]Suite{
     .{ .name = "root_command", .source = "root/suite_root_command.c", .unit_dir = "../../src/pd/root", .extra_include_dirs = &.{"../../src/pd/root/policy"}, .generated_abi = true, .extra_flags = &abi_flags, .sources = &.{"../../src/pd/root/command.c"}, .units = &.{} },
     // Built as a source so the owner machine also meets the conversion warnings.
     .{ .name = "ctl_device", .source = "beam/control/suite_ctl_device.c", .unit_dir = "../../src/pd/beam/control", .generated_abi = true, .extra_flags = &abi_flags, .sources = &.{ "prop.c", "../../src/pd/beam/control/runtime_ctl_device.c" }, .units = &.{} },
+    // The owner machine's property on Hegel's state machine, against the prop.c arms above.
+    .{ .name = "ctl_device_hegel", .source = "beam/control/suite_ctl_device.c", .unit_dir = "../../src/pd/beam/control", .generated_abi = true, .hegel = true, .extra_flags = &ctl_hegel_flags, .sources = &.{ "prop.c", "hegel_prop.c", "../../src/pd/beam/control/runtime_ctl_device.c" }, .units = &.{} },
     .{ .name = "snapshot", .source = "beam/restart/suite_snapshot.c", .unit_dir = "../../src/pd/beam/restart", .units = &.{"beam_snapshot_codec.c"} },
     .{ .name = "restart_layout", .source = "beam/restart/suite_restart_layout.c", .unit_dir = "../../src/pd/beam/restart", .units = &.{} },
     .{ .name = "rng_select", .source = "beam/security/suite_rng_select.c", .unit_dir = "../../src/pd/beam/security", .units = &.{"rng_select.c"} },
@@ -110,6 +112,7 @@ const abi_flags = [_][]const u8{ "-Wconversion", "-Wsign-conversion", "-Wshadow"
 const bump_define = [_][]const u8{"-DCHRYSO_ARENA_BUMP=1"};
 const arena_bump_flags = abi_flags ++ bump_define;
 const arena_hegel_flags = abi_flags ++ [_][]const u8{"-DCHRYSO_HEGEL=1"};
+const ctl_hegel_flags = abi_flags ++ [_][]const u8{"-DCHRYSO_HEGEL=1"};
 
 const Variant = struct {
     suffix: []const u8,

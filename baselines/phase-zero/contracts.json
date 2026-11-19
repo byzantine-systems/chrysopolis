@@ -105,7 +105,8 @@
       "generated C checkers reach every shared golden vector's verdict at even and odd addresses",
       "the wake pipe, trace ring and drain decisions match their transition tables and counter models",
       "the Hegel harness reports, shrinks and replays a failure, fixes its draws by seed, and counts a spent choice budget as an overrun",
-      "the arena's model law holds on Hegel's engine as on prop.c"
+      "the arena's model law holds on Hegel's engine as on prop.c",
+      "the /dev/chrysoctl owner machine holds its table, ownership, call, reply and single-delivery laws over swarmed boundary-value sequences on both engines, and every class those laws need is reached"
     ]
   },
   "test-modules": {
