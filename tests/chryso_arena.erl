@@ -33,6 +33,11 @@ Workloads:
 
 `Cycles div Every` chunks run, so a remainder of cycles is not run.
 
+`churn_held/4` runs the same chunks while a holder process keeps eight 1 MiB
+refc binaries alive with their CRC-32s, and adds `held=ok|bad|lost` to every
+sample: the arena reuses freed pages, so a page handed out twice would show
+as a changed held binary.
+
 `exhaust/1` holds 1 MiB binaries until the arena refuses one. The VM then
 exits, so it never returns: the evidence is the console breadcrumb and Root's
 lines, not a frame.
@@ -40,7 +45,7 @@ lines, not a frame.
 
 -include("orchestrator_abi.hrl").
 
--export([device/1, churn/4, exhaust/1]).
+-export([device/1, churn/4, churn_held/4, exhaust/1]).
 
 -define(DEV, "/dev/chrysomem").
 -define(SIZE, ?CHRYSO_ARENA_STATUS_SIZE).
@@ -51,6 +56,8 @@ lines, not a frame.
 %% Bounded wait for the literal-area collector: attempts and gap in ms.
 -define(SETTLE_TRIES, 50).
 -define(SETTLE_MS, 20).
+-define(HELD, 8).
+-define(HELD_TIMEOUT, 30000).
 
 -type workload() :: null | heap | binary_mbc | binary_sbc | ets | literal.
 -type status() :: #{atom() => non_neg_integer()}.
@@ -82,13 +89,65 @@ chunk named `ARENA_CHURN.<TAG>.<chunk>`, holding one `sample` record.
 """.
 -spec churn(atom(), workload(), pos_integer(), pos_integer()) -> ok.
 churn(Tag, Workload, Cycles, Every) when Every > 0, Cycles >= Every ->
+    chunks(Tag, Workload, Cycles, Every, fun() -> [] end).
+
+-doc """
+As `churn/4`, with eight 1 MiB binaries held across every chunk and checked
+against their CRC-32s after each one, recorded as `held`.
+""".
+-spec churn_held(atom(), workload(), pos_integer(), pos_integer()) -> ok.
+churn_held(Tag, Workload, Cycles, Every) when Every > 0, Cycles >= Every ->
+    {Holder, Ref} = spawn_monitor(fun holder/0),
+    try
+        chunks(Tag, Workload, Cycles, Every, fun() -> [{held, held(Holder, Ref)}] end)
+    after
+        exit(Holder, kill),
+        true = erlang:demonitor(Ref, [flush])
+    end.
+
+-spec chunks(atom(), workload(), pos_integer(), pos_integer(), fun(() -> [{atom(), term()}])) ->
+    ok.
+chunks(Tag, Workload, Cycles, Every, Extra) ->
     Name = chryso_test:tag(Tag),
     Lit = literal_source(Workload),
-    Chunks = Cycles div Every,
     lists:foreach(
-        fun(Chunk) -> chunk(Name, Workload, Every, Lit, Chunk) end,
-        lists:seq(1, Chunks)
+        fun(Chunk) -> chunk(Name, Workload, Every, Lit, Chunk, Extra) end,
+        lists:seq(1, Cycles div Every)
     ).
+
+%% The held binaries differ by their byte, so a page reused for another one
+%% changes a CRC.
+-spec holder() -> no_return().
+holder() ->
+    Held = [
+        begin
+            Bin = binary:copy(<<I>>, 1 bsl 20),
+            {Bin, erlang:crc32(Bin)}
+        end
+     || I <- lists:seq(1, ?HELD)
+    ],
+    holder_loop(Held).
+
+-spec holder_loop([{binary(), non_neg_integer()}]) -> no_return().
+holder_loop(Held) ->
+    receive
+        {check, From, Tag} ->
+            Intact = lists:all(fun({Bin, Crc}) -> erlang:crc32(Bin) =:= Crc end, Held),
+            From ! {Tag, Intact},
+            holder_loop(Held)
+    end.
+
+%% ok or bad from the holder, lost when it died or did not answer.
+-spec held(pid(), reference()) -> ok | bad | lost.
+held(Holder, Mon) ->
+    Tag = make_ref(),
+    Holder ! {check, self(), Tag},
+    receive
+        {Tag, true} -> ok;
+        {Tag, false} -> bad;
+        {'DOWN', Mon, process, Holder, _} -> lost
+    after ?HELD_TIMEOUT -> lost
+    end.
 
 -doc """
 Hold 1 MiB binaries until the arena refuses one, so ERTS exits on an
@@ -105,13 +164,15 @@ hold(Held) ->
     hold([binary:copy(<<0>>, 1 bsl 20) | Held]).
 
 %% One chunk: the worker runs to exit, then the sample is taken and printed.
--spec chunk(string(), workload(), pos_integer(), term(), pos_integer()) -> ok.
-chunk(Name, Workload, Every, Lit, Chunk) ->
+-spec chunk(
+    string(), workload(), pos_integer(), term(), pos_integer(), fun(() -> [{atom(), term()}])
+) -> ok.
+chunk(Name, Workload, Every, Lit, Chunk, Extra) ->
     Exit = run_worker(Workload, Every, Lit),
     Settled = settle(Workload),
     Fields =
         [{chunk, Chunk}, {cycles, Chunk * Every}, {workload, Workload}, {exit, exit_class(Exit)}] ++
-            settled_field(Settled) ++ status_fields() ++ memory_fields() ++
+            settled_field(Settled) ++ Extra() ++ status_fields() ++ memory_fields() ++
             carrier_fields(Workload),
     ok = chryso_test:emit_run(
         "ARENA_CHURN." ++ Name ++ "." ++ integer_to_list(Chunk),
@@ -260,7 +321,12 @@ decode({ok, Bin}) when byte_size(Bin) =:= ?SIZE ->
                 map_low => field(Bin, ?CHRYSO_ARENA_STATUS_MAP_LOW_OFFSET, 64),
                 brk_high => field(Bin, ?CHRYSO_ARENA_STATUS_BRK_HIGH_OFFSET, 64),
                 base => field(Bin, ?CHRYSO_ARENA_STATUS_ARENA_BASE_OFFSET, 64),
-                size => field(Bin, ?CHRYSO_ARENA_STATUS_ARENA_SIZE_OFFSET, 64)
+                size => field(Bin, ?CHRYSO_ARENA_STATUS_ARENA_SIZE_OFFSET, 64),
+                map_top => field(Bin, ?CHRYSO_ARENA_STATUS_MAP_TOP_OFFSET, 64),
+                live_pages => field(Bin, ?CHRYSO_ARENA_STATUS_LIVE_PAGES_OFFSET, 64),
+                hole_pages => field(Bin, ?CHRYSO_ARENA_STATUS_HOLE_PAGES_OFFSET, 64),
+                none_pages => field(Bin, ?CHRYSO_ARENA_STATUS_NONE_PAGES_OFFSET, 64),
+                zeroed_pages => field(Bin, ?CHRYSO_ARENA_STATUS_ZEROED_PAGES_OFFSET, 64)
             }};
         _ ->
             {error, bad_magic}

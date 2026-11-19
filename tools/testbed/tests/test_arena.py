@@ -5,7 +5,11 @@
 | slope fitted over every point, warm-up included | test_slope_ignores_warm_up |
 | slope sign flipped | test_slope_recovers_a_linear_gradient |
 | control not subtracted | test_net_slope_subtracts_the_control |
-| conservation compares bytes with pages | test_conservation_holds_on_a_bump_trace |
+| the bump law compares bytes with pages | test_bump_law_holds_on_a_bump_trace |
+| A1' ignores the holes | test_conservation_holds_under_reuse |
+| A1' accepts a sample the bump law accepts | test_bump_law_holds_on_a_bump_trace |
+| A1' replaced by the bump law | test_bump_law_holds_on_a_bump_trace |
+| live consumption ignores the break | test_live_consumption_counts_both_ends |
 | consumption ignores the break | test_consumption_counts_both_ends |
 | monotone compares across incarnations | test_monotone_restarts_at_a_new_incarnation |
 | jsonl drops a field | test_jsonl_round_trips |
@@ -58,6 +62,11 @@ def make(chunk: int, pages: int, *, incarnation: int = 1, brk: int = 0) -> Sampl
         size=SIZE,
         mem_total=0,
         carriers=0,
+        map_top=TOP - pages * PAGE,
+        live_pages=pages,
+        hole_pages=0,
+        none_pages=0,
+        zeroed_pages=pages,
     )
 
 
@@ -82,14 +91,48 @@ def test_net_slope_subtracts_the_control(work: int, floor: int, n: int) -> None:
 
 
 @given(st.lists(st.integers(1, 256), min_size=1, max_size=40))
-def test_conservation_holds_on_a_bump_trace(lengths: list[int]) -> None:
+def test_bump_law_holds_on_a_bump_trace(lengths: list[int]) -> None:
     pages = 0
     for i, p in enumerate(lengths, start=1):
         pages += p
+        assert make(i, pages).bump_conserved
         assert make(i, pages).conserved
+        # The bump law holding never excuses a live counter that drifted.
+        assert not replace(make(i, pages), live_pages=pages + 1).conserved
     # A reused range breaks it: pages counted, top not lowered.
     reused = replace(make(1, pages), mapped_pages=pages + 1)
-    assert not reused.conserved
+    assert not reused.bump_conserved
+
+
+@given(st.integers(1, 512), st.data())
+def test_conservation_holds_under_reuse(span: int, data: st.DataObject) -> None:
+    # Any live set whose lowest page is map_top: the rest of the span is holes.
+    live = data.draw(st.integers(1, span))
+    s = replace(
+        make(1, 0),
+        map_top=TOP - span * PAGE,
+        live_pages=live,
+        hole_pages=span - live,
+        map_low=TOP - span * PAGE,
+    )
+    assert s.conserved
+    # A live counter that drifted from the bitmap breaks it.
+    assert not replace(s, live_pages=live + 1).conserved
+    assert not replace(s, hole_pages=span - live + 1).conserved
+
+
+def test_bump_law_breaks_under_reuse() -> None:
+    # Four pages mapped, freed and mapped again at the same place: eight pages
+    # were mapped, but the top moved by four.
+    s = replace(make(1, 4), mapped_pages=8)
+    assert s.conserved
+    assert not s.bump_conserved
+
+
+def test_live_consumption_counts_both_ends() -> None:
+    s = replace(make(1, 2, brk=BASE + 3 * PAGE), live_pages=1, hole_pages=1)
+    assert s.live_consumption == 4 * PAGE
+    assert s.consumption == 5 * PAGE
 
 
 def test_consumption_counts_both_ends() -> None:
