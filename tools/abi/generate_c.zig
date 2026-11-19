@@ -61,6 +61,13 @@ pub const headers = [_]Header{
         .summary = "Control plane and worker pool topology from the typed system ABI.\n * runtime_abi.h keeps the pre-orchestration constants; nothing here repeats them.",
         .kind = .system,
     },
+    .{
+        .name = "beam_memory.h",
+        .guard = "CHRYSOPOLIS_BEAM_MEMORY_H",
+        .summary = "beam_server's arena counters, read by BEAM through /dev/chrysomem.",
+        .records = &.{"ArenaStatus"},
+        .checkers = &.{"arena_status"},
+    },
 };
 
 comptime {
@@ -702,6 +709,11 @@ test "rendering is deterministic and carries the pinned layout" {
             "static constexpr uint64_t chryso_control_status_root_vaddr = UINT64_C(0x40000000);",
             "static constexpr uint8_t chryso_pool_slots = 16u;",
             "static const chryso_pool_class chryso_pool_classes[2]",
+        } },
+        .{ .header = 6, .snippets = &.{
+            "static_assert(sizeof(chryso_arena_status) == 256);",
+            "static_assert(offsetof(chryso_arena_status, reserved) == 136);",
+            "chryso_check_arena_status(const uint8_t *bytes, size_t len)",
         } },
     };
     for (expected) |case| {

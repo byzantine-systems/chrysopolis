@@ -49,6 +49,10 @@ pub fn ctlReply() abi.CtlReply {
     return .{ .magic = abi.magic.reply, .version = abi.abi_version, .result = @intFromEnum(abi.CtlResult.ok), .values = .{ 5, 6, 7, 8 } };
 }
 
+pub fn arenaStatus() abi.ArenaStatus {
+    return .{ .magic = abi.magic.arena, .version = abi.abi_version, .last_refused_call = @intFromEnum(abi.ArenaCall.mmap), .last_refused_errno = 12, .seq = 9, .arena_base = 0x4000_0000, .arena_size = 0x2000_0000, .calls = .{ 3, 4, 1, 1 }, .refused = 1, .fixed = 1, .fixed_relocated = 1, .mapped_bytes = 0x1_0000, .unmapped_bytes = 0x1000, .brk_high = 0x4001_0000, .map_low = 0x5fff_0000, .last_refused_len = 0x4000_0000 };
+}
+
 pub fn workerIdentity() abi.WorkerIdentity {
     var page = std.mem.zeroes(abi.WorkerIdentity);
     page.header = .{ .magic = abi.magic.worker_identity, .abi_version = abi.abi_version, .slot = 3, .class = 0, .generation = 7, .workload_ref = 11, .desired_phase = @intFromEnum(abi.SlotPhase.ready), .completion_ack = 4 };
@@ -105,6 +109,7 @@ pub fn image(allocator: std.mem.Allocator, checker: []const u8) error{ OutOfMemo
     if (eql(u8, checker, "spec_header") or eql(u8, checker, "spec_bank")) return allocator.dupe(u8, std.mem.asBytes(&spec()));
     if (eql(u8, checker, "ctl_command")) return allocator.dupe(u8, std.mem.asBytes(&ctlCommand()));
     if (eql(u8, checker, "ctl_reply")) return allocator.dupe(u8, std.mem.asBytes(&ctlReply()));
+    if (eql(u8, checker, "arena_status")) return allocator.dupe(u8, std.mem.asBytes(&arenaStatus()));
     if (eql(u8, checker, "worker_identity")) return allocator.dupe(u8, std.mem.asBytes(&workerIdentity()));
     if (eql(u8, checker, "worker_status")) return allocator.dupe(u8, std.mem.asBytes(&workerStatus()));
     if (eql(u8, checker, "request_journal")) return allocator.dupe(u8, std.mem.asBytes(&journal(false)));

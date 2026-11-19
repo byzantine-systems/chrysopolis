@@ -4,6 +4,7 @@
  * abi_differential.zig. */
 #include "check.h"
 
+#include <chrysopolis/beam_memory.h>
 #include <chrysopolis/orchestrator_abi.h>
 #include <chrysopolis/root_control.h>
 #include <chrysopolis/system_abi.h>
@@ -13,12 +14,14 @@
 
 /* Second inclusions go through macros so include sorting keeps them; each
  * must be a no-op behind its guard. */
+#define ABI_HEADER_MEMORY <chrysopolis/beam_memory.h>
 #define ABI_HEADER_ORCHESTRATOR <chrysopolis/orchestrator_abi.h>
 #define ABI_HEADER_ROOT_CONTROL <chrysopolis/root_control.h>
 #define ABI_HEADER_SYSTEM <chrysopolis/system_abi.h>
 #define ABI_HEADER_IDENTITY <chrysopolis/worker_identity.h>
 #define ABI_HEADER_PROTOCOL <chrysopolis/worker_protocol.h>
 #define ABI_HEADER_STATUS <chrysopolis/worker_status.h>
+#include ABI_HEADER_MEMORY
 #include ABI_HEADER_ORCHESTRATOR
 #include ABI_HEADER_ROOT_CONTROL
 #include ABI_HEADER_SYSTEM
@@ -33,6 +36,10 @@ static_assert(sizeof(chryso_root_status_header) == 88);
 static_assert(sizeof(chryso_root_child_status) == 80);
 static_assert(sizeof(chryso_root_event) == 32);
 static_assert(sizeof(chryso_root_status_page) == 16384);
+static_assert(sizeof(chryso_arena_status) == 256);
+static_assert(offsetof(chryso_arena_status, seq) == 16);
+static_assert(offsetof(chryso_arena_status, calls) == 40);
+static_assert(offsetof(chryso_arena_status, reserved) == 136);
 static_assert(offsetof(chryso_root_status_page, events) == 5048);
 static_assert(offsetof(chryso_root_status_header, applied_spec_generation) ==
               72);

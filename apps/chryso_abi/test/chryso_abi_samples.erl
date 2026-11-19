@@ -14,6 +14,7 @@ checkers() ->
         spec_bank,
         ctl_command,
         ctl_reply,
+        arena_status,
         worker_identity,
         worker_status,
         request_journal,
@@ -90,6 +91,25 @@ page(ctl_reply) ->
         version => ?CHRYSO_ABI_VERSION,
         result => ?CHRYSO_CTL_RESULT_OK,
         values => [5, 6, 7, 8]
+    });
+page(arena_status) ->
+    chryso_abi_codec:arena_status_to_binary(#{
+        magic => ?CHRYSO_MAGIC_ARENA,
+        version => ?CHRYSO_ABI_VERSION,
+        last_refused_call => ?CHRYSO_ARENA_CALL_MMAP,
+        last_refused_errno => 12,
+        seq => 9,
+        arena_base => 16#4000_0000,
+        arena_size => 16#2000_0000,
+        calls => [3, 4, 1, 1],
+        refused => 1,
+        fixed => 1,
+        fixed_relocated => 1,
+        mapped_bytes => 16#1_0000,
+        unmapped_bytes => 16#1000,
+        brk_high => 16#4001_0000,
+        map_low => 16#5fff_0000,
+        last_refused_len => 16#4000_0000
     });
 page(worker_identity) ->
     Header = chryso_abi_codec:worker_identity_header_to_binary(#{

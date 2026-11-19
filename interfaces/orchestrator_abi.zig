@@ -36,6 +36,7 @@ pub const magic = struct {
     pub const worker_status = wireMagic("CHRYWST1");
     pub const request = wireMagic("CHRYREQ1");
     pub const completion = wireMagic("CHRYCMP1");
+    pub const arena = wireMagic("CHRYMEM1");
 };
 
 pub const RootChildWireState = enum(u8) {
@@ -118,6 +119,15 @@ pub const CtlResult = enum(u16) {
     internal_error = 7,
     already_done = 8,
     stale = 9,
+};
+
+/// `ArenaStatus.last_refused_call`: the memory syscall refused most recently.
+pub const ArenaCall = enum(u16) {
+    none = 0,
+    brk = 1,
+    mmap = 2,
+    munmap = 3,
+    mprotect = 4,
 };
 
 // This is a decoder result, never a byte in a wire record.
@@ -454,6 +464,34 @@ pub const CtlReply = extern struct {
     reserved: [16]u8 = [_]u8{0} ** 16,
 };
 
+/// beam_server's arena counters, one record per open of /dev/chrysomem. Written
+/// and read inside beam_server only: the device copies the counters in one
+/// cothread step, so there is no sequence lock. Counters saturate and cover one
+/// BEAM incarnation. `calls` is indexed brk, mmap, munmap, mprotect. A refusal
+/// is a result in [-4095, -1], or a brk that returned another break.
+/// `fixed_relocated` counts MAP_FIXED requests answered at another address.
+/// `brk_high` and `map_low` are the highest break and lowest mapping returned,
+/// 0 until the first.
+pub const ArenaStatus = extern struct {
+    magic: u64,
+    version: u16,
+    last_refused_call: u16,
+    last_refused_errno: u32,
+    seq: u64,
+    arena_base: u64,
+    arena_size: u64,
+    calls: [4]u64,
+    refused: u64,
+    fixed: u64,
+    fixed_relocated: u64,
+    mapped_bytes: u64,
+    unmapped_bytes: u64,
+    brk_high: u64,
+    map_low: u64,
+    last_refused_len: u64,
+    reserved: [120]u8 = [_]u8{0} ** 120,
+};
+
 pub const WorkerIdentityHeader = extern struct {
     magic: u64,
     abi_version: u32,
@@ -561,6 +599,7 @@ comptime {
         SpecHeader,       SpecBank,             SpecPage,       CtlCommand,
         CtlReply,         WorkerIdentityHeader, WorkerIdentity, WorkerStatusHeader,
         WorkerStatus,     JournalHeader,        JournalEntry,   JournalPage,
+        ArenaStatus,
     }) |T| assertNoImplicitPadding(T);
 }
 
@@ -571,6 +610,7 @@ pub fn validate(diagnostic: *Diagnostic) !void {
         SpecHeader,       SpecBank,             SpecPage,       CtlCommand,
         CtlReply,         WorkerIdentityHeader, WorkerIdentity, WorkerStatusHeader,
         WorkerStatus,     JournalHeader,        JournalEntry,   JournalPage,
+        ArenaStatus,
     }) |T| try validateReservedDefaults(T, diagnostic);
     if (@sizeOf(RootStatusPage) != 16384 or @offsetOf(RootStatusPage, "events") != 5048) {
         diagnostic.* = .{ .path = "RootStatusPage", .invariant = "size and event offset" };
@@ -618,6 +658,8 @@ test "wire records have pinned sizes and offsets" {
     try std.testing.expectEqual(@as(usize, 334), @offsetOf(SpecBank, "reserved_tail"));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(CtlCommand));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(CtlReply));
+    try std.testing.expectEqual(@as(usize, 256), @sizeOf(ArenaStatus));
+    try std.testing.expectEqual(@as(usize, 136), @offsetOf(ArenaStatus, "reserved"));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(WorkerIdentityHeader));
     try std.testing.expectEqual(@as(usize, 4096), @sizeOf(WorkerIdentity));
     try std.testing.expectEqual(@as(usize, 88), @sizeOf(WorkerStatusHeader));

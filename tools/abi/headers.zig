@@ -6,4 +6,5 @@ pub const names = [_][]const u8{
     "worker_status.h",
     "worker_protocol.h",
     "system_abi.h",
+    "beam_memory.h",
 };
