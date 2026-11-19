@@ -65,6 +65,28 @@
           '';
       zigSdfTool = chryso.zigEnv.package { src = sdfToolSource; };
 
+      # One profile's system description, under the derivation name it has
+      # always had.
+      sdfNames = {
+        production = "chrysopolis-system-sdf";
+        restart = "chrysopolis-system-sdf-restart";
+        fallback = "chrysopolis-system-sdf-fallback";
+        nomap = "chrysopolis-system-sdf-nomap";
+      };
+      runGenSdf = tool: profile: out: ''
+        ${tool}/bin/gen-sdf \
+          ${config.packages.lions-stack}/${chryso.microkitBoard}.dtb \
+          ${config.packages.lionsos-src}/dep/sddf \
+          ${out} \
+          --profile ${profile}
+      '';
+      mkSdf =
+        profile:
+        pkgs.runCommand sdfNames.${profile} { } ''
+          mkdir -p $out
+          ${runGenSdf zigSdfTool profile "$out"}
+        '';
+
       # Which gen-sdf config blob lands in which ELF section, as data rather
       # than as twenty near-identical shell lines. The objcopy loop below is
       # generated from the typed system ABI, which keeps the mapping readable and
@@ -818,32 +840,22 @@
     in
     {
       packages = {
-        # Run gen-sdf to emit system.sdf and the per-PD config .data blobs.
-        # It parses the board DTB (from lions-stack) and probes the sDDF
-        # source tree for driver metadata.
-        sdf = pkgs.runCommand "chrysopolis-system-sdf" { } ''
-          mkdir -p $out
-          ${zigSdfTool}/bin/gen-sdf \
-            ${config.packages.lions-stack}/${chryso.microkitBoard}.dtb \
-            ${config.packages.lionsos-src}/dep/sddf \
-            $out
-        '';
-
-        # Same topology plus the test-only restart scaffolding:
-        #   --with-crasher       the faulting child of root (fault DETECTION),
-        #   --with-restart-debug the beam_server -> root channels that let a test
-        #                        restart a healthy driver or fault a real one.
-        # Both live in this one variant so the restart tests need a single extra
-        # image rather than one per concern.
-        sdf-restart = pkgs.runCommand "chrysopolis-system-sdf-restart" { } ''
-          mkdir -p $out
-          ${zigSdfTool}/bin/gen-sdf \
-            ${config.packages.lions-stack}/${chryso.microkitBoard}.dtb \
-            ${config.packages.lionsos-src}/dep/sddf \
-            $out \
-            --with-crasher \
-            --with-restart-debug
-        '';
+        # gen-sdf emits system.sdf, capacity.json and the per-PD config .data
+        # blobs for one named profile (tools/sdf/profiles.zig). It parses the
+        # board DTB (from lions-stack), probes the sDDF source tree for driver
+        # metadata, and refuses a topology that fails its capacity check.
+        #   production  the shipped topology
+        #   restart     plus the faulting child of root (fault DETECTION) and
+        #               the beam_server -> root channels that let a test restart
+        #               a healthy driver or fault a real one
+        #   fallback    the restart channels plus the fallback peer, without the
+        #               crasher, whose boot-time faults would only add noise to
+        #               the latency samples
+        #   nomap       the restart channels with Root's control pages unmapped
+        sdf = mkSdf "production";
+        sdf-restart = mkSdf "restart";
+        sdf-fallback = mkSdf "fallback";
+        sdf-nomap = mkSdf "nomap";
 
         # FAT disk image the fat fs_server serves to beam_server. Carries a
         # minimal OTP release (kernel + stdlib + the clean boot script) under
@@ -852,29 +864,6 @@
         # partition table (the blk virtualiser reads partition 0). BEAM
         # bytecode is platform-independent, so the host pkgs.erlang .beam
         # files load directly on the cross-built aarch64 ERTS.
-        # The restart SDF plus the fallback peer, without the crasher: its
-        # boot-time faults would only add noise to the latency samples.
-        sdf-fallback = pkgs.runCommand "chrysopolis-system-sdf-fallback" { } ''
-          mkdir -p $out
-          ${zigSdfTool}/bin/gen-sdf \
-            ${config.packages.lions-stack}/${chryso.microkitBoard}.dtb \
-            ${config.packages.lionsos-src}/dep/sddf \
-            $out \
-            --with-restart-debug \
-            --with-fallback-peer
-        '';
-
-        # The restart SDF with Root's control pages left unmapped.
-        sdf-nomap = pkgs.runCommand "chrysopolis-system-sdf-nomap" { } ''
-          mkdir -p $out
-          ${zigSdfTool}/bin/gen-sdf \
-            ${config.packages.lions-stack}/${chryso.microkitBoard}.dtb \
-            ${config.packages.lionsos-src}/dep/sddf \
-            $out \
-            --with-restart-debug \
-            --without-control-pages
-        '';
-
         disk = mkDisk { };
 
         # Negative controls for orch-driver-smoke. Each mutates one rule, and

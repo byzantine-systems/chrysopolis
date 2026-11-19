@@ -102,6 +102,18 @@ pub fn build(b: *std.Build) void {
         abi.pool.transport.completion.size,
     });
 
+    abi_options.addOption(u8, "pool_child_base", abi.pool.child_base);
+    abi_options.addOption(u8, "pool_beam_channel_base", abi.pool.transport.beam_channel_base);
+    abi_options.addOption([2]u64, "pool_class_counts", .{ abi.pool.classes[0].count, abi.pool.classes[1].count });
+    abi_options.addOption([2]u64, "pool_class_heaps", .{ abi.pool.classes[0].heap_size, abi.pool.classes[1].heap_size });
+    abi_options.addOption([2]u64, "pool_class_stacks", .{ abi.pool.classes[0].stack_size, abi.pool.classes[1].stack_size });
+
+    // Test-only: builds whose topology must fail the capacity check. The
+    // shipped generator is built with none, which adds nothing.
+    const CapacityTest = enum { none, overflow, collision };
+    const tool_options = b.addOptions();
+    tool_options.addOption(CapacityTest, "capacity_test", b.option(CapacityTest, "capacity-test", "Plant a capacity violation (tests only)") orelse .none);
+
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("system.zig"),
         .target = target,
@@ -109,6 +121,19 @@ pub fn build(b: *std.Build) void {
     });
     exe_mod.addImport("sdf", sdfgen.module("sdf"));
     exe_mod.addOptions("runtime_abi", abi_options);
+    exe_mod.addOptions("options", tool_options);
+
+    // The pure core's laws. Neither file imports sdfgen, so they also run
+    // under plain `zig test`, which is how the tools-sdf-test check runs them.
+    const test_step = b.step("test", "Run the capacity and profile laws");
+    for ([_][]const u8{ "capacity_test.zig", "profiles.zig" }) |root_file| {
+        const tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path(root_file),
+            .target = target,
+            .optimize = optimize,
+        }) });
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
 
     const exe = b.addExecutable(.{
         .name = "gen-sdf",
