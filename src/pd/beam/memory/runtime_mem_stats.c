@@ -130,7 +130,9 @@ static chryso_arena_call wire_call(runtime_mem_call call) {
 
 void runtime_mem_stats_encode(const runtime_mem_stats *stats,
                               uint64_t arena_base, uint64_t arena_size,
-                              uint64_t incarnation, chryso_arena_status *out) {
+                              uint64_t incarnation,
+                              const runtime_arena_view *view,
+                              chryso_arena_status *out) {
   /* Written in place: no 256-byte temporary on the caller's cothread stack.
    * The record has no padding (the generated header pins every offset), so
    * the memset leaves every byte the members do not set, the reserved ones
@@ -160,4 +162,9 @@ void runtime_mem_stats_encode(const runtime_mem_stats *stats,
   out->incarnation = incarnation;
   out->relocated_pages = stats->relocated_pages;
   out->map_start = stats->map_start;
+  out->map_top = view->map_top;
+  out->live_pages = view->live_pages;
+  out->hole_pages = view->hole_pages;
+  out->none_pages = view->none_pages;
+  out->zeroed_pages = view->zeroed_pages;
 }

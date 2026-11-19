@@ -629,6 +629,22 @@
           touch $out
         '';
 
+        # The arena's bump control is a build of its own. Its marker symbol
+        # must be in the control ELF and in no shipped or traced one.
+        arena-bump-absent = pkgs.runCommand "chrysopolis-arena-bump-absent" { } ''
+          nm=${chryso.llvm.libllvm}/bin/llvm-nm
+          $nm ${config.packages.beam-zig-arena-bump}/bin/beam_test.elf | grep ' chryso_arena_bump$' >/dev/null ||
+            { echo "arena-bump-absent: control ELF has no chryso_arena_bump" >&2; exit 1; }
+          for elf in ${config.packages.beam-zig}/bin/beam_server.elf ${config.packages.beam-zig}/bin/beam_test.elf \
+            ${config.packages.beam-zig-trace}/bin/beam_test.elf; do
+            if $nm "$elf" | grep ' chryso_arena_bump$' >/dev/null; then
+              echo "arena-bump-absent: $elf carries the bump control" >&2
+              exit 1
+            fi
+          done
+          touch $out
+        '';
+
         # Root's restart topology as the Microkit tool actually built it:
         # which PDs fault to Root, their entry and priority, Root's TCB caps
         # and the notification caps between Root and its peers, read from
@@ -651,6 +667,7 @@
           ${checkTopology "production" config.packages.arena-dump-image config.packages.sdf}
           ${checkTopology "production" config.packages.arena-mcs0-image config.packages.sdf}
           ${checkTopology "production" config.packages.arena-sbc-image config.packages.sdf}
+          ${checkTopology "production" config.packages.arena-bump-image config.packages.sdf}
           ${checkTopology "restart" config.packages.restart-image config.packages.sdf-restart}
           ${checkTopology "restart" config.packages.budget-decay-image config.packages.sdf-restart}
           ${checkTopology "fallback" config.packages.fallback-image config.packages.sdf-fallback}

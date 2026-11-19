@@ -36,6 +36,7 @@
         {
           diagnostic ? false,
           trace ? false,
+          arenaBump ? false,
         }:
         pkgs.stdenvNoCC.mkDerivation {
           name =
@@ -43,6 +44,8 @@
               "beam-zig-diagnostic"
             else if trace then
               "beam-zig-trace"
+            else if arenaBump then
+              "beam-zig-arena-bump"
             else
               "beam-zig";
           # Built only after the committed system JSON matches its generator.
@@ -131,6 +134,7 @@
             ln -s ${beamZigDeps} "$ZIG_GLOBAL_CACHE_DIR"/p
             zig build --prefix $out ${pkgs.lib.optionalString diagnostic "-Ddiagnostic=true"} \
               ${pkgs.lib.optionalString trace "-Dtrace=true"} \
+              ${pkgs.lib.optionalString arenaBump "-Darena-bump=true"} \
               -Dboard-dir=${chryso.boardDir} \
               -Dboard=${chryso.microkitBoard} \
               -Dsddf=${config.packages.lionsos-src}/dep/sddf \
@@ -407,6 +411,9 @@
         # The wake-path trace and /dev/chrysotrace (runtime_trace.h); never
         # shipped, built in CI so the hooks cannot rot.
         beam-zig-trace = mkBeamZig { trace = true; };
+        # The arena's negative control (runtime_arena.h, CHRYSO_ARENA_BUMP):
+        # freed pages are never reused. Only arena-bump-image uses it.
+        beam-zig-arena-bump = mkBeamZig { arenaBump = true; };
 
         # Aliases kept so existing `nix build .#<attr>` invocations resolve.
         elf = config.packages.beam-zig;

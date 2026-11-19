@@ -34,6 +34,7 @@
         "arena-dump-image"
         "arena-mcs0-image"
         "arena-sbc-image"
+        "arena-bump-image"
       ];
 
       manifest = pkgs.writeText "testbed-manifest.json" (

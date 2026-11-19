@@ -17,6 +17,7 @@ static const runtime_status_t all_statuses[] = {
     RUNTIME_STATUS_CONFIG_NET,
     RUNTIME_STATUS_CONFIG_LWIP,
     RUNTIME_STATUS_CONFIG_NET_PAIR,
+    RUNTIME_STATUS_CONFIG_HEAP,
     RUNTIME_STATUS_COTHREAD_ALLOC,
     RUNTIME_STATUS_FS_COMMAND,
     RUNTIME_STATUS_FS_MOUNT,
@@ -37,7 +38,7 @@ static void test_config_failure_policy(void) {
     CHECK(runtime_status_is_config_failure(status) == config);
   }
   CHECK(!runtime_status_is_config_failure(RUNTIME_STATUS_OK));
-  CHECK(!runtime_status_is_config_failure((runtime_status_t)7));
+  CHECK(!runtime_status_is_config_failure((runtime_status_t)8));
 }
 
 static void test_every_status_has_text(void) {

@@ -1001,6 +1001,18 @@
           };
         };
 
+        # The arena's negative control: the sbc arm on a beam_server built with
+        # -Darena-bump, so freed pages are never reused and the churn smoke's
+        # workload must exhaust the arena. The zero fixture reports same=0.
+        arena-bump-image = mkSel4Image {
+          imgName = "sel4-beam-arena-bump-image";
+          beamElf = "${config.packages.beam-zig-arena-bump}/bin/beam_test.elf";
+          arenaFixture = "zero";
+          ertsArgs = {
+            mb_mmsbc = 0;
+          };
+        };
+
         # The ERTS test topology with the wake-path trace built in. For
         # debugging the cothread and poll paths; see runtime_trace.h.
         trace-image = mkSel4Image {

@@ -1,6 +1,8 @@
 #ifndef CHRYSOPOLIS_RUNTIME_MEM_STATS_H
 #define CHRYSOPOLIS_RUNTIME_MEM_STATS_H 1
 
+#include "runtime_arena.h"
+
 #include <chrysopolis/beam_memory.h>
 
 #include <stdbool.h>
@@ -46,9 +48,11 @@
  * state unchanged. Unchecked errors: a null stats, event or out.
  *
  * runtime_mem_stats_encode writes the generated ArenaStatus record that
- * /dev/chrysomem serves. Every state encodes to a record its checker
- * accepts. last_refused_call is none until the first refusal, which relies
- * on refused saturating rather than wrapping back to 0.
+ * /dev/chrysomem serves, with the arena's own view (runtime_arena.h) copied
+ * into map_top, live_pages, hole_pages, none_pages and zeroed_pages. Every
+ * state encodes to a record its checker accepts. last_refused_call is none
+ * until the first refusal, which relies on refused saturating rather than
+ * wrapping back to 0.
  */
 
 /* ENOMEM as the Linux AArch64 syscall ABI and musl number it. Pure units do
@@ -110,6 +114,8 @@ void runtime_mem_stats_observe(runtime_mem_stats *stats,
 
 void runtime_mem_stats_encode(const runtime_mem_stats *stats,
                               uint64_t arena_base, uint64_t arena_size,
-                              uint64_t incarnation, chryso_arena_status *out);
+                              uint64_t incarnation,
+                              const runtime_arena_view *view,
+                              chryso_arena_status *out);
 
 #endif

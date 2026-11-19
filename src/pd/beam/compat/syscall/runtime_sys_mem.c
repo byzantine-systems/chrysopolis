@@ -1,10 +1,12 @@
 /*
- * Memory syscall observation and /dev/chrysomem (runtime_sys_mem.h).
- * Measurement only: every handler returns exactly what the displaced libc
- * handler returned, so the arena's behaviour is the upstream bump
- * allocator's.
+ * beam_server's memory syscalls and /dev/chrysomem (runtime_sys_mem.h).
+ * The pure arena (runtime_arena.h) decides every brk, mmap, munmap and
+ * mprotect over beam_heap. This file decodes the arguments, maps results to
+ * errnos, zeroes what the arena says to zero, and records each call in
+ * runtime_mem_stats and the trace ring.
  */
 #include "runtime_sys_mem.h"
+#include "runtime_arena.h"
 #include "runtime_config.h"
 #include "runtime_ctl_device.h"
 #include "runtime_fd.h"
@@ -16,6 +18,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdckdint.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -36,10 +39,24 @@ static_assert(runtime_mem_enomem == ENOMEM,
 /* The arena's page size, as LionsOS mem.c rounds mmap lengths. */
 static constexpr uint64_t arena_page_size = 4096;
 static_assert(BEAM_HEAP_SIZE % arena_page_size == 0);
+static constexpr size_t arena_words = BEAM_HEAP_SIZE / arena_page_size / 64;
+static_assert(BEAM_HEAP_SIZE / arena_page_size % 64 == 0,
+              "a whole number of bitmap words, so no tail bits");
 
-/* Cooperative cothreads on one core: a handler runs to completion. */
+/* .bss, so a BEAM restart zeroes them and every incarnation starts from an
+ * empty arena. Nothing in it crosses a restart, which is sound because every
+ * page is zeroed when handed out readable. Cooperative cothreads on one core:
+ * a handler runs to completion. */
+static runtime_arena arena;
+static uint64_t arena_mapped[arena_words];
+static uint64_t arena_none[arena_words];
 static runtime_mem_stats mem_stats;
-static muslcsys_syscall_t previous[runtime_mem_call_count];
+
+#ifdef CHRYSO_ARENA_BUMP
+/* Present only in the negative-control build: arena-bump-absent checks that
+ * no shipped beam_server carries it. */
+[[__gnu__::__used__]] const char chryso_arena_bump[] = "arena-bump";
+#endif
 
 /* A length fits the trace record's low 32 bits because the arena does. */
 static_assert(BEAM_HEAP_SIZE <= UINT32_MAX);
@@ -53,21 +70,50 @@ static const runtime_trace_event trace_kind[runtime_mem_call_count] = {
     [runtime_mem_mprotect] = runtime_trace_mem_mprotect,
 };
 
-static long forward(runtime_mem_call call, va_list ap) {
-  return previous[call] != nullptr ? previous[call](ap) : -ENOSYS;
-}
-
 static void observe(const runtime_mem_event *event, int64_t trace_b) {
   runtime_mem_stats_observe(&mem_stats, event, arena_page_size);
   runtime_trace(trace_kind[event->call], (int64_t)event->result, trace_b);
 }
 
+/* The bytes are inside beam_heap: the arena only names pages it owns. */
+static void zero(const runtime_arena_step *step) {
+  if (step->zero_len != 0) {
+    memset((void *)(uintptr_t)step->zero_from, 0, (size_t)step->zero_len);
+  }
+}
+
+/* Linux's errnos for each refusal: EINVAL for a malformed request, ENOMEM
+ * when the address space cannot hold it. munmap of a range it does not own
+ * (the brk window, outside the arena) is EINVAL, as Linux gives for a range
+ * outside the process's map. */
+static long errno_of(runtime_mem_call call, runtime_arena_result r) {
+  switch (r) {
+  case runtime_arena_ok:
+    return 0;
+  case runtime_arena_zero_length:
+  case runtime_arena_not_aligned:
+    return -EINVAL;
+  case runtime_arena_outside:
+  case runtime_arena_overlaps_brk:
+    return call == runtime_mem_munmap ? -EINVAL : -ENOMEM;
+  case runtime_arena_not_mapped:
+  case runtime_arena_exhausted:
+    return -ENOMEM;
+  }
+  return -EINVAL;
+}
+
+bool runtime_sys_mem_init(void) {
+  return runtime_arena_init(&arena, (uint64_t)beam_heap_start, BEAM_HEAP_SIZE,
+                            arena_page_size, arena_mapped, arena_none,
+                            arena_words) == runtime_arena_ok;
+}
+
 long runtime_sys_mem_brk(va_list ap) {
-  va_list copy;
-  va_copy(copy, ap);
   const uint64_t request = (uint64_t)va_arg(ap, long);
-  const long result = forward(runtime_mem_brk, copy);
-  va_end(copy);
+  const runtime_arena_step step = runtime_arena_brk(&arena, request);
+  /* Linux shape: the break, new on success and current on refusal. */
+  const long result = (long)step.addr;
   observe(&(runtime_mem_event){.call = runtime_mem_brk,
                                .addr = request,
                                .result = result},
@@ -76,19 +122,31 @@ long runtime_sys_mem_brk(va_list ap) {
 }
 
 long runtime_sys_mem_mmap(va_list ap) {
-  va_list copy;
-  va_copy(copy, ap);
   const uint64_t hint = (uint64_t)va_arg(ap, long);
   const uint64_t len = runtime_sys_arg_size(va_arg(ap, long));
-  (void)va_arg(ap, long); /* prot */
+  const int prot = runtime_sys_arg_int(va_arg(ap, long));
   const int flags = runtime_sys_arg_int(va_arg(ap, long));
-  const long result = forward(runtime_mem_mmap, copy);
-  va_end(copy);
+  const bool fixed = (flags & MAP_FIXED) != 0;
+  long result = -ENOMEM;
+  /* Anonymous memory only, as LionsOS mem.c. The hint is ignored without
+   * MAP_FIXED, as Linux may. */
+  if ((flags & MAP_ANONYMOUS) != 0) {
+    const bool none = prot == PROT_NONE;
+    const runtime_arena_step step =
+        fixed ? runtime_arena_map_fixed(&arena, hint, len, none)
+              : runtime_arena_map(&arena, len, none);
+    if (step.result == runtime_arena_ok) {
+      zero(&step);
+      result = (long)step.addr;
+    } else {
+      result = errno_of(runtime_mem_mmap, step.result);
+    }
+  }
   /* A refused request can exceed the arena, so the length saturates. */
   const uint64_t traced_len = len > UINT32_MAX ? UINT32_MAX : len;
   const uint64_t packed = traced_len | ((uint64_t)(uint32_t)flags << 32);
   observe(&(runtime_mem_event){.call = runtime_mem_mmap,
-                               .fixed = (flags & MAP_FIXED) != 0,
+                               .fixed = fixed,
                                .addr = hint,
                                .len = len,
                                .result = result},
@@ -97,12 +155,10 @@ long runtime_sys_mem_mmap(va_list ap) {
 }
 
 long runtime_sys_mem_munmap(va_list ap) {
-  va_list copy;
-  va_copy(copy, ap);
   const uint64_t addr = (uint64_t)va_arg(ap, long);
   const uint64_t len = runtime_sys_arg_size(va_arg(ap, long));
-  const long result = forward(runtime_mem_munmap, copy);
-  va_end(copy);
+  const runtime_arena_step step = runtime_arena_unmap(&arena, addr, len);
+  const long result = errno_of(runtime_mem_munmap, step.result);
   observe(&(runtime_mem_event){.call = runtime_mem_munmap,
                                .addr = addr,
                                .len = len,
@@ -112,34 +168,29 @@ long runtime_sys_mem_munmap(va_list ap) {
 }
 
 long runtime_sys_mem_mprotect(va_list ap) {
-  va_list copy;
-  va_copy(copy, ap);
   const uint64_t addr = (uint64_t)va_arg(ap, long);
   const uint64_t len = runtime_sys_arg_size(va_arg(ap, long));
-  const long result = forward(runtime_mem_mprotect, copy);
-  va_end(copy);
+  const int prot = runtime_sys_arg_int(va_arg(ap, long));
+  const bool none = prot == PROT_NONE;
+  runtime_arena_step step = runtime_arena_protect(&arena, addr, len, none);
+  /* Each call commits one PROT_NONE run. The arena validated the whole range
+   * first, so the rest cannot be refused, and each run strictly advances. */
+  uint64_t end = 0;
+  const bool has_end = !ckd_add(&end, addr, len);
+  while (step.result == runtime_arena_ok) {
+    zero(&step);
+    if (step.resume == 0 || !has_end || step.resume >= end) {
+      break;
+    }
+    step = runtime_arena_protect(&arena, step.resume, end - step.resume, none);
+  }
+  const long result = errno_of(runtime_mem_mprotect, step.result);
   observe(&(runtime_mem_event){.call = runtime_mem_mprotect,
                                .addr = addr,
                                .len = len,
                                .result = result},
           (int64_t)len);
   return result;
-}
-
-void runtime_sys_mem_brk_chain(muslcsys_syscall_t p) {
-  previous[runtime_mem_brk] = p;
-}
-
-void runtime_sys_mem_mmap_chain(muslcsys_syscall_t p) {
-  previous[runtime_mem_mmap] = p;
-}
-
-void runtime_sys_mem_munmap_chain(muslcsys_syscall_t p) {
-  previous[runtime_mem_munmap] = p;
-}
-
-void runtime_sys_mem_mprotect_chain(muslcsys_syscall_t p) {
-  previous[runtime_mem_mprotect] = p;
 }
 
 const runtime_mem_stats *runtime_mem_stats_current(void) { return &mem_stats; }
@@ -169,8 +220,9 @@ static ssize_t mem_read(void *data, size_t count, int fd) {
     return -EIO;
   }
   /* One cothread step with no yield, so the counters are one snapshot. */
+  const runtime_arena_view view = runtime_arena_observe(&arena);
   runtime_mem_stats_encode(&mem_stats, (uint64_t)beam_heap_start,
-                           BEAM_HEAP_SIZE, beam_restart_generation(),
+                           BEAM_HEAP_SIZE, beam_restart_generation(), &view,
                            &mem_record);
   memcpy(data, &mem_record, sizeof mem_record);
   e->file_ptr = (off_t)sizeof mem_record;

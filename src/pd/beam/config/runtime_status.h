@@ -19,6 +19,7 @@ typedef enum {
   RUNTIME_STATUS_CONFIG_NET = 4,
   RUNTIME_STATUS_CONFIG_LWIP = 5,
   RUNTIME_STATUS_CONFIG_NET_PAIR = 6,
+  RUNTIME_STATUS_CONFIG_HEAP = 7,
   RUNTIME_STATUS_COTHREAD_ALLOC = 32,
   RUNTIME_STATUS_FS_COMMAND = 33,
   RUNTIME_STATUS_FS_MOUNT = 34,
@@ -34,7 +35,7 @@ typedef enum {
 [[__nodiscard__]] static inline bool
 runtime_status_is_config_failure(runtime_status_t status) {
   return status >= RUNTIME_STATUS_CONFIG_SERIAL &&
-         status <= RUNTIME_STATUS_CONFIG_NET_PAIR;
+         status <= RUNTIME_STATUS_CONFIG_HEAP;
 }
 
 /* The exit code Root receives for a status: its low byte. */

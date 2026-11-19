@@ -6,15 +6,20 @@
 #include <stdbool.h>
 
 /*
- * Observes the arena's memory syscalls without changing them. Each handler
- * (runtime_syscall_handlers.h) passes its arguments to the handler libc_init
- * installed (LionsOS mem.c), returns that handler's result unchanged, and
- * records the call in runtime_mem_stats and, in traced builds, the trace
- * ring.
+ * beam_server owns its arena. runtime_syscalls_register_memory defines the
+ * four memory syscalls before libc_init, which then runs with no heap, so
+ * LionsOS mem.c never runs and every allocation, the ones inside libc_init
+ * included, goes through the pure arena (runtime_arena.h) over beam_heap:
+ * freed pages are reused, MAP_FIXED is answered at its own address or
+ * refused, and every page handed out readable, or committed from PROT_NONE,
+ * is zeroed first. PROT_NONE reservations cost no zeroing. mremap stays
+ * unregistered, so musl's realloc copies, then frees through munmap.
  *
- * Registered with libc_redefine_syscall after libc_init, so allocations made
- * inside libc_init itself are not counted. The counters live in .bss, which a
- * BEAM restart zeroes, so they count one incarnation.
+ * Each call is also recorded in runtime_mem_stats and, in traced builds, the
+ * trace ring. The arena, its bitmaps and the counters live in .bss, which a
+ * BEAM restart zeroes, so each incarnation starts from an empty arena and the
+ * counters count one incarnation. Under the bump law map_start - map_low ==
+ * mapped_pages * page holds only in the CHRYSO_ARENA_BUMP control build.
  *
  * Trace records (runtime_trace_ring.h), a and b per kind:
  *   mem_brk       result, requested break
@@ -26,10 +31,15 @@
  * does (two's complement), and a reader takes the bits back as unsigned.
  *
  * /dev/chrysomem, O_RDONLY, every image: each open yields one ArenaStatus
- * record (chryso_arena_status, 256 bytes), then EOF. Reopen to read again.
+ * record (chryso_arena_status, 256 bytes) with the arena's own view, then
+ * EOF. Reopen to read again.
  * Short buffer -EMSGSIZE, any other access mode -EACCES. Reading makes no
  * memory syscall, so it does not move the counters it reports.
  */
+
+/* Initialise the arena over beam_heap. False when the region's address or
+ * size cannot hold one, a configuration fault. Before libc_init. */
+[[__nodiscard__]] bool runtime_sys_mem_init(void);
 
 /* The counters for this incarnation. */
 [[__nodiscard__]] const runtime_mem_stats *runtime_mem_stats_current(void);

@@ -14,6 +14,7 @@
  */
 #include "runtime_syscalls.h"
 #include "runtime_console.h"
+#include "runtime_sys_mem.h"
 #include "runtime_syscall_handlers.h"
 
 #include <lions/posix/posix.h>
@@ -83,18 +84,33 @@ struct syscall_replacement {
 };
 
 /* Slots libc_init or libc_init_file already claimed. The lifecycle seeds the
- * DRBG right after registration. The memory syscalls only observe and chain
- * to libc's mem.c (runtime_sys_mem.c). */
+ * DRBG right after registration. */
 static const struct syscall_replacement replaced_syscalls[] = {
-    {SYS_brk, runtime_sys_mem_brk, runtime_sys_mem_brk_chain},
-    {SYS_mmap, runtime_sys_mem_mmap, runtime_sys_mem_mmap_chain},
-    {SYS_munmap, runtime_sys_mem_munmap, runtime_sys_mem_munmap_chain},
-    {SYS_mprotect, runtime_sys_mem_mprotect, runtime_sys_mem_mprotect_chain},
     {SYS_clock_gettime, runtime_sys_clock_gettime,
      runtime_sys_clock_gettime_chain},
     {SYS_getrandom, runtime_sys_getrandom, nullptr},
     {SYS_openat, runtime_sys_openat, runtime_sys_openat_chain},
 };
+
+/* Defined before libc_init, which runs with no heap and so leaves these
+ * slots empty: the arena owns memory from libc's first allocation. */
+static const struct syscall_binding memory_syscalls[] = {
+    {SYS_brk, runtime_sys_mem_brk},
+    {SYS_mmap, runtime_sys_mem_mmap},
+    {SYS_munmap, runtime_sys_mem_munmap},
+    {SYS_mprotect, runtime_sys_mem_mprotect},
+};
+
+bool runtime_syscalls_register_memory(void) {
+  if (!runtime_sys_mem_init()) {
+    return false;
+  }
+  for (size_t i = 0; i < sizeof memory_syscalls / sizeof memory_syscalls[0];
+       i++) {
+    libc_define_syscall(memory_syscalls[i].nr, memory_syscalls[i].handler);
+  }
+  return true;
+}
 
 void runtime_syscalls_register(void) {
   for (size_t i = 0; i < sizeof defined_syscalls / sizeof defined_syscalls[0];

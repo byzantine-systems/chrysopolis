@@ -289,6 +289,12 @@ static runtime_mem_event draw_event(prop_rng *rng) {
 static constexpr uint64_t arena_base = 0x40000000;
 static constexpr uint64_t arena_size = 0x20000000;
 static constexpr uint64_t incarnation = 3;
+/* Distinct values, so a field copied into the wrong slot fails. */
+static const runtime_arena_view view = {.map_top = 0x5fff0000,
+                                        .live_pages = 11,
+                                        .hole_pages = 5,
+                                        .none_pages = 3,
+                                        .zeroed_pages = 7};
 
 static uint16_t wire_call_of(runtime_mem_call call) {
   static const uint16_t wire[runtime_mem_call_count] = {
@@ -303,7 +309,7 @@ static uint16_t wire_call_of(runtime_mem_call call) {
 static bool encodes_faithfully(const runtime_mem_stats *s) {
   chryso_arena_status out;
   memset(&out, 0xaa, sizeof out);
-  runtime_mem_stats_encode(s, arena_base, arena_size, incarnation, &out);
+  runtime_mem_stats_encode(s, arena_base, arena_size, incarnation, &view, &out);
   uint8_t bytes[sizeof out];
   memcpy(bytes, &out, sizeof out);
   if (chryso_check_arena_status(bytes, sizeof bytes) != chryso_abi_reject_ok) {
@@ -330,6 +336,10 @@ static bool encodes_faithfully(const runtime_mem_stats *s) {
          out.mapped_pages == s->mapped_pages &&
          out.relocated_pages == s->relocated_pages &&
          out.map_start == s->map_start && out.incarnation == incarnation &&
+         out.map_top == view.map_top && out.live_pages == view.live_pages &&
+         out.hole_pages == view.hole_pages &&
+         out.none_pages == view.none_pages &&
+         out.zeroed_pages == view.zeroed_pages &&
          out.last_refused_call == (any ? wire_call_of(s->last_refused_call)
                                        : chryso_arena_call_none) &&
          out.last_refused_errno == (any ? s->last_refused_errno : 0) &&
@@ -424,7 +434,8 @@ static void test_encode_rows(void) {
   s = after(s, ev(runtime_mem_munmap, 0x40000000, 4096, -22));
   CHECK(encodes_faithfully(&s));
   chryso_arena_status out;
-  runtime_mem_stats_encode(&s, arena_base, arena_size, incarnation, &out);
+  runtime_mem_stats_encode(&s, arena_base, arena_size, incarnation, &view,
+                           &out);
   CHECK(out.last_refused_call == chryso_arena_call_munmap);
   CHECK_EQ_U64(out.last_refused_errno, 22);
   runtime_mem_stats saturated = {.seq = UINT64_MAX, .refused = UINT64_MAX};

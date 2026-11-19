@@ -56,7 +56,10 @@ static void runtime_libc_init(bool network_enabled) {
     beam_socket_config.tcp_socket_hup = NULL;
     config = &beam_socket_config;
   }
-  libc_init(config, (void *)beam_heap_start, BEAM_HEAP_SIZE);
+  /* No heap: runtime_syscalls_register_memory already gave the arena brk,
+   * mmap, munmap and mprotect, and a heap here would install LionsOS mem.c
+   * over beam_heap instead. */
+  libc_init(config, NULL, 0);
 }
 
 runtime_status_t runtime_lifecycle_start(void) {
@@ -84,6 +87,9 @@ runtime_status_t runtime_lifecycle_start(void) {
    * syscall path from these globals. Active filesystem work needs cothreads
    * and therefore happens only after thread_init below. */
   runtime_fs_bind();
+  if (!runtime_syscalls_register_memory()) {
+    return RUNTIME_STATUS_CONFIG_HEAP;
+  }
   runtime_libc_init(network_enabled);
   runtime_syscalls_register();
   rng_init();

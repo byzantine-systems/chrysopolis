@@ -117,6 +117,12 @@
       "shipped beam_server and beam_test ELFs carry no trace storage, checked against a traced control ELF"
     ]
   },
+  "arena-bump-absent": {
+    "kind": "generated-artifact",
+    "protects": [
+      "the arena's no-reuse control is built only into arena-bump-image, never into a shipped or traced beam_server, checked against the control ELF"
+    ]
+  },
   "test-only-patches": {
     "kind": "pure",
     "protects": [
