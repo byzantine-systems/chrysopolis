@@ -205,6 +205,7 @@
     .{ .name = "arena_status_no_refusal", .checker = "arena_status", .edits = .{ .{ .set = .{ .field = "last_refused_call", .value = 0 } }, .{ .set = .{ .field = "last_refused_errno", .value = 0 } } }, .expect = .ok },
     .{ .name = "arena_status_saturated", .checker = "arena_status", .edits = .{ .{ .set = .{ .field = "seq", .value = 0xffff_ffff_ffff_ffff } }, .{ .set = .{ .field = "refused", .value = 0xffff_ffff_ffff_ffff } } }, .expect = .ok },
     .{ .name = "arena_status_pages_saturated", .checker = "arena_status", .edits = .{ .{ .set = .{ .field = "mapped_pages", .value = 0xffff_ffff_ffff_ffff } }, .{ .set = .{ .field = "incarnation", .value = 0xffff_ffff_ffff_ffff } } }, .expect = .ok },
+    .{ .name = "arena_status_view_saturated", .checker = "arena_status", .edits = .{ .{ .set = .{ .field = "live_pages", .value = 0xffff_ffff_ffff_ffff } }, .{ .set = .{ .field = "zeroed_pages", .value = 0xffff_ffff_ffff_ffff } } }, .expect = .ok },
     .{ .name = "arena_status_magic", .checker = "arena_status", .base = .zeroes, .expect = .magic },
     .{ .name = "arena_status_reply_magic", .checker = "arena_status", .edits = .{.{ .set = .{ .field = "magic", .value = 0x3150455259524843 } }}, .expect = .magic },
     .{ .name = "arena_status_version", .checker = "arena_status", .edits = .{.{ .set = .{ .field = "version", .value = 2 } }}, .expect = .version },

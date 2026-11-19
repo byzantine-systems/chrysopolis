@@ -114,7 +114,12 @@ page(arena_status) ->
         mapped_pages => 16,
         incarnation => 2,
         relocated_pages => 1,
-        map_start => 16#6000_0000
+        map_start => 16#6000_0000,
+        map_top => 16#5fff_0000,
+        live_pages => 15,
+        hole_pages => 1,
+        none_pages => 4,
+        zeroed_pages => 12
     });
 page(erts_args) ->
     Unused = #{flag => ?CHRYSO_ERTS_FLAG_NONE, value => 0},

@@ -28,7 +28,7 @@ static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
               "ArenaStatus is copied out in wire layout");
 
 static_assert(sizeof(chryso_arena_status) == 256 &&
-                  offsetof(chryso_arena_status, reserved) + 88 == 256,
+                  offsetof(chryso_arena_status, reserved) + 48 == 256,
               "the record handed out is the pinned 256 bytes, reserved last");
 static_assert(runtime_mem_enomem == ENOMEM,
               "the pure unit's ENOMEM is the libc's");

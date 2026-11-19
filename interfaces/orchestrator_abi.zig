@@ -498,6 +498,12 @@ pub const CtlReply = extern struct {
 /// the top before the first observed mmap, so under a bump allocator
 /// `map_start - map_low == mapped_pages * page size`. `incarnation` is the
 /// snapshot generation: 1 on the cold boot, then one more per restart.
+/// The arena's own view follows: `map_top` is its lowest mapped page (the top
+/// while nothing is mapped), `live_pages` the pages mapped now, `hole_pages`
+/// the free pages above `map_top`, `none_pages` the live `PROT_NONE` pages and
+/// `zeroed_pages` the pages it zeroed. A recycler breaks the bump equation on
+/// purpose and keeps `arena_base + arena_size - map_top ==
+/// (live_pages + hole_pages) * page size`.
 pub const ArenaStatus = extern struct {
     magic: u64,
     version: u16,
@@ -519,7 +525,12 @@ pub const ArenaStatus = extern struct {
     incarnation: u64,
     relocated_pages: u64,
     map_start: u64,
-    reserved: [88]u8 = [_]u8{0} ** 88,
+    map_top: u64,
+    live_pages: u64,
+    hole_pages: u64,
+    none_pages: u64,
+    zeroed_pages: u64,
+    reserved: [48]u8 = [_]u8{0} ** 48,
 };
 
 pub const ErtsArg = extern struct {
@@ -713,7 +724,8 @@ test "wire records have pinned sizes and offsets" {
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(ErtsArg));
     try std.testing.expectEqual(@as(usize, 128), @sizeOf(ErtsArgs));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(ErtsArgs, "entries"));
-    try std.testing.expectEqual(@as(usize, 168), @offsetOf(ArenaStatus, "reserved"));
+    try std.testing.expectEqual(@as(usize, 208), @offsetOf(ArenaStatus, "reserved"));
+    try std.testing.expectEqual(@as(usize, 168), @offsetOf(ArenaStatus, "map_top"));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(WorkerIdentityHeader));
     try std.testing.expectEqual(@as(usize, 4096), @sizeOf(WorkerIdentity));
     try std.testing.expectEqual(@as(usize, 88), @sizeOf(WorkerStatusHeader));

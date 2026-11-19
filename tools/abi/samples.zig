@@ -50,7 +50,7 @@ pub fn ctlReply() abi.CtlReply {
 }
 
 pub fn arenaStatus() abi.ArenaStatus {
-    return .{ .magic = abi.magic.arena, .version = abi.abi_version, .last_refused_call = @intFromEnum(abi.ArenaCall.mmap), .last_refused_errno = 12, .seq = 9, .arena_base = 0x4000_0000, .arena_size = 0x2000_0000, .calls = .{ 3, 4, 1, 1 }, .refused = 1, .fixed = 1, .fixed_relocated = 1, .mapped_bytes = 0x1_0000, .unmapped_bytes = 0x1000, .brk_high = 0x4001_0000, .map_low = 0x5fff_0000, .last_refused_len = 0x4000_0000, .mapped_pages = 16, .incarnation = 2, .relocated_pages = 1, .map_start = 0x6000_0000 };
+    return .{ .magic = abi.magic.arena, .version = abi.abi_version, .last_refused_call = @intFromEnum(abi.ArenaCall.mmap), .last_refused_errno = 12, .seq = 9, .arena_base = 0x4000_0000, .arena_size = 0x2000_0000, .calls = .{ 3, 4, 1, 1 }, .refused = 1, .fixed = 1, .fixed_relocated = 1, .mapped_bytes = 0x1_0000, .unmapped_bytes = 0x1000, .brk_high = 0x4001_0000, .map_low = 0x5fff_0000, .last_refused_len = 0x4000_0000, .mapped_pages = 16, .incarnation = 2, .relocated_pages = 1, .map_start = 0x6000_0000, .map_top = 0x5fff_0000, .live_pages = 15, .hole_pages = 1, .none_pages = 4, .zeroed_pages = 12 };
 }
 
 /// One flag, the rest unused: the canonical form of the map {mm_mcs => 0}.
