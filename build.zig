@@ -426,7 +426,9 @@ pub fn build(b: *std.Build) void {
     const first_party_flags = cflags.firstParty(diagnostic);
     const runtime_flags = cflags.runtime(diagnostic);
     // The trace is beam_server-only, so only the glue sees CHRYSO_TRACE.
-    const glue_flags = if (opts.trace) cflags.withDefine(b, runtime_flags, "-DCHRYSO_TRACE=1") else runtime_flags;
+    const traced_flags = if (opts.trace) cflags.withDefine(b, runtime_flags, "-DCHRYSO_TRACE=1") else runtime_flags;
+    // The arena negative control, also glue-only. No shipped image sets it.
+    const glue_flags = if (opts.arena_bump) cflags.withDefine(b, traced_flags, "-DCHRYSO_ARENA_BUMP=1") else traced_flags;
     const runtime_abi = abi_schema.load(b.allocator, "interfaces/generated/system-abi.json") catch |err| {
         std.debug.panic("invalid interfaces/generated/system-abi.json: {s}", .{@errorName(err)});
     };
@@ -674,6 +676,7 @@ pub fn build(b: *std.Build) void {
             "control/runtime_control_dev.c",
             "control/runtime_ctl_device.c",
             "memory/runtime_mem_stats.c",
+            "memory/runtime_arena.c",
             "compat/pthread/runtime_cothread.c",
             "compat/pthread/runtime_stack.c",
             "compat/pthread/runtime_wait.c",

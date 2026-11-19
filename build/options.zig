@@ -20,6 +20,7 @@ pub const Options = struct {
     tcp_debug: bool,
     diagnostic: bool,
     trace: bool,
+    arena_bump: bool,
 
     pub fn init(b: *std.Build) Options {
         return .{
@@ -42,6 +43,7 @@ pub const Options = struct {
             .tcp_debug = b.option(bool, "tcp-debug", "trace socket state transitions in tcp.c (TCP_DEBUG)") orelse false,
             .diagnostic = b.option(bool, "diagnostic", "build first-party C with ReleaseSafe and warnings as errors") orelse false,
             .trace = b.option(bool, "trace", "build the beam_server wake-path trace and /dev/chrysotrace (CHRYSO_TRACE)") orelse false,
+            .arena_bump = b.option(bool, "arena-bump", "negative control: the beam arena never reuses freed pages (CHRYSO_ARENA_BUMP)") orelse false,
         };
     }
 };

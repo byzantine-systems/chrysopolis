@@ -41,6 +41,8 @@ const Suite = struct {
     // Adds the generated <chrysopolis/...> orchestration headers.
     generated_abi: bool = false,
     extra_flags: []const []const u8 = &.{},
+    // Flags for the pure unit sources too, such as a build-variant define.
+    unit_flags: []const []const u8 = &.{},
     // Harness sources beside the suite, built with the suite's flags.
     sources: []const []const u8 = &.{},
     // Passes the golden vector directory from tools/abi as argv[1].
@@ -66,6 +68,9 @@ const suites = [_]Suite{
     .{ .name = "erts_args", .source = "beam/payload/suite_erts_args.c", .unit_dir = "../../src/pd/beam/payload", .generated_abi = true, .extra_flags = &abi_flags, .sources = &.{"prop.c"}, .units = &.{"runtime_erts_args.c"} },
     .{ .name = "pd_restart", .source = "beam/restart/suite_pd_restart.c", .unit_dir = "../../src/pd/beam/restart", .units = &.{"runtime_pd_restart_parse.c"} },
     .{ .name = "mem_stats", .source = "beam/memory/suite_mem_stats.c", .unit_dir = "../../src/pd/beam/memory", .generated_abi = true, .extra_flags = &abi_flags, .sources = &.{"prop.c"}, .units = &.{"runtime_mem_stats.c"} },
+    .{ .name = "arena", .source = "beam/memory/suite_arena.c", .unit_dir = "../../src/pd/beam/memory", .extra_flags = &abi_flags, .sources = &.{"prop.c"}, .units = &.{"runtime_arena.c"} },
+    // The negative-control build of the same unit and suite: freed pages are never reused.
+    .{ .name = "arena_bump", .source = "beam/memory/suite_arena.c", .unit_dir = "../../src/pd/beam/memory", .extra_flags = &arena_bump_flags, .unit_flags = &bump_define, .sources = &.{"prop.c"}, .units = &.{"runtime_arena.c"} },
     .{ .name = "trace_ring", .source = "beam/config/suite_trace_ring.c", .unit_dir = "../../src/pd/beam/config", .units = &.{"runtime_trace_ring.c"} },
     .{ .name = "pthread", .source = "beam/compat/pthread/suite_pthread.c", .unit_dir = "../../src/pd/beam/compat/pthread", .units = &.{"runtime_tls_row.c"} },
     .{ .name = "root_policy", .source = "root/suite_root_policy.c", .unit_dir = "../../src/pd/root/policy", .units = &.{} },
@@ -91,6 +96,8 @@ const suites = [_]Suite{
 
 // Generated code must also be clean under the conversion warnings.
 const abi_flags = [_][]const u8{ "-Wconversion", "-Wsign-conversion", "-Wshadow" };
+const bump_define = [_][]const u8{"-DCHRYSO_ARENA_BUMP=1"};
+const arena_bump_flags = abi_flags ++ bump_define;
 
 const Variant = struct {
     suffix: []const u8,
@@ -144,10 +151,11 @@ pub fn build(b: *std.Build) void {
             for (suite.sources) |source| {
                 exe.root_module.addCSourceFile(.{ .file = b.path(source), .flags = suite_flags });
             }
+            const unit_flags = std.mem.concat(b.allocator, []const u8, &.{ &cflags, suite.unit_flags }) catch @panic("OOM");
             for (suite.units) |unit| {
                 exe.root_module.addCSourceFile(.{
                     .file = owner_dir.path(b, unit),
-                    .flags = &cflags,
+                    .flags = unit_flags,
                 });
             }
             exe.root_module.addIncludePath(b.path(".")); // check.h for suites under owner subdirectories
