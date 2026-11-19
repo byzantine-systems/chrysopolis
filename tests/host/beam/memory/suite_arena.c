@@ -47,7 +47,11 @@
 #include "runtime_arena.h"
 
 #include "check.h"
+#include "pilot.h"
 #include "prop.h"
+#ifdef CHRYSO_HEGEL
+#include "hegel_prop.h"
+#endif
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -56,6 +60,9 @@
 #ifdef CHRYSO_ARENA_BUMP
 static constexpr bool bump = true;
 static const char suite_name[] = "arena_bump";
+#elifdef CHRYSO_HEGEL
+static constexpr bool bump = false;
+static const char suite_name[] = "arena_hegel";
 #else
 static constexpr bool bump = false;
 static const char suite_name[] = "arena";
@@ -213,7 +220,7 @@ static uint64_t resolve_len(const command *c) {
   return (uint64_t)(c->length - n + 1) * page - (c->length % 3 == 0 ? 7 : 0);
 }
 
-static command draw(prop_rng *rng) {
+[[maybe_unused]] static command draw(prop_rng *rng) {
   return (command){
       .op = (op_kind)prop_below(rng, op_count),
       .prot_none = prop_chance(rng, 25),
@@ -539,8 +546,19 @@ static bool holds(const void *items, size_t count, void *ctx) {
 static constexpr size_t rounds = 400;
 static constexpr size_t max_cmds = 64;
 
+static void print_commands(const command *cmds, size_t count) {
+  for (size_t i = 0; i < count; i++) {
+    fprintf(stderr, "  op=%u none=%d anchor=%u k=%u offset=%d length=%u\n",
+            (unsigned)cmds[i].op, cmds[i].prot_none, (unsigned)cmds[i].anchor,
+            (unsigned)cmds[i].k, (int)cmds[i].offset, (unsigned)cmds[i].length);
+  }
+}
+
+#ifndef CHRYSO_HEGEL
 static void test_model(void) {
-  prop_rng rng = prop_seed(bump ? 0xb0b0a7e4 : 0xa7e4a7e4);
+  const uint64_t seed = pilot_seed(suite_name, bump ? 0xb0b0a7e4 : 0xa7e4a7e4);
+  const struct timespec started = pilot_now();
+  prop_rng rng = prop_seed(seed);
   for (size_t r = 0; r < rounds; r++) {
     command cmds[max_cmds] = {};
     command scratch[max_cmds] = {};
@@ -555,18 +573,69 @@ static void test_model(void) {
     tally ignored = {};
     const size_t shrunk =
         prop_shrink(cmds, count, sizeof cmds[0], scratch, holds, &ignored);
+    pilot_line("prop", seed, true, shrunk, pilot_elapsed_ms(&started));
     fprintf(stderr, "%s model: round %zu fails with %zu commands:\n",
             suite_name, r, shrunk);
-    for (size_t i = 0; i < shrunk; i++) {
-      fprintf(stderr, "  op=%u none=%d anchor=%u k=%u offset=%d length=%u\n",
-              (unsigned)cmds[i].op, cmds[i].prot_none, (unsigned)cmds[i].anchor,
-              (unsigned)cmds[i].k, (int)cmds[i].offset,
-              (unsigned)cmds[i].length);
-    }
+    print_commands(cmds, shrunk);
     CHECK(false);
     return;
   }
+  pilot_line("prop", seed, false, 0, pilot_elapsed_ms(&started));
 }
+#else
+/* The same distribution as draw(), from Hegel's draws. */
+static command draw_hegel(hp_case *c) {
+  return (command){
+      .op = (op_kind)hp_below(c, op_count),
+      .prot_none = hp_chance(c, 25),
+      .anchor = (uint8_t)hp_below(c, 3),
+      .length = (uint8_t)hp_below(c, 10 + 32),
+      .k = (uint16_t)hp_below(c, 1024),
+      .offset = (int16_t)((int)hp_below(c, 9) - 4),
+  };
+}
+
+typedef struct {
+  size_t count;
+  command cmds[max_cmds];
+} last_failure;
+
+static void model_body(hp_case *c, void *ctx) {
+  last_failure *seen = ctx;
+  command cmds[max_cmds] = {};
+  const size_t count = 1 + (size_t)hp_below(c, max_cmds);
+  for (size_t i = 0; i < count; i++) {
+    /* One span per command, so the shrinker removes whole commands. */
+    hp_span_begin(c, 1);
+    cmds[i] = draw_hegel(c);
+    hp_span_end(c);
+  }
+  if (hp_stopped(c) || holds(cmds, count, &coverage)) {
+    return;
+  }
+  seen->count = count;
+  memcpy(seen->cmds, cmds, count * sizeof cmds[0]);
+  hp_fail(c, "the arena disagrees with its model");
+}
+
+static void test_model(void) {
+  const uint64_t seed = pilot_seed(suite_name, 0xa7e4a7e4);
+  const struct timespec started = pilot_now();
+  last_failure seen = {};
+  hp_result r = {};
+  hp_run(&(hp_config){.name = suite_name, .seed = seed, .cases = rounds},
+         model_body, &seen, &r);
+  const bool killed = r.verdict == hp_failed;
+  pilot_line("hegel", seed, killed, killed ? seen.count : 0,
+             pilot_elapsed_ms(&started));
+  if (killed) {
+    fprintf(stderr, "%s model: fails with %zu commands:\n", suite_name,
+            seen.count);
+    print_commands(seen.cmds, seen.count);
+  }
+  CHECK_EQ_U64(r.verdict, hp_passed);
+}
+#endif
 
 /* Every class the laws speak about must have been generated. */
 static void test_coverage(void) {

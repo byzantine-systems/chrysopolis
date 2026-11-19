@@ -19,6 +19,12 @@ const std = @import("std");
 //
 // Every suite runs twice: Debug with UBSan in trap mode, and ReleaseFast so
 // optimizer-sensitive undefined behaviour gets a second chance to show up.
+//
+// Suites on Hegel's engine (libhegel, from -Dhegel) are the other exception.
+// libhegel is a Rust staticlib built for glibc, which a musl executable cannot
+// link, so those suites are glibc executables linked dynamically and run
+// through the loader of the glibc given by -Dglibc. They are left out unless
+// both options are given.
 
 // The root build.zig's first-party C flags plus its diagnostic warnings, minus
 // -ffreestanding (the suites are hosted programs). Keep the two in sync.
@@ -54,6 +60,8 @@ const Suite = struct {
     units: []const []const u8,
     // unit_dir is relative to -Dlionsos-src instead of this package.
     lionsos: bool = false,
+    // Links libhegel and runs as a glibc executable (see the header).
+    hegel: bool = false,
 };
 
 const suites = [_]Suite{
@@ -92,12 +100,16 @@ const suites = [_]Suite{
     .{ .name = "abi_layout", .source = "lib/abi/suite_abi_layout.c", .unit_dir = "lib/abi", .generated_abi = true, .extra_flags = &abi_flags, .units = &.{} },
     .{ .name = "abi_vectors", .source = "lib/abi/suite_abi_vectors.c", .unit_dir = "lib/abi", .generated_abi = true, .extra_flags = &abi_flags, .sources = &.{"lib/abi/abi_shim.c"}, .vectors = true, .units = &.{} },
     .{ .name = "rename_intent", .source = "fs/suite_rename_intent.c", .unit_dir = "components/fs/fat", .lionsos = true, .extra_flags = &abi_flags, .sources = &.{"prop.c"}, .units = &.{} },
+    .{ .name = "hegel_prop", .source = "suite_hegel_prop.c", .unit_dir = ".", .hegel = true, .sources = &.{"hegel_prop.c"}, .units = &.{} },
+    // The arena's model law on Hegel's engine, against the prop.c build above.
+    .{ .name = "arena_hegel", .source = "beam/memory/suite_arena.c", .unit_dir = "../../src/pd/beam/memory", .hegel = true, .extra_flags = &arena_hegel_flags, .sources = &.{ "prop.c", "hegel_prop.c" }, .units = &.{"runtime_arena.c"} },
 };
 
 // Generated code must also be clean under the conversion warnings.
 const abi_flags = [_][]const u8{ "-Wconversion", "-Wsign-conversion", "-Wshadow" };
 const bump_define = [_][]const u8{"-DCHRYSO_ARENA_BUMP=1"};
 const arena_bump_flags = abi_flags ++ bump_define;
+const arena_hegel_flags = abi_flags ++ [_][]const u8{"-DCHRYSO_HEGEL=1"};
 
 const Variant = struct {
     suffix: []const u8,
@@ -125,6 +137,9 @@ pub fn build(b: *std.Build) void {
     const generated_abi = abi.namedLazyPath("orchestrator-abi");
     const golden_vectors = abi.namedLazyPath("orchestrator-abi-vectors");
     const lionsos_src = b.option([]const u8, "lionsos-src", "LionsOS tree, for suites over its pure headers");
+    const hegel = b.option([]const u8, "hegel", "libhegel prefix (include/hegel.h, lib/libhegel_c.a), for the Hegel suites");
+    const glibc = b.option([]const u8, "glibc", "glibc prefix whose loader runs the Hegel suites");
+    const gnu = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu });
     for (variants) |variant| {
         for (suites) |suite| {
             const owner_dir: std.Build.LazyPath = if (!suite.lionsos)
@@ -133,11 +148,12 @@ pub fn build(b: *std.Build) void {
                 .{ .cwd_relative = b.pathJoin(&.{ root, suite.unit_dir }) }
             else
                 continue;
+            if (suite.hegel and (hegel == null or glibc == null or !linux)) continue;
             const exe = b.addExecutable(.{
                 .name = b.fmt("suite_{s}_{s}", .{ suite.name, variant.suffix }),
-                .linkage = if (linux) .static else null,
+                .linkage = if (suite.hegel) .dynamic else if (linux) .static else null,
                 .root_module = b.createModule(.{
-                    .target = target,
+                    .target = if (suite.hegel) gnu else target,
                     .optimize = variant.optimize,
                     .link_libc = true,
                     .sanitize_c = variant.sanitize_c,
@@ -162,8 +178,19 @@ pub fn build(b: *std.Build) void {
             exe.root_module.addIncludePath(owner_dir);
             for (suite.extra_include_dirs) |dir| exe.root_module.addIncludePath(b.path(dir));
             if (suite.generated_abi) exe.root_module.addIncludePath(generated_abi);
+            if (suite.hegel) {
+                // A system path: hegel.h is generated, and need not be clean under our warnings.
+                exe.root_module.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ hegel.?, "include" }) });
+                exe.root_module.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ hegel.?, "lib", "libhegel_c.a" }) });
+                for ([_][]const u8{ "pthread", "dl", "m", "unwind" }) |lib| exe.root_module.linkSystemLibrary(lib, .{});
+            }
 
-            const run = b.addRunArtifact(exe);
+            const run = if (suite.hegel) blk: {
+                const lib = b.pathJoin(&.{ glibc.?, "lib" });
+                const loader = b.addSystemCommand(&.{ b.pathJoin(&.{ lib, "ld-linux-x86-64.so.2" }), "--library-path", lib });
+                loader.addArtifactArg(exe);
+                break :blk loader;
+            } else b.addRunArtifact(exe);
             if (suite.vectors) run.addDirectoryArg(golden_vectors);
             run.expectExitCode(0);
             test_step.dependOn(&run.step);

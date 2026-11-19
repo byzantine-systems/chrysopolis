@@ -402,8 +402,10 @@
             runHook preBuild
             export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache"
             cd tests/host
-            # The pinned LionsOS tree, for the suites over its pure FAT headers
-            zig build test --summary all -Dlionsos-src=${config.packages.lionsos-src}
+            # The pinned LionsOS tree, for the suites over its pure FAT headers,
+            # and libhegel with the glibc whose loader runs the Hegel suites.
+            zig build test --summary all -Dlionsos-src=${config.packages.lionsos-src} \
+              -Dhegel=${config.packages.libhegel} -Dglibc=${pkgs.glibc}
             touch $out
             runHook postBuild
           '';

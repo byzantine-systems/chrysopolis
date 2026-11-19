@@ -103,7 +103,9 @@
       "pure runtime policies pass in Debug with UBSan trap mode",
       "pure runtime policies pass in ReleaseFast",
       "generated C checkers reach every shared golden vector's verdict at even and odd addresses",
-      "the wake pipe, trace ring and drain decisions match their transition tables and counter models"
+      "the wake pipe, trace ring and drain decisions match their transition tables and counter models",
+      "the Hegel harness reports, shrinks and replays a failure, fixes its draws by seed, and counts a spent choice budget as an overrun",
+      "the arena's model law holds on Hegel's engine as on prop.c"
     ]
   },
   "test-modules": {
