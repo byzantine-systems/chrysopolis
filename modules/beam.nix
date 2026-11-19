@@ -359,6 +359,16 @@
           '';
         });
 
+        # Hegel's engine, from source: the flake's builder installs the cdylib
+        # and hegel.h, and the staticlib is added here so the host suites link
+        # the engine into themselves. It targets glibc, so those suites run
+        # through glibc's loader (tests/host/build.zig).
+        libhegel = (inputs.hegel.lib.mkLibhegel { inherit pkgs; }).overrideAttrs (old: {
+          postInstall = old.postInstall + ''
+            cp "$(find target -name libhegel_c.a -path '*/release/*' | head -n1)" $out/lib/libhegel_c.a
+          '';
+        });
+
         runtime-host-tests = pkgs.stdenvNoCC.mkDerivation {
           name = "chrysopolis-runtime-host-tests";
           abiFresh = config.checks.abi-stale;

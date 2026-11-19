@@ -97,6 +97,16 @@
       flake = false;
     };
 
+    # Hegel's property-testing engine (libhegel, a Rust cdylib and staticlib
+    # with a C ABI), for the host C and Zig laws. Its flake lives in nix/ and
+    # builds the engine from source against the workspace Cargo.lock. Pinned
+    # to a release tag: Hegel is beta, and a reproduce blob only replays in
+    # the version that made it.
+    hegel = {
+      url = "git+https://github.com/hegeldev/hegel?ref=refs/tags/libhegel/0.53.1&dir=nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+
     systems = {
       url = "git+https://github.com/nix-systems/default";
       flake = false;

@@ -77,6 +77,20 @@
         "url": "https://github.com/edolstra/flake-compat"
       }
     },
+    "flake-compat_3": {
+      "locked": {
+        "lastModified": 1733328505,
+        "narHash": "sha256-NeCCThCEP3eCl2l/+27kNNK7QrwZB1IJCrXfrbv5oqU=",
+        "rev": "ff81ac966bb2cae68946d5ed5fc4994f96d0ffec",
+        "revCount": 69,
+        "type": "tarball",
+        "url": "https://api.flakehub.com/f/pinned/edolstra/flake-compat/1.1.0/01948eb7-9cba-704f-bbf3-3fa956735b52/source.tar.gz"
+      },
+      "original": {
+        "type": "tarball",
+        "url": "https://flakehub.com/f/edolstra/flake-compat/1.tar.gz"
+      }
+    },
     "flake-parts": {
       "inputs": {
         "nixpkgs-lib": [
@@ -174,6 +188,30 @@
         "owner": "cachix",
         "repo": "git-hooks.nix",
         "type": "github"
+      }
+    },
+    "hegel": {
+      "inputs": {
+        "flake-compat": "flake-compat_3",
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "dir": "nix",
+        "lastModified": 1795211817,
+        "narHash": "sha256-uuy+A/2djk7LC3R0VFYiFxR+NCOU3eQUAJdhFnLUiio=",
+        "ref": "refs/tags/libhegel/0.53.1",
+        "rev": "cc7d4211856cb6f1bad12ab86c95d1f84421f308",
+        "revCount": 6664,
+        "type": "git",
+        "url": "https://github.com/hegeldev/hegel"
+      },
+      "original": {
+        "dir": "nix",
+        "ref": "refs/tags/libhegel/0.53.1",
+        "type": "git",
+        "url": "https://github.com/hegeldev/hegel"
       }
     },
     "libmicrokitco": {
@@ -389,6 +427,7 @@
         "devenv": "devenv",
         "flake-compat": "flake-compat_2",
         "flake-parts": "flake-parts_2",
+        "hegel": "hegel",
         "libmicrokitco": "libmicrokitco",
         "lionsos": "lionsos",
         "mk-shell-bin": "mk-shell-bin",
