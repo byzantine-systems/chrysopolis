@@ -83,7 +83,8 @@
       "the BEAM PPC endpoint badge and slot match the ABI without adding a Root-held capability",
       "control regions have only the two mapped aliases with one writer each",
       "each assembled production or restart image independently passes the topology report gate",
-      "the spec, command, fallback-peer and no-control-page images are checked in their own modes"
+      "the spec, command, fallback-peer and no-control-page images are checked in their own modes",
+      "every image that records a profile is checked in that profile's mode against the system.sdf it carries"
     ]
   },
   "restart-topology-negative": {
@@ -136,7 +137,8 @@
     "kind": "pure",
     "protects": [
       "ERTS flags and the arena zero fixture patch only beam_test.elf images, never a production image",
-      "each measurement arm changes exactly one ERTS flag"
+      "each measurement arm changes exactly one ERTS flag",
+      "an image names its topology only by profile: an unknown profile, an old topology argument and a test Root outside the restart profile are refused"
     ]
   },
   "trace-build": {
@@ -363,6 +365,21 @@
       "each test profile is production plus exactly its affordances",
       "the board's memory is the SDK's platform_gen.json memory, the testbed's QEMU RAM covers it, and QEMU has no more CPUs than the board",
       "old flags, an unknown profile, memory overflow and a reserved-id collision are refused for their own reasons"
+    ]
+  },
+  "image-gates-negative": {
+    "kind": "pure",
+    "protects": [
+      "each report law fails on its planted defect in a copy of a real image's report and manifest, after a passing control",
+      "each section law fails on a planted mistake in the real image assembly: a skipped, doubled, stale, foreign-profile or unrecorded patch"
+    ]
+  },
+  "image-profiles": {
+    "kind": "generated-artifact",
+    "protects": [
+      "every image carries the profile it was built with, and its system.sdf and capacity.json are its profile's gen-sdf output",
+      "every profile is used by an image, and the default images are production",
+      "the measured capacity of every image is printed against its declared figures"
     ]
   },
   "check-contracts": {

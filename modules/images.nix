@@ -96,6 +96,46 @@
           ${runGenSdf zigSdfTool profile "$out"}
         '';
 
+      # What each profile stages beside its SDF: the crasher, the beam_server
+      # -> Root debug channel ids, and the fallback peer. An image names only
+      # its profile, so the SDF, the staged ELFs and the patched channel ids
+      # cannot disagree (LionsOS needs each optional feature in three places,
+      # and a missed one fails at boot). check-image.py holds the result to
+      # the affordances gen-sdf wrote into capacity.json.
+      imageProfiles =
+        let
+          table = {
+            production = {
+              sdf = config.packages.sdf;
+              crasher = false;
+              restartDebug = false;
+              fallbackPeer = false;
+            };
+            restart = {
+              sdf = config.packages.sdf-restart;
+              crasher = true;
+              restartDebug = true;
+              fallbackPeer = false;
+            };
+            fallback = {
+              sdf = config.packages.sdf-fallback;
+              crasher = false;
+              restartDebug = true;
+              fallbackPeer = true;
+            };
+            nomap = {
+              sdf = config.packages.sdf-nomap;
+              crasher = false;
+              restartDebug = true;
+              fallbackPeer = false;
+            };
+          };
+        in
+        assert pkgs.lib.assertMsg (
+          builtins.attrNames table == builtins.attrNames sdfNames
+        ) "imageProfiles and sdfNames must name the same profiles";
+        table;
+
       # Which gen-sdf config blob lands in which ELF section, as data rather
       # than as twenty near-identical shell lines. The objcopy loop below is
       # generated from the typed system ABI, which keeps the mapping readable and
@@ -121,11 +161,13 @@
         config_sections;
 
       # Patch bytes into one of beam_server.elf's config sections. `emit` is
-      # shell that appends the blob to $blob. The section's absence, size,
-      # alignment, a blob of the wrong length or a lost write fails the image
-      # rather than leaving the feature silently off.
+      # shell that appends the blob to $blob, and `owner` names the writer in
+      # the image's section record. The section's absence, size, alignment, a
+      # blob of the wrong length or a lost write fails the image rather than
+      # leaving the feature silently off.
       patchSection =
         {
+          owner,
           section,
           size,
           align,
@@ -142,22 +184,18 @@
             echo "patch: ${section} blob is $(stat -c %s $blob) bytes, expected ${toString size}" >&2
             exit 1
           fi
-          check_section_layout build/beam_server.elf ${section} ${toString size} ${toString align}
-          llvm-objcopy --update-section ${section}=$blob build/beam_server.elf
-          llvm-objcopy --dump-section ${section}=$blob.readback \
-            build/beam_server.elf $blob.readback.elf
-          if ! cmp -s $blob $blob.readback; then
-            echo "patch: beam_server.elf ${section} does not hold the patched bytes" >&2
-            exit 1
-          fi
-          rm $blob.readback $blob.readback.elf
+          patch_section ${owner} beam_server.elf ${section} $blob ${toString align}
         '';
 
       # A beam_test-only fixture's enabling magic in its 8-byte section.
       patchFixture =
-        { section, magic }:
+        {
+          owner,
+          section,
+          magic,
+        }:
         patchSection {
-          inherit section;
+          inherit owner section;
           size = 8;
           align = 8;
           emit = "emit_u64 $blob ${magic}";
@@ -177,6 +215,7 @@
           version ? 1,
         }:
         patchSection {
+          owner = "fixture:orch_boot";
           section = ".orchestrator_boot_config";
           size = 32;
           align = 8;
@@ -196,6 +235,7 @@
       patchErtsArgs =
         flags:
         patchSection {
+          owner = "fixture:erts_args";
           section = ".erts_args_config";
           size = 128;
           align = 8;
@@ -206,35 +246,28 @@
           }";
         };
 
-      # Synthesize a bootable image from a beam_server ELF: gather every
-      # PD ELF into the search path, embed the per-PD config blobs the
-      # metaprogram emitted into the matching ELF sections (the LionsOS
-      # examples' objcopy step), then run the Microkit tool. beamElf is
-      # copied in as beam_server.elf (the name the generated SDF uses), so
-      # the same topology serves both the bring-up and ERTS-linked PDs.
-      mkSel4Image =
+      # The image's ELFs, staged and patched: gather every PD ELF into build/,
+      # embed the per-PD config blobs the metaprogram emitted into the
+      # matching ELF sections (the LionsOS examples' objcopy step), patch the
+      # restart entries, the profile's channel ids and any test fixture, then
+      # hold every patched section to an independent source
+      # (check-image.py sections), writing $stage_out/image.json. beamElf is
+      # copied in as beam_server.elf (the name the generated SDF uses), so the
+      # same topology serves both the bring-up and ERTS-linked PDs.
+      #
+      # Every write goes through patch_section, which reads the section back
+      # and records its owner. `plant` is for image-gates-negative only: one
+      # deliberate assembly mistake, which the section laws must name.
+      defaultRootElf = "${config.packages.beam-zig}/bin/root.elf";
+      stageElfs =
+        plant:
         {
           imgName,
           beamElf,
-          rootElf ? "${config.packages.beam-zig}/bin/root.elf",
-          # Which generated SDF to synthesise against (default topology, or the
-          # --with-crasher variant for the restart test).
-          sdf ? config.packages.sdf,
-          # Extra PD ELFs to stage into the search path (e.g. crasher.elf).
-          # These carry no per-PD config blobs, so they are just copied in.
-          extraElfs ? [ ],
-          # Enable the test-only /dev/pd-restart trigger by patching the
-          # beam_server -> root debug channel ids into beam_server.elf. Only
-          # meaningful alongside an sdf generated with --with-restart-debug, and
-          # left false everywhere else so production images cannot notify root.
-          restartDebug ? false,
-          # Exact child set in the selected SDF. The crasher exists only in the
-          # restart topology, regardless of which Root ELF is selected.
-          withCrasher ? false,
-          # The SDF was generated with --with-fallback-peer: stage
-          # fallback_peer.elf and mark beam_server's timer fault-injection id
-          # absent, since the peer holds that channel.
-          withFallbackPeer ? false,
+          rootElf ? defaultRootElf,
+          # The topology: production, or a test profile that adds affordances
+          # (imageProfiles). Everything else about the image follows from it.
+          profile ? "production",
           # Test-only config corruption applied after normal section injection.
           # Used to prove ReleaseFast rejects malformed blobs explicitly.
           corruptConfig ? null,
@@ -262,425 +295,506 @@
         assert pkgs.lib.assertMsg (
           ertsArgs == null || builtins.length (builtins.attrNames ertsArgs) == 1
         ) "${imgName}: an arm sets exactly one ERTS flag";
-        pkgs.stdenvNoCC.mkDerivation {
-          name = imgName;
-          dontUnpack = true;
-          nativeBuildInputs = [ chryso.llvm.libllvm ];
-          buildCommand = ''
-            set -ex  # Exit on error, print commands
-            mkdir -p $out build
-            cp ${beamElf} build/beam_server.elf
-            ${pkgs.lib.concatMapStringsSep "\n" (e: "cp ${e} build/") extraElfs}
-            # Driver/virtualiser PDs from the root build.zig (beamZig), the
-            # serial/timer client PDs (beam_server) come from beamElf above.
-            cp ${rootElf} build/root.elf
-            cp ${config.packages.beam-zig}/bin/serial_driver.elf \
-               ${config.packages.beam-zig}/bin/timer_driver.elf \
-               ${config.packages.beam-zig}/bin/serial_virt_tx.elf \
-               ${config.packages.beam-zig}/bin/serial_virt_rx.elf \
-               ${config.packages.beam-zig}/bin/blk_driver.elf \
-               ${config.packages.beam-zig}/bin/blk_virt.elf \
-               ${config.packages.beam-zig}/bin/eth_driver.elf \
-               ${config.packages.beam-zig}/bin/net_virt_rx.elf \
-               ${config.packages.beam-zig}/bin/net_virt_tx.elf \
-               ${config.packages.beam-zig}/bin/net_copy.elf \
-               ${config.packages.beam-zig}/bin/fat.elf build/
-            chmod -R u+w build
-
-            cfg=${sdf}
-            if [ ${if withCrasher then "1" else "0"} -eq 1 ]; then
-              grep -q '<protection_domain name="crasher"' "$cfg/system.sdf" || {
-                echo "root children: crasher is staged but absent from SDF" >&2
-                exit 1
-              }
-              test -f build/crasher.elf || {
-                echo "root children: crasher is in SDF but ELF is absent" >&2
-                exit 1
-              }
-            elif grep -q '<protection_domain name="crasher"' "$cfg/system.sdf"; then
-              echo "root children: crasher is in SDF but mask excludes it" >&2
-              exit 1
-            fi
-            if [ ${if withFallbackPeer then "1" else "0"} -eq 1 ]; then
-              grep -q '<protection_domain name="fallback_peer"' "$cfg/system.sdf" || {
-                echo "fallback peer: staged but absent from SDF" >&2
-                exit 1
-              }
-              cp ${config.packages.beam-zig}/bin/fallback_peer.elf build/
-            elif grep -q '<protection_domain name="fallback_peer"' "$cfg/system.sdf"; then
-              echo "fallback peer: in SDF but not staged" >&2
-              exit 1
-            fi
-
-            # Read a property relative to a named ELF section from readelf's
-            # wide table. Relative columns avoid the variable-width [ N]
-            # index at the start of each row.
-            section_property() {
-              llvm-readelf -SW "$1" | awk -v section="$2" -v offset="$3" '
+        assert pkgs.lib.assertMsg (builtins.hasAttr profile imageProfiles)
+          "${imgName}: unknown profile ${profile}, expected one of ${toString (builtins.attrNames imageProfiles)}";
+        assert pkgs.lib.assertMsg (
+          rootElf != defaultRootElf -> profile == "restart"
+        ) "${imgName}: a test Root ELF is for the restart profile only";
+        let
+          p = imageProfiles.${profile};
+          firstRow = builtins.head configSections;
+          rows = if plant == "skip-row" then builtins.tail configSections else configSections;
+          fixtures = builtins.toJSON {
+            spec = specFixture;
+            command = commandFixture;
+            arena = arenaFixture;
+            orch_boot =
+              if orchBoot == null then
+                null
+              else
                 {
-                  for (i = 1; i <= NF; i++) {
-                    if (!found && $i == section) {
-                      print $(i + offset)
-                      found = 1
-                    }
+                  inherit (orchBoot) profile safeBelow;
+                  version = orchBoot.version or 1;
+                };
+            erts_args = ertsArgs;
+            corrupt = if corruptConfig == null then null else { inherit (corruptConfig) elf section; };
+          };
+        in
+        ''
+          mkdir -p build
+          cp ${beamElf} build/beam_server.elf
+          ${pkgs.lib.optionalString p.crasher "cp ${config.packages.beam-zig}/bin/crasher.elf build/"}
+          # Driver/virtualiser PDs from the root build.zig (beamZig), the
+          # serial/timer client PDs (beam_server) come from beamElf above.
+          cp ${rootElf} build/root.elf
+          cp ${config.packages.beam-zig}/bin/serial_driver.elf \
+             ${config.packages.beam-zig}/bin/timer_driver.elf \
+             ${config.packages.beam-zig}/bin/serial_virt_tx.elf \
+             ${config.packages.beam-zig}/bin/serial_virt_rx.elf \
+             ${config.packages.beam-zig}/bin/blk_driver.elf \
+             ${config.packages.beam-zig}/bin/blk_virt.elf \
+             ${config.packages.beam-zig}/bin/eth_driver.elf \
+             ${config.packages.beam-zig}/bin/net_virt_rx.elf \
+             ${config.packages.beam-zig}/bin/net_virt_tx.elf \
+             ${config.packages.beam-zig}/bin/net_copy.elf \
+             ${config.packages.beam-zig}/bin/fat.elf build/
+          ${pkgs.lib.optionalString p.fallbackPeer "cp ${config.packages.beam-zig}/bin/fallback_peer.elf build/"}
+          chmod -R u+w build
+          # The input ELFs, for the check that no unowned section moved.
+          cp -r build pristine
+          : > sections.tsv
+
+          cfg=${p.sdf}
+
+          # Read a property relative to a named ELF section from readelf's
+          # wide table. Relative columns avoid the variable-width [ N]
+          # index at the start of each row.
+          section_property() {
+            llvm-readelf -SW "$1" | awk -v section="$2" -v offset="$3" '
+              {
+                for (i = 1; i <= NF; i++) {
+                  if (!found && $i == section) {
+                    print $(i + offset)
+                    found = 1
                   }
                 }
-                END { exit(found ? 0 : 1) }
-              '
-            }
-            section_size() { section_property "$1" "$2" 4; }
-            section_align() { section_property "$1" "$2" 9; }
-            check_section_layout() {
-              local elf=$1 section=$2 expected_size=$3 expected_align=$4
-              local size_hex align
-              if ! size_hex=$(section_size "$elf" "$section"); then
-                echo "abi: $elf has no $section section" >&2
-                exit 1
-              fi
-              align=$(section_align "$elf" "$section")
-              if [ "$((0x$size_hex))" -ne "$expected_size" ]; then
-                echo "abi: $elf $section is $((0x$size_hex)) bytes," \
-                     "expected $expected_size" >&2
-                exit 1
-              fi
-              if [ "$align" -ne "$expected_align" ]; then
-                echo "abi: $elf $section alignment is $align," \
-                     "expected $expected_align" >&2
-                exit 1
-              fi
-            }
-            oc() {
-              local section=$1 blob=$2 elf="build/$3" payload="$cfg/$2"
-              local payload_size size_hex
-              if [ ! -f "$payload" ]; then
-                echo "abi: generated config blob $blob is missing" >&2
-                exit 1
-              fi
-              if ! size_hex=$(section_size "$elf" "$section"); then
-                echo "abi: $elf has no $section section for $blob" >&2
-                exit 1
-              fi
-              payload_size=$(stat -c %s "$payload")
-              if [ "$((0x$size_hex))" -ne "$payload_size" ]; then
-                echo "abi: $blob is $payload_size bytes but $elf $section is" \
-                     "$((0x$size_hex)) bytes" >&2
-                exit 1
-              fi
-              llvm-objcopy --update-section "$section"="$payload" "$elf"
-            }
-
-            # Restart entry points for the Root PD: the child ELF's e_entry
-            # (== _start) is a property of the board's microkit.ld, not a
-            # universal constant, so derive it from the linked child ELFs rather
-            # than hardcoding it. Assert it is uniform across the restartable
-            # children (they share microkit.ld, so it must be), then patch it
-            # into root.elf's .restart_config section (src/pd/root/main.c reads it there).
-            # Every child of root is checked, not just a representative pair:
-            # root restarts them all to the same address, so a divergent entry
-            # anywhere means a silent restart into garbage. beam_server is
-            # included because it is a child of root too, and any extra staged
-            # PD ELFs (the crasher) are children as well.
-            entry_of() { llvm-readelf -h "build/$1" | sed -n 's/.*Entry point address: *//p'; }
-            # First match only: a second line would turn the caller's $(( ))
-            # into a syntax error rather than an obvious "ambiguous symbol".
-            sym_of() {
-              llvm-nm "build/$1" \
-                | awk -v s="$2" '$3 == s && !found { print "0x" $1; found = 1 }
-                                 END { exit(found ? 0 : 1) }'
-            }
-            # Emit a value as an 8-byte little-endian blob, appended to $1.
-            emit_u64() {
-              local out=$1 v=$(( $2 )) i byte
-              for i in 0 1 2 3 4 5 6 7; do
-                byte=$(( (v >> (i * 8)) & 0xff ))
-                printf "\\$(printf '%03o' "$byte")" >> "$out"
-              done
-            }
-            emit_u32() {
-              local out=$1 v=$(( $2 )) i byte
-              for i in 0 1 2 3; do
-                byte=$(( (v >> (i * 8)) & 0xff ))
-                printf "\\$(printf '%03o' "$byte")" >> "$out"
-              done
-            }
-            emit_u8() {
-              local out=$1 v=$(( $2 ))
-              printf "\\$(printf '%03o' "$v")" >> "$out"
-            }
-
-            ref_elf=serial_driver.elf
-            se=$(entry_of "$ref_elf")
-            for child in timer_driver.elf blk_driver.elf eth_driver.elf beam_server.elf \
-                         ${pkgs.lib.concatMapStringsSep " " (e: builtins.baseNameOf e) extraElfs}; do
-              ce=$(entry_of "$child")
-              if [ "$se" != "$ce" ]; then
-                echo "restart-entry: child ELF entry points differ" \
-                     "($ref_elf=$se $child=$ce); the Root PD assumes a uniform" \
-                     "per-board entry" >&2
-                exit 1
-              fi
-            done
-
-            # beam_server is resumed at its own _reset symbol, NOT at e_entry.
-            # A Microkit restart re-zeroes no memory, and beam_server carries
-            # tens of megabytes of ERTS/libc state that has to be pristine
-            # before the emulator can boot again, so _reset restores its
-            # writable segment first and only then enters the normal boot (see
-            # src/pd/beam/restart/restart.c). Resolve the symbol rather than hardcoding
-            # it: unlike _start it has no fixed address.
-            if ! beam_reset=$(sym_of beam_server.elf _reset); then
-              echo "restart-entry: beam_server.elf exports no _reset symbol;" \
-                   "src/pd/beam/restart/restart.c must be linked into the beam glue" >&2
-              exit 1
-            fi
-
-            # Capacity gate for the restart snapshot. restart.c copies
-            # [__init_array_start, _bss) into the beam_snapshot region at first
-            # boot; the region and the offsets within it are fixed constants
-            # shared with tools/sdf/system.zig, so assert HERE that the ELF
-            # actually linked still fits. Growing ERTS or libc past the region
-            # then fails the build instead of corrupting memory at runtime.
-            # Offsets mirror BEAM_DATA_OFF / BEAM_SNAPSHOT_SIZE in restart.c.
-            snapshot_size=$((${toString runtimeAbi.memory.snapshot.size}))
-            data_off=$((${toString runtimeAbi.memory.snapshot.data_offset}))
-            data_capacity=$((snapshot_size - data_off))
-            # Checked explicitly rather than left to fail inside the $(( ))
-            # below: an unresolved symbol yields an empty string there, and
-            # "syntax error in expression" says nothing about which linker
-            # symbol microkit.ld stopped providing.
-            for sym in __init_array_start _bss; do
-              sym_of beam_server.elf "$sym" > /dev/null || {
-                echo "restart-snapshot: beam_server.elf has no $sym symbol;" \
-                     "src/pd/beam/restart/restart.c reads the writable-segment bounds" \
-                     "from the board's microkit.ld" >&2
-                exit 1
               }
+              END { exit(found ? 0 : 1) }
+            '
+          }
+          section_size() { section_property "$1" "$2" 4; }
+          section_align() { section_property "$1" "$2" 9; }
+          check_section_layout() {
+            local elf=$1 section=$2 expected_size=$3 expected_align=$4
+            local size_hex align
+            if ! size_hex=$(section_size "$elf" "$section"); then
+              echo "abi: $elf has no $section section" >&2
+              exit 1
+            fi
+            align=$(section_align "$elf" "$section")
+            if [ "$((0x$size_hex))" -ne "$expected_size" ]; then
+              echo "abi: $elf $section is $((0x$size_hex)) bytes," \
+                   "expected $expected_size" >&2
+              exit 1
+            fi
+            if [ "$align" -ne "$expected_align" ]; then
+              echo "abi: $elf $section alignment is $align," \
+                   "expected $expected_align" >&2
+              exit 1
+            fi
+          }
+          # The one way a section is written: the blob must fill the
+          # section exactly (and match its alignment when given), the write
+          # is read back, and the owner is recorded for check-image.py.
+          patch_section() {
+            local owner=$1 name=$2 section=$3 blob=$4 align=''${5:-}
+            local elf="build/$name" size_hex blob_size
+            if ! size_hex=$(section_size "$elf" "$section"); then
+              echo "abi: $elf has no $section section for $owner" >&2
+              exit 1
+            fi
+            blob_size=$(stat -c %s "$blob")
+            if [ "$((0x$size_hex))" -ne "$blob_size" ]; then
+              echo "abi: $blob is $blob_size bytes but $elf $section is" \
+                   "$((0x$size_hex)) bytes" >&2
+              exit 1
+            fi
+            if [ -n "$align" ] && [ "$(section_align "$elf" "$section")" -ne "$align" ]; then
+              echo "abi: $elf $section alignment is" \
+                   "$(section_align "$elf" "$section"), expected $align" >&2
+              exit 1
+            fi
+            llvm-objcopy --update-section "$section"="$blob" "$elf"
+            llvm-objcopy --dump-section "$section"=patch.readback "$elf" patch.readback.elf
+            if ! cmp -s "$blob" patch.readback; then
+              echo "patch: $elf $section does not hold the patched bytes" >&2
+              exit 1
+            fi
+            rm patch.readback patch.readback.elf
+            printf '%s\t%s\t%s\n' "$owner" "$name" "$section" >> sections.tsv
+          }
+          oc() {
+            local section=$1 blob=$2 elf=$3
+            if [ ! -f "$cfg/$blob" ]; then
+              echo "abi: generated config blob $blob is missing" >&2
+              exit 1
+            fi
+            patch_section sdfgen "$elf" "$section" "$cfg/$blob"
+          }
+
+          # Restart entry points for the Root PD: the child ELF's e_entry
+          # (== _start) is a property of the board's microkit.ld, not a
+          # universal constant, so derive it from the linked child ELFs rather
+          # than hardcoding it. Assert it is uniform across the restartable
+          # children (they share microkit.ld, so it must be), then patch it
+          # into root.elf's .restart_config section (src/pd/root/main.c reads it there).
+          # Every child of root is checked, not just a representative pair:
+          # root restarts them all to the same address, so a divergent entry
+          # anywhere means a silent restart into garbage. beam_server is
+          # included because it is a child of root too, and any extra staged
+          # PD ELFs (the crasher) are children as well.
+          entry_of() { llvm-readelf -h "build/$1" | sed -n 's/.*Entry point address: *//p'; }
+          # First match only: a second line would turn the caller's $(( ))
+          # into a syntax error rather than an obvious "ambiguous symbol".
+          sym_of() {
+            llvm-nm "build/$1" \
+              | awk -v s="$2" '$3 == s && !found { print "0x" $1; found = 1 }
+                               END { exit(found ? 0 : 1) }'
+          }
+          # Emit a value as an 8-byte little-endian blob, appended to $1.
+          emit_u64() {
+            local out=$1 v=$(( $2 )) i byte
+            for i in 0 1 2 3 4 5 6 7; do
+              byte=$(( (v >> (i * 8)) & 0xff ))
+              printf "\\$(printf '%03o' "$byte")" >> "$out"
             done
-            seg_start=$(sym_of beam_server.elf __init_array_start)
-            bss_start=$(sym_of beam_server.elf _bss)
-            data_len=$(( bss_start - seg_start ))
-            if [ "$data_len" -gt "$data_capacity" ]; then
-              echo "restart-snapshot: beam_server's writable data is $data_len bytes," \
-                   "which exceeds the $data_capacity byte snapshot data area;" \
-                   "raise the snapshot size in interfaces/system_abi.zig" >&2
+          }
+          emit_u32() {
+            local out=$1 v=$(( $2 )) i byte
+            for i in 0 1 2 3; do
+              byte=$(( (v >> (i * 8)) & 0xff ))
+              printf "\\$(printf '%03o' "$byte")" >> "$out"
+            done
+          }
+          emit_u8() {
+            local out=$1 v=$(( $2 ))
+            printf "\\$(printf '%03o' "$v")" >> "$out"
+          }
+
+          ref_elf=serial_driver.elf
+          se=$(entry_of "$ref_elf")
+          for child in timer_driver.elf blk_driver.elf eth_driver.elf beam_server.elf \
+                       ${pkgs.lib.optionalString p.crasher "crasher.elf"}; do
+            ce=$(entry_of "$child")
+            if [ "$se" != "$ce" ]; then
+              echo "restart-entry: child ELF entry points differ" \
+                   "($ref_elf=$se $child=$ce); the Root PD assumes a uniform" \
+                   "per-board entry" >&2
               exit 1
             fi
-            echo "restart-snapshot: data=$data_len/$data_capacity bytes"
+          done
 
-            # Layout gates for the restart mechanism, taken from the linked ELF
-            # rather than trusted from the runtime's own constants. restart.c
-            # checks the same layout again at boot before it writes anything;
-            # these catch a bad link before an image exists at all.
-            #
-            # PT_LOAD rows as "vaddr memsz flags" in hex, flags squeezed so
-            # "R E" reads RE. Relative to LOAD, like section_property above.
-            load_segments() {
-              llvm-readelf -lW "build/$1" | awk '
-                $1 == "LOAD" {
-                  flags = ""
-                  for (i = 7; i < NF; i++) flags = flags $i
-                  print $3, $6, flags
-                }
-              '
+          # beam_server is resumed at its own _reset symbol, NOT at e_entry.
+          # A Microkit restart re-zeroes no memory, and beam_server carries
+          # tens of megabytes of ERTS/libc state that has to be pristine
+          # before the emulator can boot again, so _reset restores its
+          # writable segment first and only then enters the normal boot (see
+          # src/pd/beam/restart/restart.c). Resolve the symbol rather than hardcoding
+          # it: unlike _start it has no fixed address.
+          if ! beam_reset=$(sym_of beam_server.elf _reset); then
+            echo "restart-entry: beam_server.elf exports no _reset symbol;" \
+                 "src/pd/beam/restart/restart.c must be linked into the beam glue" >&2
+            exit 1
+          fi
+
+          # Capacity gate for the restart snapshot. restart.c copies
+          # [__init_array_start, _bss) into the beam_snapshot region at first
+          # boot; the region and the offsets within it are fixed constants
+          # shared with tools/sdf/system.zig, so assert HERE that the ELF
+          # actually linked still fits. Growing ERTS or libc past the region
+          # then fails the build instead of corrupting memory at runtime.
+          # Offsets mirror BEAM_DATA_OFF / BEAM_SNAPSHOT_SIZE in restart.c.
+          snapshot_size=$((${toString runtimeAbi.memory.snapshot.size}))
+          data_off=$((${toString runtimeAbi.memory.snapshot.data_offset}))
+          data_capacity=$((snapshot_size - data_off))
+          # Checked explicitly rather than left to fail inside the $(( ))
+          # below: an unresolved symbol yields an empty string there, and
+          # "syntax error in expression" says nothing about which linker
+          # symbol microkit.ld stopped providing.
+          for sym in __init_array_start _bss; do
+            sym_of beam_server.elf "$sym" > /dev/null || {
+              echo "restart-snapshot: beam_server.elf has no $sym symbol;" \
+                   "src/pd/beam/restart/restart.c reads the writable-segment bounds" \
+                   "from the board's microkit.ld" >&2
+              exit 1
             }
-            if ! bss_end=$(sym_of beam_server.elf _bss_end); then
-              echo "restart-layout: beam_server.elf has no _bss_end symbol" >&2
-              exit 1
-            fi
-            if [ $(( bss_end - bss_start )) -gt 4294967295 ]; then
-              echo "restart-layout: beam_server's .bss is $(( bss_end - bss_start ))" \
-                   "bytes, past the 32-bit survivor record offsets" >&2
-              exit 1
-            fi
+          done
+          seg_start=$(sym_of beam_server.elf __init_array_start)
+          bss_start=$(sym_of beam_server.elf _bss)
+          data_len=$(( bss_start - seg_start ))
+          if [ "$data_len" -gt "$data_capacity" ]; then
+            echo "restart-snapshot: beam_server's writable data is $data_len bytes," \
+                 "which exceeds the $data_capacity byte snapshot data area;" \
+                 "raise the snapshot size in interfaces/system_abi.zig" >&2
+            exit 1
+          fi
+          echo "restart-snapshot: data=$data_len/$data_capacity bytes"
 
-            reset_executable=0
-            segment_writable=0
-            loads=$(load_segments beam_server.elf)
-            if [ -z "$loads" ]; then
-              echo "restart-layout: beam_server.elf has no PT_LOAD segments" >&2
-              exit 1
-            fi
-            while read -r load_start load_size load_flags; do
-              load_end=$(( load_start + load_size ))
-              case $load_flags in
-                *E*)
-                  if [ $(( beam_reset >= load_start && beam_reset < load_end )) -eq 1 ]; then
-                    reset_executable=1
-                  fi
-                  ;;
-              esac
-              case $load_flags in
-                *W*)
-                  if [ $(( seg_start >= load_start && bss_end <= load_end )) -eq 1 ]; then
-                    segment_writable=1
-                  fi
-                  ;;
-              esac
-              # The heap, snapshot and control windows are SDF maps, and the
-              # exit-fault range must stay unmapped: none of them may land on
-              # the ELF image. The control windows (root_status,
-              # orchestrator_spec) are mapped into beam_server by the
-              # generated topology, so an ELF segment over them would alias
-              # code or data with a shared page.
-              for range in \
-                "heap ${toString runtimeAbi.memory.heap.vaddr} ${toString runtimeAbi.memory.heap.size}" \
-                "snapshot ${toString runtimeAbi.memory.snapshot.vaddr} ${toString runtimeAbi.memory.snapshot.size}" \
-                "control-status ${toString runtimeAbi.control.status.beam_vaddr} ${toString runtimeAbi.control.status.size}" \
-                "control-spec ${toString runtimeAbi.control.spec.beam_vaddr} ${toString runtimeAbi.control.spec.size}" \
-                "exit-fault ${toString runtimeAbi.restart.exit_fault_base} ${toString runtimeAbi.restart.exit_fault_size}"; do
-                read -r range_name range_start range_size <<< "$range"
-                if [ $(( range_start < load_end && load_start < range_start + range_size )) -eq 1 ]; then
-                  echo "restart-layout: beam_server.elf PT_LOAD $load_start+$load_size" \
-                       "overlaps the $range_name range at $range_start" >&2
-                  exit 1
+          # Layout gates for the restart mechanism, taken from the linked ELF
+          # rather than trusted from the runtime's own constants. restart.c
+          # checks the same layout again at boot before it writes anything;
+          # these catch a bad link before an image exists at all.
+          #
+          # PT_LOAD rows as "vaddr memsz flags" in hex, flags squeezed so
+          # "R E" reads RE. Relative to LOAD, like section_property above.
+          load_segments() {
+            llvm-readelf -lW "build/$1" | awk '
+              $1 == "LOAD" {
+                flags = ""
+                for (i = 7; i < NF; i++) flags = flags $i
+                print $3, $6, flags
+              }
+            '
+          }
+          if ! bss_end=$(sym_of beam_server.elf _bss_end); then
+            echo "restart-layout: beam_server.elf has no _bss_end symbol" >&2
+            exit 1
+          fi
+          if [ $(( bss_end - bss_start )) -gt 4294967295 ]; then
+            echo "restart-layout: beam_server's .bss is $(( bss_end - bss_start ))" \
+                 "bytes, past the 32-bit survivor record offsets" >&2
+            exit 1
+          fi
+
+          reset_executable=0
+          segment_writable=0
+          loads=$(load_segments beam_server.elf)
+          if [ -z "$loads" ]; then
+            echo "restart-layout: beam_server.elf has no PT_LOAD segments" >&2
+            exit 1
+          fi
+          while read -r load_start load_size load_flags; do
+            load_end=$(( load_start + load_size ))
+            case $load_flags in
+              *E*)
+                if [ $(( beam_reset >= load_start && beam_reset < load_end )) -eq 1 ]; then
+                  reset_executable=1
                 fi
-              done
-            done <<< "$loads"
-            if [ "$reset_executable" -ne 1 ]; then
-              echo "restart-layout: _reset ($beam_reset) is not inside an" \
-                   "executable PT_LOAD of beam_server.elf" >&2
-              exit 1
-            fi
-            if [ "$segment_writable" -ne 1 ]; then
-              echo "restart-layout: [__init_array_start, _bss_end) is not inside" \
-                   "one writable PT_LOAD of beam_server.elf" >&2
-              exit 1
-            fi
-            echo "restart-layout: _reset=$beam_reset executable," \
-                 "writable segment $seg_start..$bss_end"
-
-            # Root's control windows (root_status rw, orchestrator_spec r)
-            # are SDF maps at fixed ABI addresses; no root.elf segment may
-            # cover them, or Root's image would alias its shared pages.
-            root_loads=$(load_segments root.elf)
-            if [ -z "$root_loads" ]; then
-              echo "root-layout: root.elf has no PT_LOAD segments" >&2
-              exit 1
-            fi
-            while read -r load_start load_size load_flags; do
-              load_end=$(( load_start + load_size ))
-              for range in \
-                "control-status ${toString runtimeAbi.control.status.root_vaddr} ${toString runtimeAbi.control.status.size}" \
-                "control-spec ${toString runtimeAbi.control.spec.root_vaddr} ${toString runtimeAbi.control.spec.size}"; do
-                read -r range_name range_start range_size <<< "$range"
-                if [ $(( range_start < load_end && load_start < range_start + range_size )) -eq 1 ]; then
-                  echo "root-layout: root.elf PT_LOAD $load_start+$load_size" \
-                       "overlaps the $range_name range at $range_start" >&2
-                  exit 1
+                ;;
+            esac
+            case $load_flags in
+              *W*)
+                if [ $(( seg_start >= load_start && bss_end <= load_end )) -eq 1 ]; then
+                  segment_writable=1
                 fi
-              done
-            done <<< "$root_loads"
+                ;;
+            esac
+            # The heap, snapshot and control windows are SDF maps, and the
+            # exit-fault range must stay unmapped: none of them may land on
+            # the ELF image. The control windows (root_status,
+            # orchestrator_spec) are mapped into beam_server by the
+            # generated topology, so an ELF segment over them would alias
+            # code or data with a shared page.
+            for range in \
+              "heap ${toString runtimeAbi.memory.heap.vaddr} ${toString runtimeAbi.memory.heap.size}" \
+              "snapshot ${toString runtimeAbi.memory.snapshot.vaddr} ${toString runtimeAbi.memory.snapshot.size}" \
+              "control-status ${toString runtimeAbi.control.status.beam_vaddr} ${toString runtimeAbi.control.status.size}" \
+              "control-spec ${toString runtimeAbi.control.spec.beam_vaddr} ${toString runtimeAbi.control.spec.size}" \
+              "exit-fault ${toString runtimeAbi.restart.exit_fault_base} ${toString runtimeAbi.restart.exit_fault_size}"; do
+              read -r range_name range_start range_size <<< "$range"
+              if [ $(( range_start < load_end && load_start < range_start + range_size )) -eq 1 ]; then
+                echo "restart-layout: beam_server.elf PT_LOAD $load_start+$load_size" \
+                     "overlaps the $range_name range at $range_start" >&2
+                exit 1
+              fi
+            done
+          done <<< "$loads"
+          if [ "$reset_executable" -ne 1 ]; then
+            echo "restart-layout: _reset ($beam_reset) is not inside an" \
+                 "executable PT_LOAD of beam_server.elf" >&2
+            exit 1
+          fi
+          if [ "$segment_writable" -ne 1 ]; then
+            echo "restart-layout: [__init_array_start, _bss_end) is not inside" \
+                 "one writable PT_LOAD of beam_server.elf" >&2
+            exit 1
+          fi
+          echo "restart-layout: _reset=$beam_reset executable," \
+               "writable segment $seg_start..$bss_end"
 
-            : > restart_entry.bin
-            emit_u64 restart_entry.bin "$se"          # shared child _start
-            emit_u64 restart_entry.bin "$beam_reset"  # beam_server _reset
-            emit_u64 restart_entry.bin "$((
-              ${pkgs.lib.concatMapStrings (d: "(1 << ${toString d.child}) | ") drivers}
-              (1 << ${toString runtimeAbi.children.beam}) |
-              (${if withCrasher then "1" else "0"} << ${toString runtimeAbi.children.crasher})
-            ))" # actual Root children in this image
-            check_section_layout build/root.elf ${runtimeAbi.restart.config_section} \
-              $((${toString runtimeAbi.restart.config_words} * ${toString runtimeAbi.restart.word_bytes})) \
-              ${toString runtimeAbi.restart.word_bytes}
-            llvm-objcopy --update-section \
-              ${runtimeAbi.restart.config_section}=restart_entry.bin build/root.elf
-            # Read the section back: Root trusts these two words as the only
-            # places it will ever resume a child.
-            llvm-objcopy \
-              --dump-section ${runtimeAbi.restart.config_section}=restart_entry.readback \
-              build/root.elf restart_entry.readback.elf
-            if ! cmp -s restart_entry.bin restart_entry.readback; then
-              echo "restart-entry: root.elf ${runtimeAbi.restart.config_section}" \
-                   "does not hold the patched entries after objcopy" >&2
+          # Root's control windows (root_status rw, orchestrator_spec r)
+          # are SDF maps at fixed ABI addresses; no root.elf segment may
+          # cover them, or Root's image would alias its shared pages.
+          root_loads=$(load_segments root.elf)
+          if [ -z "$root_loads" ]; then
+            echo "root-layout: root.elf has no PT_LOAD segments" >&2
+            exit 1
+          fi
+          while read -r load_start load_size load_flags; do
+            load_end=$(( load_start + load_size ))
+            for range in \
+              "control-status ${toString runtimeAbi.control.status.root_vaddr} ${toString runtimeAbi.control.status.size}" \
+              "control-spec ${toString runtimeAbi.control.spec.root_vaddr} ${toString runtimeAbi.control.spec.size}"; do
+              read -r range_name range_start range_size <<< "$range"
+              if [ $(( range_start < load_end && load_start < range_start + range_size )) -eq 1 ]; then
+                echo "root-layout: root.elf PT_LOAD $load_start+$load_size" \
+                     "overlaps the $range_name range at $range_start" >&2
+                exit 1
+              fi
+            done
+          done <<< "$root_loads"
+
+          : > restart_entry.bin
+          emit_u64 restart_entry.bin "$se"          # shared child _start
+          emit_u64 restart_entry.bin "$beam_reset"  # beam_server _reset
+          emit_u64 restart_entry.bin "$((
+            ${pkgs.lib.concatMapStrings (d: "(1 << ${toString d.child}) | ") drivers}
+            (1 << ${toString runtimeAbi.children.beam}) |
+            (${if p.crasher then "1" else "0"} << ${toString runtimeAbi.children.crasher})
+          ))" # actual Root children in this image
+          # Read back by patch_section: Root trusts these two words as the
+          # only places it will ever resume a child.
+          patch_section restart-entry root.elf ${runtimeAbi.restart.config_section} \
+            restart_entry.bin ${toString runtimeAbi.restart.word_bytes}
+
+          ${pkgs.lib.optionalString (p.restartDebug || plant == "foreign-profile") ''
+            # Test-only /dev/pd-restart trigger: patch the beam_server-side
+            # channel ids of the beam_server -> root debug channels
+            # into beam_server.elf's .pd_restart_config (src/pd/beam/restart/runtime_pd_restart.c
+            # reads them there). The first four bytes are healthy restart
+            # channels in serial, timer, blk, eth order; the next four are
+            # fault-injection channels in the same class order. This matches
+            # BOTH the manifest-driven SDF channels and the
+            # pd_restart_channels[][] array.
+            #
+            # The shim is compiled into every beam_server (production images
+            # reuse the same ELF), so this patch is what ENABLES it: without
+            # it the array keeps its 0xff "not wired" initialiser and
+            # /dev/pd-restart reports ENOENT. That is why the ids live in data
+            # rather than behind a build flag.
+            : > pd_restart_channels.bin
+            for ch in ${pkgs.lib.concatMapStringsSep " " (d: toString d.beam_debug_channel) drivers} \
+                      ${
+                        pkgs.lib.concatMapStringsSep " " (
+                          d:
+                          toString (
+                            if p.fallbackPeer && d.name == "timer" then runtimeAbi.microkit.absent_id else d.beam_fault_channel
+                          )
+                        ) drivers
+                      }; do
+              emit_u8 pd_restart_channels.bin "$ch"
+            done
+            if [ "$(stat -c %s pd_restart_channels.bin)" -ne \
+                 $((${toString runtimeAbi.restart.pd_modes} * ${toString (builtins.length drivers)})) ]; then
+              echo "pd-restart: channel blob does not hold every mode of every driver" >&2
               exit 1
             fi
-            rm restart_entry.readback restart_entry.readback.elf
+            patch_section profile:restart_debug beam_server.elf \
+              ${runtimeAbi.restart.pd_config_section} pd_restart_channels.bin 1
+          ''}
+          # "SPECFIX1" and "CMDFIX01" little-endian, the values the
+          # fixtures check. Both sections exist only in beam_test.elf.
+          ${pkgs.lib.optionalString specFixture (patchFixture {
+            owner = "fixture:spec";
+            section = ".spec_fixture_config";
+            magic = "0x3158494643455053";
+          })}
+          ${pkgs.lib.optionalString commandFixture (patchFixture {
+            owner = "fixture:command";
+            section = ".command_fixture_config";
+            magic = "0x3130584946444d43";
+          })}
+          ${pkgs.lib.optionalString (orchBoot != null) (patchOrchBoot orchBoot)}
+          ${pkgs.lib.optionalString (ertsArgs != null) (patchErtsArgs ertsArgs)}
+          # "ARENAFX1" or "ARENADMP" little-endian. The section exists only in
+          # beam_test.elf.
+          ${pkgs.lib.optionalString (arenaFixture != null) (patchFixture {
+            owner = "fixture:arena";
+            section = ".arena_fixture_config";
+            magic =
+              {
+                zero = "0x315846414e455241";
+                dump = "0x504d44414e455241";
+              }
+              .${arenaFixture};
+          })}
+          # Generated from the configSections list above.
+          ${pkgs.lib.concatMapStringsSep "\n            " (c: "oc ${c.section} ${c.blob} ${c.elf}") rows}
 
-            ${pkgs.lib.optionalString restartDebug ''
-              # Test-only /dev/pd-restart trigger: patch the beam_server-side
-              # channel ids of the beam_server -> root debug channels
-              # into beam_server.elf's .pd_restart_config (src/pd/beam/restart/runtime_pd_restart.c
-              # reads them there). The first four bytes are healthy restart
-              # channels in serial, timer, blk, eth order; the next four are
-              # fault-injection channels in the same class order. This matches
-              # BOTH the manifest-driven SDF channels and the
-              # pd_restart_channels[][] array.
-              #
-              # The shim is compiled into every beam_server (production images
-              # reuse the same ELF), so this patch is what ENABLES it: without
-              # it the array keeps its 0xff "not wired" initialiser and
-              # /dev/pd-restart reports ENOENT. That is why the ids live in data
-              # rather than behind a build flag.
-              : > pd_restart_channels.bin
-              for ch in ${pkgs.lib.concatMapStringsSep " " (d: toString d.beam_debug_channel) drivers} \
-                        ${
-                          pkgs.lib.concatMapStringsSep " " (
-                            d:
-                            toString (
-                              if withFallbackPeer && d.name == "timer" then
-                                runtimeAbi.microkit.absent_id
-                              else
-                                d.beam_fault_channel
-                            )
-                          ) drivers
-                        }; do
-                emit_u8 pd_restart_channels.bin "$ch"
-              done
-              check_section_layout build/beam_server.elf \
-                ${runtimeAbi.restart.pd_config_section} \
-                $((${toString runtimeAbi.restart.pd_modes} * ${toString (builtins.length drivers)})) 1
-              llvm-objcopy --update-section \
-                ${runtimeAbi.restart.pd_config_section}=pd_restart_channels.bin \
-                build/beam_server.elf
-            ''}
-            # "SPECFIX1" and "CMDFIX01" little-endian, the values the
-            # fixtures check. Both sections exist only in beam_test.elf.
-            ${pkgs.lib.optionalString specFixture (patchFixture {
-              section = ".spec_fixture_config";
-              magic = "0x3158494643455053";
-            })}
-            ${pkgs.lib.optionalString commandFixture (patchFixture {
-              section = ".command_fixture_config";
-              magic = "0x3130584946444d43";
-            })}
-            ${pkgs.lib.optionalString (orchBoot != null) (patchOrchBoot orchBoot)}
-            ${pkgs.lib.optionalString (ertsArgs != null) (patchErtsArgs ertsArgs)}
-            # "ARENAFX1" or "ARENADMP" little-endian. The section exists only in
-            # beam_test.elf.
-            ${pkgs.lib.optionalString (arenaFixture != null) (patchFixture {
-              section = ".arena_fixture_config";
-              magic =
-                {
-                  zero = "0x315846414e455241";
-                  dump = "0x504d44414e455241";
-                }
-                .${arenaFixture};
-            })}
-            # Generated from the configSections list above.
-            ${pkgs.lib.concatMapStringsSep "\n            " (
-              c: "oc ${c.section} ${c.blob} ${c.elf}"
-            ) configSections}
+          ${pkgs.lib.optionalString (corruptConfig != null) ''
+            cp "$cfg/${corruptConfig.blob}" corrupt-config.bin
+            chmod u+w corrupt-config.bin
+            dd if=/dev/zero of=corrupt-config.bin bs=1 count=1 \
+              conv=notrunc status=none
+            patch_section corrupt-fixture ${corruptConfig.elf} ${corruptConfig.section} corrupt-config.bin
+          ''}
 
-            ${pkgs.lib.optionalString (corruptConfig != null) ''
-              cp "$cfg/${corruptConfig.blob}" corrupt-config.bin
-              chmod u+w corrupt-config.bin
-              dd if=/dev/zero of=corrupt-config.bin bs=1 count=1 \
-                conv=notrunc status=none
-              check_section_layout build/${corruptConfig.elf} \
-                ${corruptConfig.section} \
-                "$(stat -c %s corrupt-config.bin)" \
-                "$(section_align build/${corruptConfig.elf} ${corruptConfig.section})"
-              llvm-objcopy --update-section \
-                ${corruptConfig.section}=corrupt-config.bin \
-                build/${corruptConfig.elf}
-            ''}
+          ${
+            {
+              null = "";
+              skip-row = "";
+              foreign-profile = "";
+              twice = "oc ${firstRow.section} ${firstRow.blob} ${firstRow.elf}";
+              stale = ''
+                cp "$cfg/${firstRow.blob}" stale.bin
+                chmod u+w stale.bin
+                python3 -c 'import pathlib; p = pathlib.Path("stale.bin"); b = bytearray(p.read_bytes()); b[0] ^= 0xFF; p.write_bytes(b)'
+                llvm-objcopy --update-section ${firstRow.section}=stale.bin build/${firstRow.elf}
+              '';
+              unrecorded = ''
+                head -c 32 /dev/zero | tr '\0' '\1' > unrecorded.bin
+                llvm-objcopy --update-section .orchestrator_boot_config=unrecorded.bin build/beam_server.elf
+              '';
+            }
+            .${if plant == null then "null" else plant}
+          }
 
-            ${chryso.microkitSdk}/bin/microkit $cfg/system.sdf \
+          cp ${../nix/check-image.py} check-image.py
+          cp ${../nix/capture-phase-zero-baseline.py} capture-phase-zero-baseline.py
+          python3 ./check-image.py sections \
+            --build build --pristine pristine --cfg "$cfg" \
+            --abi ${../interfaces/generated/system-abi.json} \
+            --record sections.tsv --profile ${profile} \
+            --sdk-version ${chryso.microkitVersion} \
+            --fixtures ${pkgs.lib.escapeShellArg fixtures} \
+            ${
+              pkgs.lib.optionalString (
+                ertsArgs != null
+              ) "--abi-tool ${config.packages.abi-tool}/bin/gen-orchestrator-abi"
+            } \
+            --out "$stage_out/image.json"
+        '';
+
+      # A bootable image: the staged ELFs, the Microkit tool, and the rendered
+      # inputs beside the result (system.sdf, capacity.json, image.json). The
+      # report gate (check-image.py report) then holds report.txt to
+      # capacity.json: the frames it counts exactly, its declared kernel and
+      # image figures as bounds, inside the SDK's memory, writing
+      # capacity-measured.json. An image that fails either gate does not exist.
+      mkSel4Image =
+        args:
+        let
+          # stageElfs's formal arguments are the image's whole vocabulary. An
+          # unknown name, such as an old topology flag, is refused here, where
+          # tryEval can see it: a closed function's own error is not catchable.
+          unknown = builtins.filter (name: !(builtins.functionArgs (stageElfs null) ? ${name})) (
+            builtins.attrNames args
+          );
+          profile = args.profile or "production";
+          cfg =
+            (imageProfiles.${profile}
+              or (throw "${args.imgName}: unknown profile ${profile}, expected one of ${toString (builtins.attrNames imageProfiles)}")
+            ).sdf;
+        in
+        assert pkgs.lib.assertMsg (
+          unknown == [ ]
+        ) "${args.imgName}: unknown image arguments ${toString unknown}; the topology is the profile";
+        pkgs.stdenvNoCC.mkDerivation {
+          name = args.imgName;
+          dontUnpack = true;
+          nativeBuildInputs = [
+            chryso.llvm.libllvm
+            pkgs.python3
+          ];
+          passthru.chrysoProfile = profile;
+          buildCommand = ''
+            set -ex  # Exit on error, print commands
+            mkdir -p $out
+            stage_out=$out
+            ${stageElfs null args}
+
+            ${chryso.microkitSdk}/bin/microkit ${cfg}/system.sdf \
               --search-path build \
               --board ${chryso.microkitBoard} \
               --config ${chryso.microkitConfig} \
               -o $out/sel4-beam.img \
               -r $out/report.txt
+
+            cp ${cfg}/system.sdf ${cfg}/capacity.json $out/
+            python3 ./check-image.py report \
+              --report $out/report.txt --capacity ${cfg}/capacity.json \
+              --image $out/sel4-beam.img --sizes ${chryso.boardDir}/object_sizes.json \
+              --sdf ${cfg}/system.sdf --out $out/capacity-measured.json
           '';
         };
 
@@ -1050,10 +1164,7 @@
         restart-image = withImageTests (mkSel4Image {
           imgName = "sel4-beam-restart-image";
           beamElf = "${config.packages.beam-zig}/bin/beam_test.elf";
-          sdf = config.packages.sdf-restart;
-          extraElfs = [ "${config.packages.beam-zig}/bin/crasher.elf" ];
-          withCrasher = true;
-          restartDebug = true;
+          profile = "restart";
         }) [ "testbed-restart" ];
 
         # Same restart SDF, but Root selects a short test-only fault window.
@@ -1061,27 +1172,21 @@
         fallback-image = withImageTests (mkSel4Image {
           imgName = "sel4-beam-fallback-image";
           beamElf = "${config.packages.beam-zig}/bin/beam_test.elf";
-          sdf = config.packages.sdf-fallback;
-          restartDebug = true;
-          withFallbackPeer = true;
+          profile = "fallback";
           specFixture = true;
         }) [ "testbed-orch" ];
 
         fallback-nomap-image = withImageTests (mkSel4Image {
           imgName = "sel4-beam-fallback-nomap-image";
           beamElf = "${config.packages.beam-zig}/bin/beam_test.elf";
-          sdf = config.packages.sdf-nomap;
-          restartDebug = true;
+          profile = "nomap";
         }) [ "testbed-orch" ];
 
         budget-decay-image = withImageTests (mkSel4Image {
           imgName = "sel4-beam-budget-decay-image";
           beamElf = "${config.packages.beam-zig}/bin/beam_test.elf";
           rootElf = "${config.packages.beam-zig}/bin/root_budget_test.elf";
-          sdf = config.packages.sdf-restart;
-          extraElfs = [ "${config.packages.beam-zig}/bin/crasher.elf" ];
-          withCrasher = true;
-          restartDebug = true;
+          profile = "restart";
         }) [ "testbed-restart" ];
       };
 
@@ -1121,6 +1226,181 @@
             mm_sco = 1;
           };
         };
+        # The profile is the only topology knob: an unknown one, a stale
+        # topology argument and a test Root under production are refused.
+        assert refused {
+          beamElf = testElf;
+          profile = "smp";
+        };
+        assert refused {
+          beamElf = testElf;
+          restartDebug = true;
+        };
+        assert refused {
+          beamElf = testElf;
+          rootElf = "${config.packages.beam-zig}/bin/root_budget_test.elf";
+        };
+        assert builtins.isString
+          (mkSel4Image {
+            imgName = "control-restart";
+            beamElf = testElf;
+            profile = "restart";
+            rootElf = "${config.packages.beam-zig}/bin/root_budget_test.elf";
+          }).drvPath;
         pkgs.runCommand "chrysopolis-test-only-patches" { } "touch $out";
+
+      # The image gates can fail, each for its own law, after a passing
+      # control. The report laws run on mutated copies of test-image's real
+      # report and manifest (nix/mutate-image-fixtures.py), the section laws
+      # on the real assembly (stageElfs) with one planted mistake each:
+      #   skip-row         one sdfgen blob never patched            S4
+      #   twice            one sdfgen blob patched twice            S1
+      #   stale            a blob changed after its recorded patch  S2
+      #   foreign-profile  the restart channels under production    S3
+      #   unrecorded       a fixture section written with no owner  S5
+      checks.image-gates-negative =
+        let
+          image = config.packages.test-image;
+          testElf = "${config.packages.beam-zig}/bin/beam_test.elf";
+          plants = {
+            skip-row = "S4";
+            twice = "S1";
+            stale = "S2";
+            foreign-profile = "S3";
+            unrecorded = "S5";
+          };
+          reportModes = {
+            extra-mr-frame = "F1";
+            kernel-16k = "F2";
+            reserve-32m = "F3";
+            drop-tcb = "F4";
+            past-end = "F5";
+            tiers-inflated = "F6";
+            tcb-understated = "report";
+            unknown-type = "report";
+            heading = "report";
+          };
+          stage =
+            name: plant:
+            stageElfs plant {
+              imgName = "gate-${name}";
+              beamElf = testElf;
+            };
+          # Runs in its own directory and must fail naming the law.
+          mustFailWith = name: law: script: ''
+            mkdir "$TMPDIR/${name}"
+            set +e
+            ( set -e; cd "$TMPDIR/${name}"; stage_out=$PWD; ${script} ) > "$TMPDIR/${name}.log" 2>&1
+            got=$?
+            set -e
+            if [ "$got" = 0 ] || ! grep -q "check-image: ${law}:" "$TMPDIR/${name}.log"; then
+              tail -20 "$TMPDIR/${name}.log" >&2
+              echo "image-gates-negative: ${name} was not killed by ${law} (exit $got)" >&2
+              exit 1
+            fi
+            echo "${name}: killed by $(grep -m1 "check-image: ${law}:" "$TMPDIR/${name}.log")"
+          '';
+          checkReport = dir: ''
+            python3 ./check-image.py report \
+              --report ${dir}/report.txt --capacity ${dir}/capacity.json \
+              --image ${image}/sel4-beam.img --sizes ${dir}/object_sizes.json \
+              --sdf ${image}/system.sdf --out ${dir}/measured.json
+          '';
+        in
+        pkgs.runCommand "chrysopolis-image-gates-negative"
+          {
+            nativeBuildInputs = [
+              chryso.llvm.libllvm
+              pkgs.python3
+            ];
+          }
+          ''
+            set -euo pipefail
+            cp ${../nix/check-image.py} check-image.py
+            cp ${../nix/capture-phase-zero-baseline.py} capture-phase-zero-baseline.py
+            mutate="python3 ${../nix/mutate-image-fixtures.py}"
+
+            # The report laws: the control passes, then each mutant fails.
+            $mutate control ${image}/report.txt ${image}/capacity.json \
+              ${chryso.boardDir}/object_sizes.json "$TMPDIR/report-control"
+            ${checkReport "$TMPDIR/report-control"}
+            ${pkgs.lib.concatStrings (
+              pkgs.lib.mapAttrsToList (
+                mode: law:
+                mustFailWith "report-${mode}" law ''
+                  $mutate ${mode} ${image}/report.txt ${image}/capacity.json \
+                    ${chryso.boardDir}/object_sizes.json "$PWD/in"
+                  cp "$OLDPWD"/check-image.py "$OLDPWD"/capture-phase-zero-baseline.py .
+                  ${checkReport "$PWD/in"}
+                ''
+              ) reportModes
+            )}
+
+            # The section laws: the real assembly passes, then each plant fails.
+            mkdir "$TMPDIR/stage-control"
+            ( set -e; cd "$TMPDIR/stage-control"; stage_out=$PWD; ${stage "control" null} )
+            # An SDK other than the one capacity.json was made for.
+            ${mustFailWith "stage-sdk-version" "S3" ''
+              cd "$TMPDIR/stage-control"
+              python3 ./check-image.py sections \
+                --build build --pristine pristine --cfg ${config.packages.sdf} \
+                --abi ${../interfaces/generated/system-abi.json} --record sections.tsv \
+                --profile production --sdk-version 9.9.9 --fixtures '{}' --out sdk.json
+            ''}
+            ${pkgs.lib.concatStrings (
+              pkgs.lib.mapAttrsToList (plant: law: mustFailWith "stage-${plant}" law (stage plant plant)) plants
+            )}
+            touch $out
+          '';
+
+      # Every image carries one validated profile and its manifest: the
+      # profile it was built with, the very system.sdf and capacity.json that
+      # profile's gen-sdf output holds (the drift check), each profile used by
+      # at least one image, and production as the default. Then the scorecard
+      # of measured against declared capacity. The registry is every package
+      # that records a profile, so a new image cannot be left out.
+      checks.image-profiles =
+        let
+          images = pkgs.lib.filterAttrs (_: v: (v.chrysoProfile or null) != null) config.packages;
+          used = pkgs.lib.unique (pkgs.lib.mapAttrsToList (_: v: v.chrysoProfile) images);
+        in
+        assert pkgs.lib.assertMsg (
+          pkgs.lib.sort builtins.lessThan used == builtins.attrNames imageProfiles
+        ) "every profile needs an image, and no image may use another: ${toString used}";
+        assert pkgs.lib.assertMsg (
+          config.packages.default.chrysoProfile == "production"
+          && config.packages.test-image.chrysoProfile == "production"
+        ) "the default images must be production";
+        pkgs.runCommand "chrysopolis-image-profiles" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+          set -euo pipefail
+          ${pkgs.lib.concatStrings (
+            pkgs.lib.mapAttrsToList (name: image: ''
+                  sdf=${imageProfiles.${image.chrysoProfile}.sdf}
+                  for f in system.sdf capacity.json; do
+                    cmp -s ${image}/$f $sdf/$f || {
+                      echo "image-profiles: ${name}'s $f is not its profile's" >&2
+                      exit 1
+                    }
+                  done
+                  python3 - ${name} ${image.chrysoProfile} ${image} <<'EOF'
+              import hashlib, json, pathlib, sys
+              name, profile, out = sys.argv[1], sys.argv[2], pathlib.Path(sys.argv[3])
+              record = json.loads((out / "image.json").read_text())
+              manifest = json.loads((out / "capacity.json").read_text())
+              for field, value in (("image.json", record["profile"]), ("capacity.json", manifest["profile"])):
+                  if value != profile:
+                      sys.exit(f"image-profiles: {name}'s {field} says {value}, built as {profile}")
+              for f, key in (("system.sdf", "system_sdf_sha256"), ("capacity.json", "capacity_json_sha256")):
+                  if hashlib.sha256((out / f).read_bytes()).hexdigest() != record[key]:
+                      sys.exit(f"image-profiles: {name}'s {f} is not the one image.json checked")
+              m = json.loads((out / "capacity-measured.json").read_text())
+              row = "  ".join(f"{k} {m[k]['measured'] / 2**20:.1f}/{m[k]['declared'] / 2**20:.1f} MiB"
+                              for k in ("kernel_bytes", "kernel_image_reserve", "base_bytes"))
+              print(f"{name:28} {profile:10} {row}")
+              EOF
+            '') images
+          )}
+          touch $out
+        '';
     };
 }

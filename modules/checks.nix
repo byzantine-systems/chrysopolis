@@ -73,7 +73,7 @@
       '';
 
       # Runs one image's report.txt through the topology checker, against the
-      # SDF that image was synthesised from.
+      # SDF that image was synthesised from (each image carries it).
       checkTopology = mode: image: sdf: ''
         ${pkgs.lib.getExe config.packages.check-restart-topology} \
           ${image}/report.txt ${sdf}/system.sdf \
@@ -784,31 +784,21 @@
         # which PDs fault to Root, their entry and priority, Root's TCB caps
         # and the notification caps between Root and its peers, read from
         # report.txt and cross-checked against the generated SDF and
-        # system-abi.json. Check every assembled image: production SDF users
-        # include the bring-up, ERTS, cothread-probe, config-failure and
-        # orch images; both restart images add the crasher and debug channels;
-        # the fallback image swaps the crasher for the fallback peer, and the
-        # no-map image drops the crasher and both control pages.
-        restart-topology = pkgs.runCommand "chrysopolis-restart-topology" { } ''
-          ${checkTopology "production" config.packages.default config.packages.sdf}
-          ${checkTopology "production" config.packages.test-image config.packages.sdf}
-          ${checkTopology "production" config.packages.cothread-probe-image config.packages.sdf}
-          ${checkTopology "production" config.packages.lifecycle-failure-image config.packages.sdf}
-          ${checkTopology "production" config.packages.spec-commit-image config.packages.sdf}
-          ${checkTopology "production" config.packages.command-image config.packages.sdf}
-          ${checkTopology "production" config.packages.orch-image config.packages.sdf}
-          ${checkTopology "production" config.packages.orch-image-nc config.packages.sdf}
-          ${checkTopology "production" config.packages.arena-zero-image config.packages.sdf}
-          ${checkTopology "production" config.packages.arena-dump-image config.packages.sdf}
-          ${checkTopology "production" config.packages.arena-mcs0-image config.packages.sdf}
-          ${checkTopology "production" config.packages.arena-sbc-image config.packages.sdf}
-          ${checkTopology "production" config.packages.arena-bump-image config.packages.sdf}
-          ${checkTopology "restart" config.packages.restart-image config.packages.sdf-restart}
-          ${checkTopology "restart" config.packages.budget-decay-image config.packages.sdf-restart}
-          ${checkTopology "fallback" config.packages.fallback-image config.packages.sdf-fallback}
-          ${checkTopology "nomap" config.packages.fallback-nomap-image config.packages.sdf-nomap}
-          touch $out
-        '';
+        # system-abi.json. Every image that records a profile is checked, in
+        # that profile's mode and against the system.sdf it carries: production
+        # images, the restart images with the crasher and debug channels, the
+        # fallback image with the peer in the crasher's place, and the no-map
+        # image without the crasher or either control page.
+        restart-topology =
+          let
+            images = pkgs.lib.filterAttrs (_: v: (v.chrysoProfile or null) != null) config.packages;
+          in
+          pkgs.runCommand "chrysopolis-restart-topology" { } ''
+            ${pkgs.lib.concatStrings (
+              pkgs.lib.mapAttrsToList (_: image: checkTopology image.chrysoProfile image image) images
+            )}
+            touch $out
+          '';
 
         # Proves the control-plane half of restart-topology can fail. For each
         # checker mode, takes that mode's report and SDF, passes them through
