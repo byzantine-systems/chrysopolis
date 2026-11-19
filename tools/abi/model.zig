@@ -78,6 +78,7 @@ const magics = [_]Magic{
     .{ .name = "request", .bytes = "CHRYREQ1", .value = abi.magic.request },
     .{ .name = "completion", .bytes = "CHRYCMP1", .value = abi.magic.completion },
     .{ .name = "arena", .bytes = "CHRYMEM1", .value = abi.magic.arena },
+    .{ .name = "erts_args", .bytes = "ERTSARG1", .value = abi.magic.erts_args },
 };
 
 fn shortName(comptime T: type) []const u8 {
@@ -170,6 +171,8 @@ const records = [_]Record{
     describeRecord(abi.JournalEntry),
     describeRecord(abi.JournalPage),
     describeRecord(abi.ArenaStatus),
+    describeRecord(abi.ErtsArg),
+    describeRecord(abi.ErtsArgs),
 };
 
 const enums = [_]Enum{
@@ -189,6 +192,7 @@ const enums = [_]Enum{
     describeEnum(abi.SlotEvent, false),
     describeEnum(abi.AbiReject, false),
     describeEnum(abi.ArenaCall, true),
+    describeEnum(abi.ErtsFlag, true),
 };
 
 const transitions = blk: {
@@ -370,8 +374,8 @@ pub fn validateDescription(value: Description, diagnostic: *abi.Diagnostic) !voi
         diagnostic.* = .{ .path = "constants", .invariant = "typed ABI version and capacities" };
         return error.InvalidModelConstants;
     }
-    if (value.records.len != 17 or value.enums.len != 16 or
-        value.magics.len != 9 or value.transitions.len != abi.slot_transitions.len)
+    if (value.records.len != 19 or value.enums.len != 17 or
+        value.magics.len != 10 or value.transitions.len != abi.slot_transitions.len)
     {
         diagnostic.* = .{ .path = "description", .invariant = "complete wire metadata" };
         return error.IncompleteModel;
@@ -417,8 +421,8 @@ pub fn validate(diagnostic: *abi.Diagnostic) !void {
 }
 
 test "reflection describes pinned bank and journal geometry" {
-    try std.testing.expectEqual(@as(usize, 9), description.magics.len);
-    try std.testing.expectEqual(@as(usize, 17), description.records.len);
+    try std.testing.expectEqual(@as(usize, 10), description.magics.len);
+    try std.testing.expectEqual(@as(usize, 19), description.records.len);
     try std.testing.expectEqual(@as(usize, 2016), description.records[5].size);
     try std.testing.expectEqual(@as(usize, 20), description.records[5].fields[4].offset);
     try std.testing.expectEqual(@as(usize, 4096), description.records[15].size);

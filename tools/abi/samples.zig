@@ -50,7 +50,13 @@ pub fn ctlReply() abi.CtlReply {
 }
 
 pub fn arenaStatus() abi.ArenaStatus {
-    return .{ .magic = abi.magic.arena, .version = abi.abi_version, .last_refused_call = @intFromEnum(abi.ArenaCall.mmap), .last_refused_errno = 12, .seq = 9, .arena_base = 0x4000_0000, .arena_size = 0x2000_0000, .calls = .{ 3, 4, 1, 1 }, .refused = 1, .fixed = 1, .fixed_relocated = 1, .mapped_bytes = 0x1_0000, .unmapped_bytes = 0x1000, .brk_high = 0x4001_0000, .map_low = 0x5fff_0000, .last_refused_len = 0x4000_0000 };
+    return .{ .magic = abi.magic.arena, .version = abi.abi_version, .last_refused_call = @intFromEnum(abi.ArenaCall.mmap), .last_refused_errno = 12, .seq = 9, .arena_base = 0x4000_0000, .arena_size = 0x2000_0000, .calls = .{ 3, 4, 1, 1 }, .refused = 1, .fixed = 1, .fixed_relocated = 1, .mapped_bytes = 0x1_0000, .unmapped_bytes = 0x1000, .brk_high = 0x4001_0000, .map_low = 0x5fff_0000, .last_refused_len = 0x4000_0000, .mapped_pages = 16, .incarnation = 2, .relocated_pages = 1, .map_start = 0x6000_0000 };
+}
+
+/// One flag, the rest unused: the canonical form of the map {mm_mcs => 0}.
+pub fn ertsArgs() abi.ErtsArgs {
+    const unused: abi.ErtsArg = .{ .flag = @intFromEnum(abi.ErtsFlag.none), .value = 0 };
+    return .{ .magic = abi.magic.erts_args, .version = abi.abi_version, .entries = .{ .{ .flag = @intFromEnum(abi.ErtsFlag.mm_mcs), .value = 0 }, unused, unused, unused } };
 }
 
 pub fn workerIdentity() abi.WorkerIdentity {
@@ -110,6 +116,7 @@ pub fn image(allocator: std.mem.Allocator, checker: []const u8) error{ OutOfMemo
     if (eql(u8, checker, "ctl_command")) return allocator.dupe(u8, std.mem.asBytes(&ctlCommand()));
     if (eql(u8, checker, "ctl_reply")) return allocator.dupe(u8, std.mem.asBytes(&ctlReply()));
     if (eql(u8, checker, "arena_status")) return allocator.dupe(u8, std.mem.asBytes(&arenaStatus()));
+    if (eql(u8, checker, "erts_args")) return allocator.dupe(u8, std.mem.asBytes(&ertsArgs()));
     if (eql(u8, checker, "worker_identity")) return allocator.dupe(u8, std.mem.asBytes(&workerIdentity()));
     if (eql(u8, checker, "worker_status")) return allocator.dupe(u8, std.mem.asBytes(&workerStatus()));
     if (eql(u8, checker, "request_journal")) return allocator.dupe(u8, std.mem.asBytes(&journal(false)));

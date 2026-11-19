@@ -328,6 +328,18 @@ const arena_status_rules = [_]Rule{
     rule(.unknown_kind, .whole, .{ .member = .{ .int = int(abi.ArenaStatus, "last_refused_call"), .enumeration = "ArenaCall", .reject_zero = false } }),
 };
 
+const erts_entries: Scope = .{ .rows = rowsOf(abi.ErtsArgs, "entries") };
+
+const erts_args_rules = [_]Rule{
+    rule(.magic, .whole, .{ .magic = .{ .int = int(abi.ErtsArgs, "magic"), .value = abi.magic.erts_args } }),
+    rule(.version, .whole, .{ .version = .{ .int = int(abi.ErtsArgs, "version"), .value = abi.abi_version } }),
+    rule(.reserved, .whole, .{ .zero = span(abi.ErtsArgs, "reserved0") }),
+    rule(.reserved, .whole, .{ .zero = span(abi.ErtsArgs, "reserved1") }),
+    rule(.reserved, .whole, .{ .zero = span(abi.ErtsArgs, "reserved") }),
+    rule(.reserved, erts_entries, .{ .zero = span(abi.ErtsArg, "reserved") }),
+    rule(.unknown_kind, erts_entries, .{ .member = .{ .int = int(abi.ErtsArg, "flag"), .enumeration = "ErtsFlag", .reject_zero = false } }),
+};
+
 const Identity = abi.WorkerIdentity;
 const worker_identity_rules = [_]Rule{
     rule(.magic, .whole, .{ .magic = .{ .int = int(Identity, "header.magic"), .value = abi.magic.worker_identity } }),
@@ -399,6 +411,7 @@ pub const checkers = [_]Checker{
     .{ .name = "request_journal", .record = "JournalPage", .size = @sizeOf(Journal), .rules = &request_journal_rules },
     .{ .name = "completion_journal", .record = "JournalPage", .size = @sizeOf(Journal), .rules = &completion_journal_rules },
     .{ .name = "arena_status", .record = "ArenaStatus", .size = @sizeOf(abi.ArenaStatus), .rules = &arena_status_rules },
+    .{ .name = "erts_args", .record = "ErtsArgs", .size = @sizeOf(abi.ErtsArgs), .rules = &erts_args_rules },
 };
 
 pub fn findChecker(list: []const Checker, name: []const u8) ?Checker {
@@ -768,7 +781,7 @@ test "check tables are valid and cover every reserved span" {
     var diagnostic: abi.Diagnostic = .{};
     try validate(&diagnostic);
     try std.testing.expectEqualStrings("", diagnostic.path);
-    try std.testing.expectEqual(@as(usize, 10), checkers.len);
+    try std.testing.expectEqual(@as(usize, 11), checkers.len);
     try std.testing.expectEqual(@as(usize, 5048), status_events.window.base);
     try std.testing.expectEqual(@as(usize, 64), spec_bank.selected.base);
     try std.testing.expectEqual(@as(usize, 2016), spec_bank.selected.stride);

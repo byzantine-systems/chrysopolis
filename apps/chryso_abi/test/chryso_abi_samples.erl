@@ -15,6 +15,7 @@ checkers() ->
         ctl_command,
         ctl_reply,
         arena_status,
+        erts_args,
         worker_identity,
         worker_status,
         request_journal,
@@ -109,7 +110,18 @@ page(arena_status) ->
         unmapped_bytes => 16#1000,
         brk_high => 16#4001_0000,
         map_low => 16#5fff_0000,
-        last_refused_len => 16#4000_0000
+        last_refused_len => 16#4000_0000,
+        mapped_pages => 16,
+        incarnation => 2,
+        relocated_pages => 1,
+        map_start => 16#6000_0000
+    });
+page(erts_args) ->
+    Unused = #{flag => ?CHRYSO_ERTS_FLAG_NONE, value => 0},
+    chryso_abi_codec:erts_args_to_binary(#{
+        magic => ?CHRYSO_MAGIC_ERTS_ARGS,
+        version => ?CHRYSO_ABI_VERSION,
+        entries => [#{flag => ?CHRYSO_ERTS_FLAG_MM_MCS, value => 0}, Unused, Unused, Unused]
     });
 page(worker_identity) ->
     Header = chryso_abi_codec:worker_identity_header_to_binary(#{

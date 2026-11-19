@@ -81,6 +81,7 @@ checker(<<"spec_bank">>) -> spec_bank;
 checker(<<"ctl_command">>) -> ctl_command;
 checker(<<"ctl_reply">>) -> ctl_reply;
 checker(<<"arena_status">>) -> arena_status;
+checker(<<"erts_args">>) -> erts_args;
 checker(<<"worker_identity">>) -> worker_identity;
 checker(<<"worker_status">>) -> worker_status;
 checker(<<"request_journal">>) -> request_journal;
@@ -105,6 +106,7 @@ check(spec_bank, B, Bank) -> chryso_abi_codec:check_spec_bank(B, Bank);
 check(ctl_command, B, _) -> chryso_abi_codec:check_ctl_command(B);
 check(ctl_reply, B, _) -> chryso_abi_codec:check_ctl_reply(B);
 check(arena_status, B, _) -> chryso_abi_codec:check_arena_status(B);
+check(erts_args, B, _) -> chryso_abi_codec:check_erts_args(B);
 check(worker_identity, B, _) -> chryso_abi_codec:check_worker_identity(B);
 check(worker_status, B, _) -> chryso_abi_codec:check_worker_status(B);
 check(request_journal, B, _) -> chryso_abi_codec:check_request_journal(B);
@@ -130,6 +132,7 @@ decode(spec_header, B) -> chryso_abi_codec:decode_spec_page(B);
 decode(ctl_command, B) -> chryso_abi_codec:decode_ctl_command(B);
 decode(ctl_reply, B) -> chryso_abi_codec:decode_ctl_reply(B);
 decode(arena_status, B) -> chryso_abi_codec:decode_arena_status(B);
+decode(erts_args, B) -> chryso_abi_codec:decode_erts_args(B);
 decode(worker_identity, B) -> chryso_abi_codec:decode_worker_identity(B);
 decode(worker_status, B) -> chryso_abi_codec:decode_worker_status(B);
 decode(request_journal, B) -> chryso_abi_codec:decode_request_journal(B);
@@ -145,6 +148,8 @@ roundtrip(ctl_reply, B) ->
     chryso_abi_codec:ctl_reply_to_binary(chryso_abi_codec:ctl_reply_from_binary(B));
 roundtrip(arena_status, B) ->
     chryso_abi_codec:arena_status_to_binary(chryso_abi_codec:arena_status_from_binary(B));
+roundtrip(erts_args, B) ->
+    chryso_abi_codec:erts_args_to_binary(chryso_abi_codec:erts_args_from_binary(B));
 roundtrip(worker_identity, B) ->
     chryso_abi_codec:worker_identity_to_binary(chryso_abi_codec:worker_identity_from_binary(B));
 roundtrip(worker_status, B) ->

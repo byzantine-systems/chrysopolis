@@ -36,6 +36,9 @@ pub fn build(b: *std.Build) void {
     const publication = module(b, "publication.zig", target, optimize);
     publication.addImport("orchestrator_abi", orchestrator_abi);
     publication.addImport("checks", checks);
+    const erts_args = module(b, "erts_args.zig", target, optimize);
+    erts_args.addImport("orchestrator_abi", orchestrator_abi);
+    erts_args.addImport("checks", checks);
     const generate_vectors = module(b, "generate_vectors.zig", target, optimize);
     generate_vectors.addImport("publication", publication);
     for ([_]*std.Build.Module{ validation, generate_c, generate_erlang, generate_vectors }) |consumer| {
@@ -60,6 +63,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "generate_c", .module = generate_c },
                 .{ .name = "generate_erlang", .module = generate_erlang },
                 .{ .name = "generate_vectors", .module = generate_vectors },
+                .{ .name = "erts_args", .module = erts_args },
             },
         }),
     });
@@ -99,7 +103,7 @@ pub fn build(b: *std.Build) void {
     }
 
     const test_step = b.step("test", "Test both typed ABI contracts and their projection");
-    for ([_]*std.Build.Module{ system_abi, orchestrator_abi, model, checks, validation, naming, publication, generate_c, generate_erlang, generate_vectors }) |test_module| {
+    for ([_]*std.Build.Module{ system_abi, orchestrator_abi, model, checks, validation, naming, publication, generate_c, generate_erlang, generate_vectors, erts_args }) |test_module| {
         const unit_tests = b.addTest(.{ .root_module = test_module });
         test_step.dependOn(&b.addRunArtifact(unit_tests).step);
     }

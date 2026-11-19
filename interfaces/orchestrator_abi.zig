@@ -37,6 +37,7 @@ pub const magic = struct {
     pub const request = wireMagic("CHRYREQ1");
     pub const completion = wireMagic("CHRYCMP1");
     pub const arena = wireMagic("CHRYMEM1");
+    pub const erts_args = wireMagic("ERTSARG1");
 };
 
 pub const RootChildWireState = enum(u8) {
@@ -129,6 +130,28 @@ pub const ArenaCall = enum(u16) {
     munmap = 3,
     mprotect = 4,
 };
+
+/// `ErtsArg.flag`: an ERTS allocator flag a test image may add. `none` marks an
+/// unused entry.
+pub const ErtsFlag = enum(u32) {
+    none = 0,
+    mm_mcs = 1,
+    mb_mmsbc = 2,
+    mm_scs = 3,
+    mm_sco = 4,
+    mm_scrpm = 5,
+};
+
+/// The value an ERTS flag accepts: 0 or 1 for the booleans, a size or count
+/// that fits 32 bits for the rest. beam_server's runtime_erts_args.c states the
+/// same rule.
+pub fn ertsValueOk(flag: ErtsFlag, value: u64) bool {
+    return switch (flag) {
+        .none => value == 0,
+        .mm_sco, .mm_scrpm => value <= 1,
+        .mm_mcs, .mb_mmsbc, .mm_scs => value <= std.math.maxInt(u32),
+    };
+}
 
 // This is a decoder result, never a byte in a wire record.
 pub const AbiReject = enum(u8) {
@@ -469,9 +492,12 @@ pub const CtlReply = extern struct {
 /// cothread step, so there is no sequence lock. Counters saturate and cover one
 /// BEAM incarnation. `calls` is indexed brk, mmap, munmap, mprotect. A refusal
 /// is a result in [-4095, -1], or a brk that returned another break.
-/// `fixed_relocated` counts MAP_FIXED requests answered at another address.
-/// `brk_high` and `map_low` are the highest break and lowest mapping returned,
-/// 0 until the first.
+/// `fixed_relocated` counts MAP_FIXED requests answered at another address and
+/// `relocated_pages` the pages they consumed. `brk_high` and `map_low` are the
+/// highest break and lowest mapping returned, 0 until the first. `map_start` is
+/// the top before the first observed mmap, so under a bump allocator
+/// `map_start - map_low == mapped_pages * page size`. `incarnation` is the
+/// snapshot generation: 1 on the cold boot, then one more per restart.
 pub const ArenaStatus = extern struct {
     magic: u64,
     version: u16,
@@ -489,7 +515,32 @@ pub const ArenaStatus = extern struct {
     brk_high: u64,
     map_low: u64,
     last_refused_len: u64,
-    reserved: [120]u8 = [_]u8{0} ** 120,
+    mapped_pages: u64,
+    incarnation: u64,
+    relocated_pages: u64,
+    map_start: u64,
+    reserved: [88]u8 = [_]u8{0} ** 88,
+};
+
+pub const ErtsArg = extern struct {
+    flag: u32,
+    reserved: u32 = 0,
+    value: u64,
+};
+
+/// Extra ERTS emulator flags for one test image, patched into beam_server's
+/// `.erts_args_config`. It denotes a finite map from flag to value, so the
+/// bytes are canonical: present flags first in increasing enum order, no
+/// duplicates, then `none` entries with value 0. The checker covers magic,
+/// version, reserved bytes and flag membership. beam_server checks the order
+/// and each flag's value range, and adds nothing unless all of it holds.
+pub const ErtsArgs = extern struct {
+    magic: u64,
+    version: u16,
+    reserved0: u16 = 0,
+    reserved1: u32 = 0,
+    entries: [4]ErtsArg,
+    reserved: [48]u8 = [_]u8{0} ** 48,
 };
 
 pub const WorkerIdentityHeader = extern struct {
@@ -599,7 +650,7 @@ comptime {
         SpecHeader,       SpecBank,             SpecPage,       CtlCommand,
         CtlReply,         WorkerIdentityHeader, WorkerIdentity, WorkerStatusHeader,
         WorkerStatus,     JournalHeader,        JournalEntry,   JournalPage,
-        ArenaStatus,
+        ArenaStatus,      ErtsArg,              ErtsArgs,
     }) |T| assertNoImplicitPadding(T);
 }
 
@@ -610,7 +661,7 @@ pub fn validate(diagnostic: *Diagnostic) !void {
         SpecHeader,       SpecBank,             SpecPage,       CtlCommand,
         CtlReply,         WorkerIdentityHeader, WorkerIdentity, WorkerStatusHeader,
         WorkerStatus,     JournalHeader,        JournalEntry,   JournalPage,
-        ArenaStatus,
+        ArenaStatus,      ErtsArg,              ErtsArgs,
     }) |T| try validateReservedDefaults(T, diagnostic);
     if (@sizeOf(RootStatusPage) != 16384 or @offsetOf(RootStatusPage, "events") != 5048) {
         diagnostic.* = .{ .path = "RootStatusPage", .invariant = "size and event offset" };
@@ -659,7 +710,10 @@ test "wire records have pinned sizes and offsets" {
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(CtlCommand));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(CtlReply));
     try std.testing.expectEqual(@as(usize, 256), @sizeOf(ArenaStatus));
-    try std.testing.expectEqual(@as(usize, 136), @offsetOf(ArenaStatus, "reserved"));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(ErtsArg));
+    try std.testing.expectEqual(@as(usize, 128), @sizeOf(ErtsArgs));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(ErtsArgs, "entries"));
+    try std.testing.expectEqual(@as(usize, 168), @offsetOf(ArenaStatus, "reserved"));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(WorkerIdentityHeader));
     try std.testing.expectEqual(@as(usize, 4096), @sizeOf(WorkerIdentity));
     try std.testing.expectEqual(@as(usize, 88), @sizeOf(WorkerStatusHeader));

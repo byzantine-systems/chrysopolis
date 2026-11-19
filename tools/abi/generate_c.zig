@@ -64,9 +64,9 @@ pub const headers = [_]Header{
     .{
         .name = "beam_memory.h",
         .guard = "CHRYSOPOLIS_BEAM_MEMORY_H",
-        .summary = "beam_server's arena counters, read by BEAM through /dev/chrysomem.",
-        .records = &.{"ArenaStatus"},
-        .checkers = &.{"arena_status"},
+        .summary = "beam_server's arena counters, read by BEAM through /dev/chrysomem, and\n * the extra ERTS flags a test image patches into beam_server.",
+        .records = &.{ "ArenaStatus", "ErtsArg", "ErtsArgs" },
+        .checkers = &.{ "arena_status", "erts_args" },
     },
 };
 
@@ -712,8 +712,10 @@ test "rendering is deterministic and carries the pinned layout" {
         } },
         .{ .header = 6, .snippets = &.{
             "static_assert(sizeof(chryso_arena_status) == 256);",
-            "static_assert(offsetof(chryso_arena_status, reserved) == 136);",
+            "static_assert(offsetof(chryso_arena_status, reserved) == 168);",
             "chryso_check_arena_status(const uint8_t *bytes, size_t len)",
+            "static_assert(sizeof(chryso_erts_args) == 128);",
+            "chryso_check_erts_args(const uint8_t *bytes, size_t len)",
         } },
     };
     for (expected) |case| {

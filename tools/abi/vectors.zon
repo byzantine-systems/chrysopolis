@@ -204,10 +204,19 @@
     .{ .name = "arena_status_ok", .checker = "arena_status", .expect = .ok },
     .{ .name = "arena_status_no_refusal", .checker = "arena_status", .edits = .{ .{ .set = .{ .field = "last_refused_call", .value = 0 } }, .{ .set = .{ .field = "last_refused_errno", .value = 0 } } }, .expect = .ok },
     .{ .name = "arena_status_saturated", .checker = "arena_status", .edits = .{ .{ .set = .{ .field = "seq", .value = 0xffff_ffff_ffff_ffff } }, .{ .set = .{ .field = "refused", .value = 0xffff_ffff_ffff_ffff } } }, .expect = .ok },
+    .{ .name = "arena_status_pages_saturated", .checker = "arena_status", .edits = .{ .{ .set = .{ .field = "mapped_pages", .value = 0xffff_ffff_ffff_ffff } }, .{ .set = .{ .field = "incarnation", .value = 0xffff_ffff_ffff_ffff } } }, .expect = .ok },
     .{ .name = "arena_status_magic", .checker = "arena_status", .base = .zeroes, .expect = .magic },
     .{ .name = "arena_status_reply_magic", .checker = "arena_status", .edits = .{.{ .set = .{ .field = "magic", .value = 0x3150455259524843 } }}, .expect = .magic },
     .{ .name = "arena_status_version", .checker = "arena_status", .edits = .{.{ .set = .{ .field = "version", .value = 2 } }}, .expect = .version },
     .{ .name = "arena_status_call_unknown", .checker = "arena_status", .edits = .{.{ .set = .{ .field = "last_refused_call", .value = 5 } }}, .expect = .unknown_kind },
+
+    // ERTS args. Order and value ranges are beam_server's, not the checker's.
+    .{ .name = "erts_args_ok", .checker = "erts_args", .expect = .ok },
+    .{ .name = "erts_args_empty_map", .checker = "erts_args", .edits = .{.{ .set = .{ .field = "entries[0].flag", .value = 0 } }}, .expect = .ok },
+    .{ .name = "erts_args_magic", .checker = "erts_args", .base = .zeroes, .expect = .magic },
+    .{ .name = "erts_args_version", .checker = "erts_args", .edits = .{.{ .set = .{ .field = "version", .value = 2 } }}, .expect = .version },
+    .{ .name = "erts_args_entry_reserved", .checker = "erts_args", .edits = .{.{ .set = .{ .field = "entries[1].reserved", .value = 1 } }}, .expect = .reserved },
+    .{ .name = "erts_args_flag_unknown", .checker = "erts_args", .edits = .{.{ .set = .{ .field = "entries[2].flag", .value = 6 } }}, .expect = .unknown_kind },
 
     // Worker identity and status.
     .{ .name = "identity_ok", .checker = "worker_identity", .expect = .ok },

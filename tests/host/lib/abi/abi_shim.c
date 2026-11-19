@@ -34,6 +34,9 @@ uint8_t abi_shim_check(const char *name, size_t name_len, const uint8_t *bytes,
   if (name_is(name, name_len, "arena_status")) {
     return chryso_check_arena_status(bytes, len);
   }
+  if (name_is(name, name_len, "erts_args")) {
+    return chryso_check_erts_args(bytes, len);
+  }
   if (name_is(name, name_len, "worker_identity")) {
     return chryso_check_worker_identity(bytes, len);
   }

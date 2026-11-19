@@ -39,7 +39,13 @@ static_assert(sizeof(chryso_root_status_page) == 16384);
 static_assert(sizeof(chryso_arena_status) == 256);
 static_assert(offsetof(chryso_arena_status, seq) == 16);
 static_assert(offsetof(chryso_arena_status, calls) == 40);
-static_assert(offsetof(chryso_arena_status, reserved) == 136);
+static_assert(offsetof(chryso_arena_status, mapped_pages) == 136);
+static_assert(offsetof(chryso_arena_status, map_start) == 160);
+static_assert(offsetof(chryso_arena_status, reserved) == 168);
+static_assert(sizeof(chryso_erts_arg) == 16);
+static_assert(sizeof(chryso_erts_args) == 128);
+static_assert(offsetof(chryso_erts_args, entries) == 16);
+static_assert(offsetof(chryso_erts_args, reserved) == 80);
 static_assert(offsetof(chryso_root_status_page, events) == 5048);
 static_assert(offsetof(chryso_root_status_header, applied_spec_generation) ==
               72);
