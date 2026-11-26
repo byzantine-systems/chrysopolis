@@ -79,7 +79,8 @@ prop_valid_decodes_to_its_fields() ->
                     completed => maps:get(completed_count, H),
                     failed => maps:get(failed_count, H),
                     queue_depth => maps:get(queue_depth, H),
-                    request_ack => maps:get(request_ack, H)
+                    request_ack => maps:get(request_ack, H),
+                    status_seq => maps:get(status_seq, H)
                 }
             },
             aggregate(

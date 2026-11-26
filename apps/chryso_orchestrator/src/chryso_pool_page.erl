@@ -60,7 +60,11 @@ The pool's shape: `classes` holds each slot's class in slot order, and
 -doc "Why a page reads `torn` or `invalid`, or `none` when it does not.".
 -type reject() :: none | foreign | chryso_abi_codec:reject().
 
--doc "The page's counters, kept out of the conditions until a law uses them.".
+-doc """
+The page's counters, kept out of the conditions until a law uses them, and
+its `status_seq` (0 when the page was not decoded), which the slot
+controller compares across reads of one generation.
+""".
 -type stats() :: #{
     reject := reject(),
     health := chryso_abi_codec:worker_health() | none,
@@ -68,7 +72,8 @@ The pool's shape: `classes` holds each slot's class in slot order, and
     completed := non_neg_integer(),
     failed := non_neg_integer(),
     queue_depth := non_neg_integer(),
-    request_ack := non_neg_integer()
+    request_ack := non_neg_integer(),
+    status_seq := non_neg_integer()
 }.
 
 -doc "One slot's facts.".
@@ -245,7 +250,8 @@ counters(H, Health) ->
         completed => maps:get(completed_count, H),
         failed => maps:get(failed_count, H),
         queue_depth => maps:get(queue_depth, H),
-        request_ack => maps:get(request_ack, H)
+        request_ack => maps:get(request_ack, H),
+        status_seq => maps:get(status_seq, H)
     }.
 
 -spec stats(reject()) -> stats().
@@ -257,7 +263,8 @@ stats(Reject) ->
         completed => 0,
         failed => 0,
         queue_depth => 0,
-        request_ack => 0
+        request_ack => 0,
+        status_seq => 0
     }.
 
 %% A tuple, so each slot's row is one element/2 rather than a list walk.
