@@ -8,17 +8,23 @@ Subcommands:
   oracle DIR MICROKIT SDFGEN   capacity.json in DIR agrees with DIR/system.sdf
   delta BASE DIR PROFILE       DIR differs from the production BASE by exactly
                                PROFILE's test affordances
+  pool-delta BASE DIR SLOTS    DIR is the production BASE plus exactly SLOTS
+                               worker slots, each costing its reserved tier
   ram MACHINE_PY DIR PLATFORM  the board is the SDK's memory, the testbed's
                                QEMU covers it, and -smp stays within its cores
 """
 
 import importlib.util
 import json
+import logging
 import re
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
+
+# Standard library only: the check runs under a bare python3.
+log = logging.getLogger("check-capacity-manifest")
 
 ID_COUNT = 62
 PAGE = 0x1000
@@ -34,8 +40,8 @@ def phase_zero() -> Any:
     return module
 
 
-def fail(message: str) -> None:
-    print(f"check-capacity-manifest: {message}", file=sys.stderr)
+def fail(message: str) -> NoReturn:
+    log.error("%s", message)
     sys.exit(1)
 
 
@@ -105,7 +111,7 @@ def oracle(sdf_dir: Path, microkit: str, sdfgen: str) -> None:
             fail(f"{key}: base plus reserved {value} against limit {m['limit'][key]}")
     carved = m["memory"]["kernel_image_reserve"] + m["memory"]["headroom"]
     expect("memory limit", board["ram_size"] - carved, m["limit"]["memory_bytes"])
-    print(f"{sdf_dir.name}: {m['profile']} agrees with system.sdf")
+    log.info("%s: %s agrees with system.sdf", sdf_dir.name, m["profile"])
 
 
 def elements(sdf_dir: Path) -> dict[str, set[str]]:
@@ -199,7 +205,60 @@ def delta(base_dir: Path, sdf_dir: Path, profile: str) -> None:
     expect("production affordances", [], mb["affordances"])
     expect(f"{profile} control pages", profile != "nomap", mo["control_pages"])
     expect("production control pages", True, mb["control_pages"])
-    print(f"{profile}: production plus exactly its affordances")
+    log.info("%s: production plus exactly its affordances", profile)
+
+
+SLOT_PAGES = ("identity", "status", "request", "completion")
+
+
+def same_elements(name: str, ours: set[str], sdf: set[str]) -> None:
+    if ours != sdf:
+        fail(f"{name}: missing {sorted(ours - sdf)}, unexpected {sorted(sdf - ours)}")
+
+
+def pool_delta(base_dir: Path, sdf_dir: Path, slots: int) -> None:
+    """pool is production plus SLOTS worker PDs and nothing else.
+
+    Each slot adds its PD, five MRs (four pages and the heap), the worker's
+    five maps, beam_server's four page maps and one beam_server channel. The
+    reserved pool tier becomes these base PDs, so base plus reserved equals
+    production's on every dimension: a slot costs what its tier said.
+    """
+    base, other = elements(base_dir), elements(sdf_dir)
+    added = {kind: other[kind] - base[kind] for kind in base}
+    removed = {kind: base[kind] - other[kind] for kind in base}
+    if any(removed.values()):
+        fail(f"pool: removed {sorted(set().union(*removed.values()))}")
+    names = [f"worker{k}" for k in range(slots)]
+    same_elements("pool added PDs", set(names), added["pds"])
+    mrs = {f"{n}_{page}" for n in names for page in (*SLOT_PAGES, "heap")}
+    same_elements("pool added MRs", mrs, added["mrs"])
+    maps = {
+        json.dumps([n, f"{n}_{page}"]) for n in names for page in (*SLOT_PAGES, "heap")
+    }
+    maps |= {
+        json.dumps(["beam_server", f"{n}_{page}"]) for n in names for page in SLOT_PAGES
+    }
+    same_elements("pool added maps", maps, added["maps"])
+    if len(added["channels"]) != slots or not all(
+        any(between(c, "beam_server", n) for c in added["channels"]) for n in names
+    ):
+        fail(f"pool: added channels {sorted(added['channels'])}")
+
+    mb = json.loads((base_dir / "capacity.json").read_text())
+    mo = json.loads((sdf_dir / "capacity.json").read_text())
+    for key in ("pds", "children", "memory_bytes"):
+        expect(
+            f"pool base plus reserved {key}",
+            mb["base"][key] + mb["reserved"][key],
+            mo["base"][key] + mo["reserved"][key],
+        )
+    expect("pool PD delta", slots, mo["base"]["pds"] - mb["base"]["pds"])
+    expect("pool affordances", [], mo["affordances"])
+    expect("pool control pages", True, mo["control_pages"])
+    expect("pool slots", slots, mo["pool_slots"])
+    expect("production slots", 0, mb["pool_slots"])
+    log.info("pool: production plus exactly %d slots, each costing its tier", slots)
 
 
 # QEMU's virt machine places its RAM here, whatever -m says.
@@ -230,15 +289,20 @@ def ram(machine_py: Path, sdf_dir: Path, platform_gen: Path) -> None:
         cpus = int(smp.split(",")[0].removeprefix("cpus="))
         if cpus > board["cores"]:
             fail(f"QEMU -smp {smp} exceeds the board's {board['cores']} core(s)")
-    print("QEMU RAM covers the SDK's memory, with no more CPUs than the board")
+    log.info("QEMU RAM covers the SDK's memory, with no more CPUs than the board")
 
 
 def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO, format="%(name)s: %(levelname)s %(message)s"
+    )
     command, *args = sys.argv[1:]
     if command == "oracle":
         oracle(Path(args[0]), args[1], args[2])
     elif command == "delta":
         delta(Path(args[0]), Path(args[1]), args[2])
+    elif command == "pool-delta":
+        pool_delta(Path(args[0]), Path(args[1]), int(args[2]))
     elif command == "ram":
         ram(Path(args[0]), Path(args[1]), Path(args[2]))
     else:

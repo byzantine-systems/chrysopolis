@@ -16,6 +16,8 @@ checkers() ->
         ctl_reply,
         arena_status,
         erts_args,
+        pool_command,
+        pool_reply,
         worker_identity,
         worker_status,
         request_journal,
@@ -93,6 +95,25 @@ page(ctl_reply) ->
         result => ?CHRYSO_CTL_RESULT_OK,
         values => [5, 6, 7, 8]
     });
+page(pool_command) ->
+    chryso_abi_codec:pool_command_to_binary(#{
+        magic => ?CHRYSO_MAGIC_POOL_COMMAND,
+        version => ?CHRYSO_ABI_VERSION,
+        op => ?CHRYSO_POOL_OP_BUMP_ROUND,
+        slot => 3,
+        generation => 7,
+        body => <<0:2048>>
+    });
+page(pool_reply) ->
+    chryso_abi_codec:pool_reply_to_binary(#{
+        magic => ?CHRYSO_MAGIC_POOL_REPLY,
+        version => ?CHRYSO_ABI_VERSION,
+        result => ?CHRYSO_POOL_RESULT_OK,
+        slot => 3,
+        generation => 7,
+        round => 12,
+        ticks => 16#1234_5678
+    });
 page(arena_status) ->
     chryso_abi_codec:arena_status_to_binary(#{
         magic => ?CHRYSO_MAGIC_ARENA,
@@ -136,10 +157,12 @@ page(worker_identity) ->
         class => 0,
         generation => 7,
         workload_ref => 11,
-        desired_phase => ?CHRYSO_SLOT_PHASE_READY,
-        completion_ack => 4
+        crc32 => 0,
+        desired => ?CHRYSO_SLOT_DESIRED_RUN,
+        completion_ack => 4,
+        round => 9
     }),
-    pad(Header, ?CHRYSO_WORKER_IDENTITY_SIZE);
+    chryso_abi_codec:seal_worker_identity(pad(Header, ?CHRYSO_WORKER_IDENTITY_SIZE));
 page(worker_status) ->
     Header = chryso_abi_codec:worker_status_header_to_binary(#{
         magic => ?CHRYSO_MAGIC_WORKER_STATUS,
@@ -147,7 +170,7 @@ page(worker_status) ->
         slot => 3,
         class => 0,
         generation => 7,
-        phase => ?CHRYSO_SLOT_PHASE_READY,
+        phase => ?CHRYSO_WORKER_PHASE_READY,
         health => ?CHRYSO_WORKER_HEALTH_HEALTHY,
         request_ack => 4,
         heartbeat_ticks => 100,
@@ -155,13 +178,24 @@ page(worker_status) ->
         completed_count => 3,
         queue_depth => 1,
         failed_count => 0,
-        status_seq => 6
+        status_seq => 6,
+        round_echo => 9,
+        progress => 512,
+        fail_reason => ?CHRYSO_WORKER_FAIL_REASON_NONE,
+        identity_crc32 => identity_crc32()
     }),
     pad(Header, ?CHRYSO_WORKER_STATUS_SIZE);
 page(request_journal) ->
     journal(?CHRYSO_MAGIC_REQUEST, ?CHRYSO_REQUEST_KIND_WORK);
 page(completion_journal) ->
     journal(?CHRYSO_MAGIC_COMPLETION, ?CHRYSO_COMPLETION_KIND_WORK).
+
+%% The status page repeats the CRC of the identity the worker accepted.
+identity_crc32() ->
+    #{header := #{crc32 := Crc}} = chryso_abi_codec:worker_identity_from_binary(
+        page(worker_identity)
+    ),
+    Crc.
 
 %% Sequences 6..20 are live, so the ring has wrapped; sequence 20 carries a full payload.
 journal(Magic, Kind) ->

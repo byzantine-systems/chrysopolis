@@ -1,5 +1,5 @@
 /*
- * Root's fallback laws as properties (B3.6). The pure units are composed the
+ * Root's fallback laws as properties. The pure units are composed the
  * way main.c composes them: refresh the spec, plan, commit, publish. That
  * composition is restated here, so these properties cover the units and
  * their contract; main.c's own wiring is covered by orch-fallback-smoke.
@@ -8,18 +8,23 @@
  *                independent bank model (empty, invalid or sealed; the active
  *                bank if newer or the same, otherwise the other if newer),
  *                over commits stopped after any step and corrupted banks
- *   P1 identity  with no spec ever applied, decisions equal a plain counter
+ *   identity     with no spec ever applied, decisions equal a plain counter
  *                against the compiled budget
- *   P2 cap       the effective budget is min(spec ?: compiled, hard_max)
- *   P3, P6       a gone child ignores everything and keeps its record;
+ *   cap          the effective budget is min(spec ?: compiled, hard_max)
+ *   absorption   a gone child ignores everything and keeps its record, and
  *                lifetime counts never decrease (checked every step)
- *   P4           substitution: replacing each accepted RESTART_CHILD of d by
+ *   substitution replacing each accepted RESTART_CHILD of d by
  *                a direct restart of d and deleting every other command
  *                leaves d's outcomes and record unchanged, so commands reach a
  *                driver only through the shared budget path
- *   P5           a refresh that applies nothing keeps the policy
- *   P7           only an accepted RESTART_CHILD acts; tokens stay within
- *                capacity; every command call is tallied once
+ *   refresh      a refresh that applies nothing keeps the policy
+ *   commands     only an accepted RESTART_CHILD acts, tokens stay within
+ *                capacity, and every command call is tallied once
+ *   slots held   the slot plan is the driver plan with resume read as hold
+ *                and live as stopped (test_slot_hold), and the driver-only
+ *                properties above assert no driver is ever held. Planted on
+ *                a copy: a slot fault that restarts the slot, and a held
+ *                slot left live, each fail test_slot_hold
  *
  * With --traces DIR it also writes generated runs as differential traces for
  * apps/chryso_core, whose Erlang model of Root must reproduce every output.
@@ -79,7 +84,7 @@ typedef enum : uint8_t {
   /* value: ticks to advance. */
   ev_tick,
   /* A restart decision with no command around it, as the debug-restart
-   * notification makes. Only the P4 substitution produces it. */
+   * notification makes. Only the substitution law produces it. */
   ev_direct,
   ev_kind_count,
 } ev_kind;
@@ -178,8 +183,8 @@ static void sut_init(sut *s, bool mapped) {
   for (unsigned int c = 0; c < chryso_child_count; c++) {
     budget[c] = compiled_of(c);
   }
-  root_status_init(&s->status, mapped ? &status_page : nullptr, present, s->now,
-                   62500000, budget);
+  root_status_init(&s->status, mapped ? &status_page : nullptr, present, 0,
+                   s->now, 62500000, budget);
 }
 
 /* --- differential traces ----------------------------------------------- */
@@ -291,7 +296,8 @@ static void trace_words(const char *label, const uint64_t words[static 4]) {
           (unsigned long long)words[2], (unsigned long long)words[3]);
 }
 
-/* The record checks that hold after every decision: P3 and P6. */
+/* The record checks that hold after every decision: absorption and
+ * monotone lifetime counts. */
 static bool record_laws(const root_child_record *before,
                         const root_child_record *after,
                         root_restart_action action) {
@@ -317,7 +323,7 @@ static root_restart_action sut_decide(sut *s, unsigned int child) {
   if (refreshed.outcome == root_spec_applied) {
     cover.applied++;
   } else if (!same_policy(&kept, &s->spec.retained)) {
-    law_failed = true; /* P5 */
+    law_failed = true; /* a refresh that applied nothing changed the policy */
   }
   root_child_record *record = &s->records[child];
   const root_child_record before = *record;
@@ -346,6 +352,10 @@ static root_restart_action sut_decide(sut *s, unsigned int child) {
     cover.giveups++;
     root_record_give_up(record);
     root_status_note_gone(&s->status, child, s->now, true);
+    break;
+  case root_restart_hold:
+    /* These children are drivers and the BEAM, which are never held. */
+    CHECK(false);
     break;
   }
   if (!record_laws(&before, record, plan.action)) {
@@ -427,7 +437,7 @@ static void sut_command(sut *s, uint16_t opcode, uint64_t count,
   default:
     break;
   }
-  /* P7: only an accepted RESTART_CHILD carries an action. */
+  /* Only an accepted RESTART_CHILD carries an action. */
   if (d.action != root_command_none &&
       (opcode != chryso_pp_opcode_restart_child ||
        d.result != chryso_ctl_result_ok)) {
@@ -459,7 +469,7 @@ static void sut_command(sut *s, uint16_t opcode, uint64_t count,
     fprintf(trace_out, " tokens=%u\n", s->cmd.tokens);
   }
   if (s->cmd.tokens > tokens) {
-    law_failed = true; /* P7 */
+    law_failed = true; /* tokens above capacity */
   }
   s->have_last = true;
   s->last_opcode = opcode;
@@ -722,7 +732,7 @@ static void model_spec_corrupt(model *m) {
 
 typedef struct {
   bool mapped;
-  /* Driver whose outcomes P4 compares. */
+  /* Driver whose outcomes the substitution law compares. */
   unsigned int driver;
 } prop_ctx;
 
@@ -738,7 +748,7 @@ static void run_sut(const event *events, size_t n, bool mapped, run_result *r) {
   sut_init(&s, mapped);
   for (size_t i = 0; i < n; i++) {
     r->outs[i] = sut_step(&s, &events[i]);
-    /* P7: every call is tallied exactly once. */
+    /* Every call is tallied exactly once. */
     if (s.cmd.accepted + s.cmd.rate_limited + s.cmd.rejected != s.calls) {
       law_failed = true;
     }
@@ -747,9 +757,9 @@ static void run_sut(const event *events, size_t n, bool mapped, run_result *r) {
   r->retained_generation = s.spec.retained.generation;
 }
 
-/* The spec model and P1/P2: after every refresh the retained policy equals
- * the bank model's, and every decision equals the reference counter against
- * the model's budget. With no commit ever closed (P1), the model never
+/* The spec model, identity and cap: after every refresh the retained policy
+ * equals the bank model's, and every decision equals the reference counter
+ * against the model's budget. With no commit ever closed, the model never
  * adopts anything, so that budget is the compiled one. */
 static bool model_holds(const void *items, size_t n, void *raw) {
   const event *events = items;
@@ -785,7 +795,7 @@ static bool model_holds(const void *items, size_t n, void *raw) {
   return ok;
 }
 
-/* P4: accepted restarts become direct restarts, every other command goes,
+/* Accepted restarts become direct restarts, every other command goes,
  * and nothing a driver can observe changes. */
 static bool substitution_holds(const void *items, size_t n, void *raw) {
   const event *events = items;
@@ -924,7 +934,7 @@ static void run_property(const char *name, prop_holds_fn *holds, uint64_t seed,
 
 /* --- directed cases --------------------------------------------------- */
 
-/* P2: a spec naming 70 is held to hard_max, then the child gives up. */
+/* A spec naming 70 is held to hard_max, then the child gives up. */
 static void test_cap(void) {
   static sut s;
   sut_init(&s, true);
@@ -941,7 +951,8 @@ static void test_cap(void) {
   CHECK(last == root_restart_ignore_gone);
 }
 
-/* P1 with nothing mapped: the legacy budget exactly, for every child. */
+/* Identity with nothing mapped: the legacy budget exactly, for every
+ * child. */
 static void test_unmapped_identity(void) {
   static sut s;
   sut_init(&s, false);
@@ -1010,6 +1021,117 @@ static void test_timed_selector(void) {
   const root_child_record odd = {.state = (root_child_state)7};
   r = root_restart_plan(&spec, &odd, &in);
   CHECK(r.next.state == root_child_gone);
+}
+
+/* One case of the slot law: a record and the inputs to decide it with. */
+typedef struct {
+  root_child_record record;
+  root_restart_inputs in;
+} slot_case;
+
+/* The grid of cases as one index, read in mixed radix: the record's state,
+ * its lifetime and window counts, whether there is an entry, whether the
+ * timed selector decides, and the budgets themselves (the compiled budget,
+ * the window capacity and the lifetime ceiling, each from a menu with its
+ * smallest legal value). Covers within budget, at and past every ceiling. */
+static constexpr root_child_state case_states[] = {
+    root_child_live, root_child_stopped, root_child_gone};
+static constexpr size_t case_states_n =
+    sizeof case_states / sizeof *case_states;
+static constexpr size_t case_lifetimes = 7;
+static constexpr size_t case_windows = 3;
+static constexpr unsigned int case_compiled[] = {1, 5, 64};
+static constexpr unsigned int case_capacity[] = {1, 2, 3};
+static constexpr unsigned int case_limit[] = {1, 4, 64};
+static constexpr size_t case_knobs = 3;
+static constexpr size_t case_count = case_states_n * case_lifetimes *
+                                     case_windows * 2 * 2 * case_knobs *
+                                     case_knobs * case_knobs;
+
+static slot_case slot_case_at(size_t i) {
+  const unsigned int compiled = case_compiled[i % case_knobs];
+  i /= case_knobs;
+  const unsigned int capacity = case_capacity[i % case_knobs];
+  i /= case_knobs;
+  const unsigned int limit = case_limit[i % case_knobs];
+  i /= case_knobs;
+  const bool timed = i % 2 != 0;
+  i /= 2;
+  const bool has_entry = i % 2 != 0;
+  i /= 2;
+  const unsigned int window = (unsigned int)(i % case_windows);
+  i /= case_windows;
+  const unsigned int lifetime = (unsigned int)(i % case_lifetimes);
+  i /= case_lifetimes;
+  return (slot_case){
+      .record =
+          {
+              .lifetime_count = lifetime,
+              .window_count = window,
+              .last_charge_ticks = 5,
+              .last_charge_valid = window != 0,
+              .state = case_states[i],
+              .slot_generation = 9,
+          },
+      .in =
+          {
+              .child = 6,
+              .compiled = compiled,
+              .hard_max = hard_max,
+              .entry = has_entry ? entry : 0,
+              .timed = {.enabled = timed,
+                        .policy = {.capacity = capacity,
+                                   .lifetime_limit = limit,
+                                   .leak_interval_ticks = 100},
+                        .lifetime_limit = limit},
+              .clock_available = true,
+              .now_ticks = 10,
+          },
+  };
+}
+
+/* What a slot case decided, for the coverage check. */
+typedef enum : uint8_t { slot_held, slot_gone, slot_other } slot_outcome;
+
+/* The law for one case: the slot plan is the driver plan with resume read as
+ * hold and live read as stopped, and everything else equal. */
+static slot_outcome check_slot_case(const root_spec_state *spec, slot_case c) {
+  const root_restart_plan_result driver =
+      root_restart_plan(spec, &c.record, &c.in);
+  c.in.slot = true;
+  const root_restart_plan_result slot =
+      root_restart_plan(spec, &c.record, &c.in);
+  CHECK(driver.action != root_restart_hold);
+  CHECK(slot.action != root_restart_resume);
+  CHECK(slot.action == (driver.action == root_restart_resume ? root_restart_hold
+                                                             : driver.action));
+  CHECK_EQ_U64(slot.policy_invalid, driver.policy_invalid);
+  CHECK_EQ_U64(slot.next.lifetime_count, driver.next.lifetime_count);
+  CHECK_EQ_U64(slot.next.window_count, driver.next.window_count);
+  CHECK_EQ_U64(slot.next.slot_generation, c.record.slot_generation);
+  if (slot.action == root_restart_hold) {
+    CHECK(slot.next.state == root_child_stopped);
+    CHECK_EQ_U64(slot.next.lifetime_count, c.record.lifetime_count + 1);
+    return slot_held;
+  }
+  CHECK(slot.next.state == driver.next.state);
+  return driver.next.state == root_child_gone ? slot_gone : slot_other;
+}
+
+/* The slot laws as one homomorphism over the grid: a slot is never restarted, a
+ * slot within budget is charged exactly as a driver would be and held
+ * stopped, a slot past it is gone as a driver would be, and a driver's plan
+ * cannot depend on the slot rule. */
+static void test_slot_hold(void) {
+  root_spec_state spec = {};
+  root_spec_init(&spec);
+  size_t reached[slot_other + 1] = {};
+  for (size_t i = 0; i < case_count; i++) {
+    reached[check_slot_case(&spec, slot_case_at(i))]++;
+  }
+  /* Both outcomes were reached, so neither half of the law is vacuous. */
+  CHECK(reached[slot_held] > 0);
+  CHECK(reached[slot_gone] > 0);
 }
 
 /* One trace per seed: the constants, then each step's inputs and outputs.
@@ -1086,16 +1208,17 @@ int main(int argc, char **argv) {
   test_cap();
   test_unmapped_identity();
   test_timed_selector();
+  test_slot_hold();
 
   cover = (coverage){};
-  run_property("P1 identity", model_holds, UINT64_C(0x6a09e667f3bcc908), true,
+  run_property("identity", model_holds, UINT64_C(0x6a09e667f3bcc908), true,
                true);
-  run_property("P1 identity unmapped", model_holds,
-               UINT64_C(0x3c6ef372fe94f82b), false, false);
+  run_property("identity unmapped", model_holds, UINT64_C(0x3c6ef372fe94f82b),
+               false, false);
   run_property("spec model", model_holds, UINT64_C(0xbb67ae8584caa73b), false,
                true);
-  run_property("P4 substitution", substitution_holds,
-               UINT64_C(0xa54ff53a5f1d36f1), false, true);
+  run_property("substitution", substitution_holds, UINT64_C(0xa54ff53a5f1d36f1),
+               false, true);
 
   /* Every semantic class must have been reached. */
   CHECK(cover.giveups != 0);

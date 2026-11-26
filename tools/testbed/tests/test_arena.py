@@ -6,9 +6,9 @@
 | slope sign flipped | test_slope_recovers_a_linear_gradient |
 | control not subtracted | test_net_slope_subtracts_the_control |
 | the bump law compares bytes with pages | test_bump_law_holds_on_a_bump_trace |
-| A1' ignores the holes | test_conservation_holds_under_reuse |
-| A1' accepts a sample the bump law accepts | test_bump_law_holds_on_a_bump_trace |
-| A1' replaced by the bump law | test_bump_law_holds_on_a_bump_trace |
+| conservation ignores the holes | test_conservation_holds_under_reuse |
+| conservation accepts a sample the bump law accepts | test_bump_law_holds_on_a_bump_trace |
+| conservation replaced by the bump law | test_bump_law_holds_on_a_bump_trace |
 | live consumption ignores the break | test_live_consumption_counts_both_ends |
 | consumption ignores the break | test_consumption_counts_both_ends |
 | monotone compares across incarnations | test_monotone_restarts_at_a_new_incarnation |

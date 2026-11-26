@@ -14,62 +14,68 @@ refused.
 -include_lib("proper/include/proper.hrl").
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
 
--export([all/0]).
+-export([all/0, init_per_testcase/2, end_per_testcase/2]).
 -export([fenced_intent_has_one_effect/1]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
 all() ->
     [fenced_intent_has_one_effect].
 
-%% CT runs each callback in its own process and peer:start_link links to the
-%% caller, so the peer lives exactly as long as the test case.
+%% The peer, its simulated Root and the trace live for the whole case. The
+%% peer is started unlinked so it does not depend on which CT process runs
+%% which callback, and end_per_testcase stops it whatever the case did.
+init_per_testcase(_Case, Config) ->
+    {Peer, Node} = start_peer(),
+    ok = peer:call(Peer, application, ensure_started, [snabbkaffe]),
+    {ok, _} = peer:call(Peer, chryso_sim_root, start, [config()]),
+    ok = snabbkaffe:start_trace(),
+    %% Runs on the collector: makes Node forward its trace here.
+    ok = snabbkaffe:forward_trace(Node),
+    [{peer, Peer}, {node, Node} | Config].
+
+end_per_testcase(_Case, Config) ->
+    ok = snabbkaffe:stop(),
+    peer:stop(proplists:get_value(peer, Config)).
+
 start_peer() ->
-    Ebin = filename:dirname(code:which(chryso_root)),
-    {ok, Peer, Node} = peer:start_link(#{
+    %% The model and the simulated Root it hosts, wherever the build put
+    %% them: rebar3 keeps test modules apart from the sources.
+    Dirs = lists:usort([filename:dirname(code:which(M)) || M <- [chryso_root, chryso_sim_root]]),
+    {ok, Peer, Node} = peer:start(#{
         name => peer:random_name(sim),
         host => "127.0.0.1",
         longnames => true,
         %% A control channel outside distribution, so a dropped connection
         %% does not stop the peer.
         connection => standard_io,
-        args => ["-pa", Ebin, "-setcookie", atom_to_list(erlang:get_cookie())]
+        args => ["-pa" | Dirs] ++ ["-setcookie", atom_to_list(erlang:get_cookie())]
     }),
     {Peer, Node}.
 
-fenced_intent_has_one_effect(_Config) ->
-    {Peer, Node} = start_peer(),
-    try
-        true = proper:quickcheck(law(Peer, Node), [{numtests, 40}, {to_file, user}])
-    after
-        peer:stop(Peer)
-    end.
+fenced_intent_has_one_effect(Config) ->
+    Node = proplists:get_value(node, Config),
+    true = proper:quickcheck(law(Node), [{numtests, 40}, {to_file, user}]).
 
-law(Peer, Node) ->
+%% Each run starts from a fresh model and an empty trace, so a run that
+%% failed part way leaves nothing behind for the next one or for shrinking.
+law(Node) ->
     ?FORALL(
         Plan,
         plan(),
         begin
-            ok = peer:call(Peer, application, ensure_started, [snabbkaffe]),
-            snabbkaffe:start_trace(),
-            %% Runs on the collector: makes Node forward its trace here.
-            ok = snabbkaffe:forward_trace(Node),
-            {ok, _} = peer:call(Peer, chryso_sim_root, start, [config()]),
-            try
-                Outcomes = [intent(Node, Step) || Step <- Plan],
-                Trace = snabbkaffe:collect_trace(200),
-                Effects = ?projection(child, ?of_kind(sim_effect, Trace)),
-                ?WHENFAIL(
-                    ct:pal("plan=~p~noutcomes=~p~neffects=~p", [Plan, Outcomes, Effects]),
-                    aggregate(
-                        [L || {_, _, #{losses := L}} <- Outcomes],
-                        lists:all(fun holds/1, Outcomes) andalso
-                            Effects =:= [C || {C, live, _} <- Outcomes]
-                    )
+            ok = chryso_sim_root:reset(Node, config()),
+            ok = snabbkaffe:cleanup(),
+            Outcomes = [intent(Node, Step) || Step <- Plan],
+            Trace = snabbkaffe:collect_trace(200),
+            Effects = ?projection(child, ?of_kind(sim_effect, Trace)),
+            ?WHENFAIL(
+                ct:pal("plan=~p~noutcomes=~p~neffects=~p", [Plan, Outcomes, Effects]),
+                aggregate(
+                    [L || {_, _, #{losses := L}} <- Outcomes],
+                    lists:all(fun holds/1, Outcomes) andalso
+                        Effects =:= [C || {C, live, _} <- Outcomes]
                 )
-            after
-                peer:call(Peer, chryso_sim_root, stop, []),
-                snabbkaffe:stop()
-            end
+            )
         end
     ).
 
@@ -82,13 +88,19 @@ intent(Node, {Child, Losses, Disconnect}) ->
     Reply = attempt(Node, Args, Losses, Disconnect),
     {Child, State, #{reply => Reply, losses => length(Losses)}}.
 
+%% Sends the same words until a reply arrives. A dropped reply is a timeout,
+%% after which the connection may be dropped too, as the plan says.
 attempt(Node, Args, [Drop | Rest], Disconnect) ->
-    try chryso_sim_root:command(Node, 2, Args, #{drop_reply => Drop}) of
-        #{result := Result} -> Result
-    catch
-        exit:{timeout, _} ->
+    case chryso_sim_root:command(Node, 2, Args, #{drop_reply => Drop}) of
+        {ok, #{result := Result}} ->
+            Result;
+        timeout ->
             Disconnect andalso erlang:disconnect_node(Node),
-            attempt(Node, Args, Rest, Disconnect)
+            attempt(Node, Args, Rest, Disconnect);
+        %% An unreachable Root is an outcome the law rejects, with the plan
+        %% printed, rather than a crash in the middle of the run.
+        {error, Reason} ->
+            {error, Reason}
     end;
 attempt(Node, Args, [], Disconnect) ->
     attempt(Node, Args, [false], Disconnect).

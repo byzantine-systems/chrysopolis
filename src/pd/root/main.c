@@ -163,18 +163,34 @@ uintptr_t orchestrator_spec_view;
  * checks the image-patched presence mask before accepting an ID: the crasher
  * is supported by this Root binary but absent from production's TCB slots.
  */
-static constexpr uint64_t root_known_children =
+static constexpr uint64_t root_named_children =
     (UINT64_C(1) << ROOT_CHILD_SERIAL) | (UINT64_C(1) << ROOT_CHILD_TIMER) |
     (UINT64_C(1) << ROOT_CHILD_BLK) | (UINT64_C(1) << ROOT_CHILD_ETH) |
     (UINT64_C(1) << ROOT_CHILD_CRASHER) | (UINT64_C(1) << ROOT_CHILD_BEAM);
 
+/* The pool's slots, child_base .. child_base + slots - 1. Present in a pool
+ * image only, and then all together. */
+static constexpr uint64_t root_slot_children =
+    ((chryso_pool_slots == 64 ? UINT64_MAX
+                              : (UINT64_C(1) << chryso_pool_slots) - 1))
+    << chryso_pool_child_base;
+static_assert(chryso_pool_child_base + chryso_pool_slots <= ROOT_MAX_CHILDREN,
+              "every slot must have a child id");
+static_assert((root_slot_children & root_named_children) == 0,
+              "slots must not share an id with a named child");
+
+static constexpr uint64_t root_known_children =
+    root_named_children | root_slot_children;
+
 static constexpr uint64_t root_base_children =
-    root_known_children & ~(UINT64_C(1) << ROOT_CHILD_CRASHER);
+    root_named_children & ~(UINT64_C(1) << ROOT_CHILD_CRASHER);
 
 static bool root_presence_valid(void) {
   const uint64_t patched = restart_config.present_children_mask;
+  const uint64_t slots = patched & root_slot_children;
   return (patched & root_base_children) == root_base_children &&
-         (patched & ~root_known_children) == 0;
+         (patched & ~root_known_children) == 0 &&
+         (slots == 0 || slots == root_slot_children);
 }
 
 /* A hand-assembled image has no patched presence mask; use only children that
@@ -203,7 +219,7 @@ static_assert((UINT64_C(1) << ROOT_CHILD_SERIAL) +
                       (UINT64_C(1) << ROOT_CHILD_ETH) +
                       (UINT64_C(1) << ROOT_CHILD_CRASHER) +
                       (UINT64_C(1) << ROOT_CHILD_BEAM) ==
-                  root_known_children,
+                  root_named_children,
               "child ids must be distinct");
 /* microkit_pd_restart and microkit_pd_stop invoke BASE_TCB_CAP + id. Past the
  * TCB block the slots hold VM TCB caps, which must be unreachable. */
@@ -428,12 +444,17 @@ static uint64_t root_status_ticks(void) {
 
 /* What restart_plan decides with for this child. The clock fields are
  * sampled by the caller. */
+static bool root_is_slot(root_child child) {
+  return ((root_slot_children >> child.value) & 1u) != 0;
+}
+
 static root_restart_inputs root_restart_inputs_for(root_child child) {
   return (root_restart_inputs){
       .child = child.value,
       .compiled = root_restart_budget(child),
       .hard_max = chryso_control_hard_budget_max,
       .entry = root_restart_entry(child),
+      .slot = root_is_slot(child),
 #ifdef ROOT_TEST_BUDGET
       .timed =
           {
@@ -477,22 +498,38 @@ root_status_giveup(root_restart_action action) {
     return chryso_root_giveup_reason_no_entry;
   case root_restart_resume:
   case root_restart_ignore_gone:
+  case root_restart_hold:
     break;
   }
   return chryso_root_giveup_reason_unset;
+}
+
+/* The event kind of an action that was not ignore_gone. */
+static chryso_root_event_kind root_status_kind(root_restart_action action) {
+  switch (action) {
+  case root_restart_resume:
+    return chryso_root_event_kind_restart;
+  case root_restart_hold:
+    return chryso_root_event_kind_stop;
+  case root_restart_giveup_budget_exhausted:
+  case root_restart_giveup_window_exhausted:
+  case root_restart_giveup_lifetime_exhausted:
+  case root_restart_giveup_no_entry:
+  case root_restart_ignore_gone:
+    break;
+  }
+  return chryso_root_event_kind_giveup;
 }
 
 /* The restart or giveup record for an action that was not ignore_gone. */
 static chryso_root_event root_status_outcome(root_child child,
                                              root_restart_action action) {
   const root_child_record *record = &child_records[child.value];
-  const bool resumed = action == root_restart_resume;
   return (chryso_root_event){
       .ticks = root_clock_state.available ? root_clock_state.last_ticks : 0,
-      .kind = resumed ? chryso_root_event_kind_restart
-                      : chryso_root_event_kind_giveup,
+      .kind = root_status_kind(action),
       .child = (uint8_t)child.value,
-      .detail = resumed ? 0 : root_status_giveup(action),
+      .detail = root_status_giveup(action),
       .a = record->lifetime_count,
       .b = record->window_count,
   };
@@ -595,6 +632,20 @@ void init(void) {
   for (size_t i = 0; i < ROOT_MAX_CHILDREN; i++) {
     child_records[i] = (root_child_record){};
   }
+  /* Every slot starts stopped. A worker that ran before this loop (another
+   * core, or a scheduler choice) found no valid identity and touched nothing,
+   * so stopping it here loses nothing, and from now on a slot runs only by
+   * START_SLOT. microkit_pd_stop crashes Root on a missing TCB cap, so this
+   * relies on the presence mask naming real slots: root_presence_valid takes
+   * all of them or none, images.nix patches the mask from the profile, and
+   * restart-topology holds every slot's TCB cap slot to report.txt. */
+  const uint64_t slots = root_present_children() & root_slot_children;
+  for (unsigned int i = 0; i < ROOT_MAX_CHILDREN; i++) {
+    if (((slots >> i) & 1u) != 0) {
+      child_records[i].state = root_child_stopped;
+      microkit_pd_stop(i);
+    }
+  }
   const uint64_t frequency = root_clock_freq();
   if (root_clock_init(&root_clock_state, frequency, ROOT_CLOCK_MIN_HZ,
                       ROOT_CLOCK_MAX_HZ) != root_clock_ok ||
@@ -642,7 +693,8 @@ void init(void) {
   uint32_t budget[chryso_child_count] = {};
   uint8_t desired[chryso_child_count] = {};
   root_status_policy(budget, desired);
-  root_status_init(&status_state, status_page, present, root_status_ticks(),
+  root_status_init(&status_state, status_page, present, slots,
+                   root_status_ticks(),
                    root_clock_state.available ? frequency : 0, budget);
   /* No usable clock leaves the bucket at its initial tokens for good. */
   uint64_t refill_ticks = 0;
@@ -785,6 +837,20 @@ static root_restart_action root_restart_child(root_child child,
   case root_restart_giveup_no_entry:
     root_giveup(child, root_restart_giveup_reason(action));
     return action;
+  case root_restart_hold:
+    /* A slot is never restarted by Root: charged, stopped and left for the
+     * BEAM to start at a newer generation. Committed before the stop for the
+     * same reason a restart commits first. */
+    *record = plan.next;
+    microkit_pd_stop(child.value);
+    root_status_note_stopped(&status_state, child.value, root_status_ticks(),
+                             root_clock_state.available);
+    microkit_dbg_puts("ROOT|hold|child=");
+    put_dec(child.value);
+    microkit_dbg_puts("|count=");
+    put_dec(record->lifetime_count);
+    microkit_dbg_puts("\n");
+    return action;
   case root_restart_resume:
     break;
   }
@@ -917,12 +983,48 @@ static void root_command_restart_child(root_command_decision *decision) {
   }
   events[count++] = root_status_outcome(child, action);
   root_publish(child, events, count);
-  decision->values[0] = action == root_restart_resume
-                            ? chryso_root_event_kind_restart
-                            : chryso_root_event_kind_giveup;
+  decision->values[0] = root_status_kind(action);
   decision->values[1] = root_status_giveup(action);
   decision->values[2] = child_records[child.value].lifetime_count;
   decision->values[3] = status_state.seq;
+  root_command_complete(&command_state, decision);
+}
+
+/* Performs an accepted START_SLOT or STOP_CHILD and fills its reply
+ * {slot generation, seq after publication, lifetime_count, 0}. Neither
+ * charges the fault budget. The record is committed before the Microkit
+ * call, as on every path that resumes a child. */
+static void root_command_slot(root_command_decision *decision, bool start) {
+  const root_child child = decision->child;
+  root_child_record *record = &child_records[child.value];
+  if (start) {
+    record->slot_generation = decision->args[3];
+    record->state = root_child_live;
+    microkit_pd_restart(child.value, restart_entry);
+    root_status_note_restart(&status_state, child.value, root_status_ticks(),
+                             root_clock_state.available, false);
+  } else {
+    record->state = root_child_stopped;
+    microkit_pd_stop(child.value);
+    root_status_note_stopped(&status_state, child.value, root_status_ticks(),
+                             root_clock_state.available);
+  }
+  const chryso_root_event event = {
+      .ticks = root_status_ticks(),
+      .kind = chryso_root_event_kind_control,
+      .child = (uint8_t)child.value,
+      .detail = start ? chryso_root_control_kind_start_slot
+                      : chryso_root_control_kind_stop_slot,
+      .a = decision->args[2],
+      .b = record->slot_generation,
+  };
+  root_publish(child, &event, 1);
+  microkit_dbg_puts(start ? "ROOT|ctl-start|child=" : "ROOT|ctl-stop|child=");
+  put_dec(child.value);
+  microkit_dbg_puts("\n");
+  decision->values[0] = record->slot_generation;
+  decision->values[1] = status_state.seq;
+  decision->values[2] = record->lifetime_count;
   root_command_complete(&command_state, decision);
 }
 
@@ -964,6 +1066,8 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo) {
       .publishing = status_page != nullptr && status_state.enabled,
       .present_mask = root_present_children(),
       .driver_mask = root_driver_children,
+      .slot_mask = root_slot_children,
+      .slot_entry = restart_entry,
       .child_count = ROOT_MAX_CHILDREN,
       .records = child_records,
   };
@@ -974,6 +1078,12 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo) {
   switch (decision.action) {
   case root_command_restart:
     root_command_restart_child(&decision);
+    break;
+  case root_command_start_slot:
+    root_command_slot(&decision, true);
+    break;
+  case root_command_stop_slot:
+    root_command_slot(&decision, false);
     break;
   case root_command_none:
     break;

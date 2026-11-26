@@ -5,17 +5,19 @@
  * Pure decisions for /dev/chrysoctl and /dev/chrysostat. The adapter
  * (runtime_control_dev.c) owns storage, the PPC and errno mapping.
  *
- * Command owner transitions (any other cell keeps the state):
+ * The command owner runs runtime_owner.h's table. Admitted events move:
  *
- *   phase \ event | open    | write     | reply         | read     | close
- *   closed        | idle    | not_owner | not_owner     | not_owner| not_owner
- *   idle          | busy    | calling   | out_of_order  | no_reply | closed
- *   calling       | busy    | busy      | ready or idle | busy     | closed
- *   reply_ready   | busy    | busy      | out_of_order  | idle     | closed
+ *   phase \ event | open | write   | reply         | read | close
+ *   closed        | idle |         |               |      |
+ *   idle          |      | calling |               |      | closed
+ *   calling       |      |         | ready or idle |      | closed
+ *   reply_ready   |      |         |               | idle | closed
  *
- * write and read need exactly one record, else size. An fd other than the
- * owner's is not_owner. close drops a pending reply.
+ * write and read need exactly one record, else size. close drops a pending
+ * reply.
  */
+#include "runtime_owner.h"
+
 #include <chrysopolis/root_control.h>
 
 #include <stddef.h>
@@ -23,13 +25,12 @@
 
 static constexpr size_t runtime_ctl_words = 4;
 
-typedef enum : uint8_t {
-  /* Zero, so a BEAM restart's zeroed .bss is closed. */
-  runtime_ctl_closed = 0,
-  runtime_ctl_idle,
-  runtime_ctl_calling,
-  runtime_ctl_reply_ready,
-} runtime_ctl_phase;
+typedef runtime_owner_phase runtime_ctl_phase;
+static constexpr runtime_ctl_phase runtime_ctl_closed = runtime_owner_closed;
+static constexpr runtime_ctl_phase runtime_ctl_idle = runtime_owner_idle;
+static constexpr runtime_ctl_phase runtime_ctl_calling = runtime_owner_calling;
+static constexpr runtime_ctl_phase runtime_ctl_reply_ready =
+    runtime_owner_reply_ready;
 
 typedef struct {
   runtime_ctl_phase phase;

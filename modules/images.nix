@@ -72,6 +72,7 @@
         restart = "chrysopolis-system-sdf-restart";
         fallback = "chrysopolis-system-sdf-fallback";
         nomap = "chrysopolis-system-sdf-nomap";
+        pool = "chrysopolis-system-sdf-pool";
       };
       runGenSdf = tool: profile: out: ''
         ${tool}/bin/gen-sdf \
@@ -110,24 +111,37 @@
               crasher = false;
               restartDebug = false;
               fallbackPeer = false;
+              pool = false;
             };
             restart = {
               sdf = config.packages.sdf-restart;
               crasher = true;
               restartDebug = true;
               fallbackPeer = false;
+              pool = false;
             };
             fallback = {
               sdf = config.packages.sdf-fallback;
               crasher = false;
               restartDebug = true;
               fallbackPeer = true;
+              pool = false;
             };
             nomap = {
               sdf = config.packages.sdf-nomap;
               crasher = false;
               restartDebug = true;
               fallbackPeer = false;
+              pool = false;
+            };
+            # Production plus the 16 worker slots: worker.elf staged once, which
+            # the Microkit tool instantiates as every worker<k> PD.
+            pool = {
+              sdf = config.packages.sdf-pool;
+              crasher = false;
+              restartDebug = false;
+              fallbackPeer = false;
+              pool = true;
             };
           };
         in
@@ -288,7 +302,20 @@
           # "zero" runs the calloc zero probe, "dump" turns crash dumps back on
           # for the out-of-memory negative control. null leaves it off.
           arenaFixture ? null,
+          # Enable the beam_test-only pool readiness fixture
+          # (src/pd/test_support/pool_fixture.c) by patching its magic.
+          poolFixture ? false,
+          # Stage this worker.elf in place of beam-zig's, for the negative
+          # control built without the worker's slot check. null stages the
+          # shipped one.
+          workerElf ? null,
         }:
+        assert pkgs.lib.assertMsg (
+          (poolFixture || workerElf != null) -> profile == "pool"
+        ) "${imgName}: poolFixture and workerElf are for the pool profile only";
+        assert pkgs.lib.assertMsg (
+          poolFixture -> pkgs.lib.hasSuffix "/beam_test.elf" beamElf
+        ) "${imgName}: poolFixture is for test images (beam_test.elf) only";
         assert pkgs.lib.assertMsg (
           (ertsArgs != null || arenaFixture != null) -> pkgs.lib.hasSuffix "/beam_test.elf" beamElf
         ) "${imgName}: ertsArgs and arenaFixture are for test images (beam_test.elf) only";
@@ -307,6 +334,7 @@
           fixtures = builtins.toJSON {
             spec = specFixture;
             command = commandFixture;
+            pool = poolFixture;
             arena = arenaFixture;
             orch_boot =
               if orchBoot == null then
@@ -339,6 +367,9 @@
              ${config.packages.beam-zig}/bin/net_copy.elf \
              ${config.packages.beam-zig}/bin/fat.elf build/
           ${pkgs.lib.optionalString p.fallbackPeer "cp ${config.packages.beam-zig}/bin/fallback_peer.elf build/"}
+          ${pkgs.lib.optionalString p.pool "cp ${
+            if workerElf == null then "${config.packages.beam-zig}/bin/${runtimeAbi.pool.elf}" else workerElf
+          } build/${runtimeAbi.pool.elf}"}
           chmod -R u+w build
           # The input ELFs, for the check that no unowned section moved.
           cp -r build pristine
@@ -464,7 +495,8 @@
           ref_elf=serial_driver.elf
           se=$(entry_of "$ref_elf")
           for child in timer_driver.elf blk_driver.elf eth_driver.elf beam_server.elf \
-                       ${pkgs.lib.optionalString p.crasher "crasher.elf"}; do
+                       ${pkgs.lib.optionalString p.crasher "crasher.elf"} \
+                       ${pkgs.lib.optionalString p.pool runtimeAbi.pool.elf}; do
             ce=$(entry_of "$child")
             if [ "$se" != "$ce" ]; then
               echo "restart-entry: child ELF entry points differ" \
@@ -630,8 +662,11 @@
           emit_u64 restart_entry.bin "$((
             ${pkgs.lib.concatMapStrings (d: "(1 << ${toString d.child}) | ") drivers}
             (1 << ${toString runtimeAbi.children.beam}) |
-            (${if p.crasher then "1" else "0"} << ${toString runtimeAbi.children.crasher})
-          ))" # actual Root children in this image
+            (${if p.crasher then "1" else "0"} << ${toString runtimeAbi.children.crasher}) |
+            (${
+              if p.pool then "((1 << ${toString runtimeAbi.pool.slots}) - 1)" else "0"
+            } << ${toString runtimeAbi.pool.child_base})
+          ))" # actual Root children in this image, every slot or none
           # Read back by patch_section: Root trusts these two words as the
           # only places it will ever resume a child.
           patch_section restart-entry root.elf ${runtimeAbi.restart.config_section} \
@@ -683,6 +718,12 @@
             owner = "fixture:command";
             section = ".command_fixture_config";
             magic = "0x3130584946444d43";
+          })}
+          # "POOLFIX1" little-endian. The section exists only in beam_test.elf.
+          ${pkgs.lib.optionalString poolFixture (patchFixture {
+            owner = "fixture:pool";
+            section = ".pool_fixture_config";
+            magic = "0x315849464c4f4f50";
           })}
           ${pkgs.lib.optionalString (orchBoot != null) (patchOrchBoot orchBoot)}
           ${pkgs.lib.optionalString (ertsArgs != null) (patchErtsArgs ertsArgs)}
@@ -788,13 +829,20 @@
               --board ${chryso.microkitBoard} \
               --config ${chryso.microkitConfig} \
               -o $out/sel4-beam.img \
-              -r $out/report.txt
+              -r $out/report.txt \
+              --capdl-json $out/capdl.json
 
             cp ${cfg}/system.sdf ${cfg}/capacity.json $out/
             python3 ./check-image.py report \
               --report $out/report.txt --capacity ${cfg}/capacity.json \
               --image $out/sel4-beam.img --sizes ${chryso.boardDir}/object_sizes.json \
               --sdf ${cfg}/system.sdf --out $out/capacity-measured.json
+            # The pool as the loader builds it (pool-writer to worker-elf). An image without a
+            # pool passes; build/worker.elf exists only when one is staged.
+            python3 ./check-image.py pool \
+              --capdl $out/capdl.json --capacity ${cfg}/capacity.json \
+              --abi ${../interfaces/generated/system-abi.json} \
+              --board-dir ${chryso.boardDir} --worker build/${runtimeAbi.pool.elf}
           '';
         };
 
@@ -823,7 +871,8 @@
         { core, orchestrator }:
         pkgs.runCommand "chrysopolis-orch-release" { nativeBuildInputs = [ pkgs.beamPackages.erlang ]; } ''
           export HOME=$TMPDIR
-          escript ${../nix/orch-release.escript} $out \
+          # The umbrella's relx declaration names what the orch role ships.
+          escript ${../nix/orch-release.escript} $out ${../apps/rebar.config} orch \
             ${core} ${config.packages.abi-modules} ${orchestrator}
         '';
 
@@ -975,6 +1024,7 @@
         #               crasher, whose boot-time faults would only add noise to
         #               the latency samples
         #   nomap       the restart channels with Root's control pages unmapped
+        #   pool        production plus the 16 worker slots
         # gen-sdf itself, and two test-only builds whose topology must fail the
         # capacity check (check-capacity-manifest). The shipped SDFs use the
         # plain build, which plants nothing.
@@ -985,6 +1035,7 @@
         sdf-restart = mkSdf "restart";
         sdf-fallback = mkSdf "fallback";
         sdf-nomap = mkSdf "nomap";
+        sdf-pool = mkSdf "pool";
 
         # FAT disk image the fat fs_server serves to beam_server. Carries a
         # minimal OTP release (kernel + stdlib + the clean boot script) under
@@ -1008,18 +1059,16 @@
             '';
           });
         };
-        # nc-twice: the controller sends every command twice, and logs both.
+        # nc-twice: the controller sends every command twice. Its log, written
+        # before the effects, still replays, so the send accounting catches it.
         disk-nc-twice = mkDisk {
           name = "chrysopolis-fat-nc-twice.img";
           orchestrator = config.packages.orchestrator-modules.overrideAttrs (old: {
             postPatch = (old.postPatch or "") + ''
-              substituteInPlace src/chryso_lifecycle_ctl.erl \
+              substituteInPlace src/chryso_controller.erl \
                 --replace-fail \
-                'ok = chryso_root_port:command(Ref, Child, Fence, At, self()),' \
-                'ok = chryso_root_port:command(Ref, Child, Fence, At, self()), ok = chryso_root_port:command(Ref, Child, Fence, At, self()),' \
-                --replace-fail \
-                '    {Effects, Actions}.' \
-                '    {lists:flatmap(fun({command, _, _, _} = E) -> [E, E]; (E) -> [E] end, Effects), Actions}.'
+                'Rs1 = gen_server:send_request(Server, Request, {command, Ref, Asked}, Rs),' \
+                'Rs0 = gen_server:send_request(Server, Request, {command, Ref, Asked}, Rs), Rs1 = gen_server:send_request(Server, Request, {command, Ref, Asked}, Rs0),'
             '';
           });
         };
@@ -1062,6 +1111,30 @@
           beamElf = "${config.packages.beam-zig}/bin/beam_test.elf";
           commandFixture = true;
         }) [ "testbed-orch" ];
+
+        # The production topology plus the 16 worker slots (the pool profile).
+        # Root stops every slot at init, so every slot reads dormant until the
+        # BEAM writes an identity and sends START_SLOT.
+        # The pool profile with the readiness fixture: slots 0 and 12 are
+        # assigned and started before ERTS, slot 1 with an identity naming
+        # slot 2 (src/pd/test_support/pool_fixture.c).
+        pool-image = withImageTests (mkSel4Image {
+          imgName = "sel4-beam-pool-image";
+          beamElf = "${config.packages.beam-zig}/bin/beam_test.elf";
+          profile = "pool";
+          poolFixture = true;
+        }) [ "testbed-restart" ];
+
+        # The readiness smoke's negative control: pool-image with a worker.elf
+        # built without the slot check, so slot 1 comes up ready and
+        # pool-readiness-negative must see the smoke fail for that reason.
+        pool-image-nc = mkSel4Image {
+          imgName = "sel4-beam-pool-image-nc";
+          beamElf = "${config.packages.beam-zig}/bin/beam_test.elf";
+          profile = "pool";
+          poolFixture = true;
+          workerElf = "${config.packages.beam-zig-pool-nc}/bin/worker.elf";
+        };
 
         # The production topology booting the orchestrator release. The third
         # incarnation has 62 of the BEAM's 64 restarts left, so with
@@ -1240,6 +1313,28 @@
           beamElf = testElf;
           rootElf = "${config.packages.beam-zig}/bin/root_budget_test.elf";
         };
+        # The pool fixture and a substitute worker are pool-profile test
+        # affordances: never on production, never on beam_server.elf.
+        assert refused {
+          beamElf = testElf;
+          poolFixture = true;
+        };
+        assert refused {
+          beamElf = testElf;
+          workerElf = "${config.packages.beam-zig-pool-nc}/bin/worker.elf";
+        };
+        assert refused {
+          beamElf = production;
+          profile = "pool";
+          poolFixture = true;
+        };
+        assert builtins.isString
+          (mkSel4Image {
+            imgName = "control-pool";
+            beamElf = testElf;
+            profile = "pool";
+            poolFixture = true;
+          }).drvPath;
         assert builtins.isString
           (mkSel4Image {
             imgName = "control-restart";
@@ -1253,29 +1348,48 @@
       # control. The report laws run on mutated copies of test-image's real
       # report and manifest (nix/mutate-image-fixtures.py), the section laws
       # on the real assembly (stageElfs) with one planted mistake each:
-      #   skip-row         one sdfgen blob never patched            S4
-      #   twice            one sdfgen blob patched twice            S1
-      #   stale            a blob changed after its recorded patch  S2
-      #   foreign-profile  the restart channels under production    S3
-      #   unrecorded       a fixture section written with no owner  S5
+      #   skip-row         one sdfgen blob never patched            sdfgen-complete
+      #   twice            one sdfgen blob patched twice            section-owners
+      #   stale            a blob changed after its recorded patch  section-bytes
+      #   foreign-profile  the restart channels under production    profile-elfs
+      #   unrecorded       a fixture section written with no owner  untouched-sections
       checks.image-gates-negative =
         let
           image = config.packages.test-image;
           testElf = "${config.packages.beam-zig}/bin/beam_test.elf";
           plants = {
-            skip-row = "S4";
-            twice = "S1";
-            stale = "S2";
-            foreign-profile = "S3";
-            unrecorded = "S5";
+            skip-row = "sdfgen-complete";
+            twice = "section-owners";
+            stale = "section-bytes";
+            foreign-profile = "profile-elfs";
+            unrecorded = "untouched-sections";
           };
+          pool = config.packages.pool-image;
+          worker = "${config.packages.beam-zig}/bin/worker.elf";
+          poolModes = {
+            worker-writes = "pool-writer";
+            beam-grant = "pool-rights";
+            swap-tcbs = "pool-identity";
+            index-range = "capdl";
+            duplicate-name = "capdl";
+            wx-segment = "worker-elf";
+            data-byte = "worker-elf";
+            rename-symbol = "worker-elf";
+            resize-setvar = "worker-elf";
+          };
+          checkPool = dir: ''
+            python3 ./check-image.py pool \
+              --capdl ${dir}/capdl.json --capacity ${pool}/capacity.json \
+              --abi ${../interfaces/generated/system-abi.json} \
+              --board-dir ${chryso.boardDir} --worker ${dir}/worker.elf
+          '';
           reportModes = {
-            extra-mr-frame = "F1";
-            kernel-16k = "F2";
-            reserve-32m = "F3";
-            drop-tcb = "F4";
-            past-end = "F5";
-            tiers-inflated = "F6";
+            extra-mr-frame = "frames-exact";
+            kernel-16k = "kernel-objects";
+            reserve-32m = "image-reserve";
+            drop-tcb = "tcb-counts";
+            past-end = "ram-placement";
+            tiers-inflated = "base-total";
             tcb-understated = "report";
             unknown-type = "report";
             heading = "report";
@@ -1340,7 +1454,7 @@
             mkdir "$TMPDIR/stage-control"
             ( set -e; cd "$TMPDIR/stage-control"; stage_out=$PWD; ${stage "control" null} )
             # An SDK other than the one capacity.json was made for.
-            ${mustFailWith "stage-sdk-version" "S3" ''
+            ${mustFailWith "stage-sdk-version" "profile-elfs" ''
               cd "$TMPDIR/stage-control"
               python3 ./check-image.py sections \
                 --build build --pristine pristine --cfg ${config.packages.sdf} \
@@ -1349,6 +1463,22 @@
             ''}
             ${pkgs.lib.concatStrings (
               pkgs.lib.mapAttrsToList (plant: law: mustFailWith "stage-${plant}" law (stage plant plant)) plants
+            )}
+
+            # The pool laws: pool-image's real capDL and the shipped worker
+            # pass, then each mutant of them fails, malformed input with exit 2.
+            pool_mutate="python3 ${../nix/mutate-pool-fixtures.py}"
+            $pool_mutate control ${pool}/capdl.json ${worker} "$TMPDIR/pool-control"
+            ${checkPool "$TMPDIR/pool-control"}
+            ${pkgs.lib.concatStrings (
+              pkgs.lib.mapAttrsToList (
+                mode: law:
+                mustFailWith "pool-${mode}" law ''
+                  $pool_mutate ${mode} ${pool}/capdl.json ${worker} "$PWD/in"
+                  cp "$OLDPWD"/check-image.py .
+                  ${checkPool "$PWD/in"}
+                ''
+              ) poolModes
             )}
             touch $out
           '';

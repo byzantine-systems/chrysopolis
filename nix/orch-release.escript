@@ -1,9 +1,14 @@
 #!/usr/bin/env escript
 %% orch.boot and orch.config for the disk (modules/images.nix).
 %%
-%% Usage: orch-release.escript OUT APP_DIR...
-%% Each APP_DIR holds ebin/<app>.app. kernel and stdlib come from this OTP, the
-%% one ERTS is cross-built from, so the .rel names the guest's versions.
+%% Usage: orch-release.escript OUT CONFIG RELEASE APP_DIR...
+%% CONFIG is the umbrella's rebar.config, and RELEASE names one of its relx
+%% releases: the declaration of which applications that role ships. Their
+%% closure is resolved here from the .app files, depth first in `applications`
+%% order, and every APP_DIR (holding ebin/<app>.app) must be part of it, so
+%% the declaration stays the one authority. kernel and stdlib come from this
+%% OTP, the one ERTS is cross-built from, so the .rel names the guest's
+%% versions.
 %%
 %% systools orders loading and starting from the .app files. Every
 %% application starts permanent: if the orchestrator's top supervisor gives
@@ -26,6 +31,8 @@ cli() ->
     #{
         arguments => [
             #{name => out, type => string, help => "output directory"},
+            #{name => config, type => string, help => "the umbrella's rebar.config"},
+            #{name => release, type => string, help => "the relx release to build"},
             #{
                 name => apps,
                 type => string,
@@ -33,12 +40,14 @@ cli() ->
                 help => "application directories"
             }
         ],
-        handler => fun(#{out := Out, apps := Apps}) -> finish(run(Out, Apps)) end
+        handler => fun(#{out := Out, config := Rebar, release := Release, apps := Apps}) ->
+            finish(run(Out, Rebar, Release, Apps))
+        end
     }.
 
-run(Out, AppDirs) ->
+run(Out, Rebar, Release, AppDirs) ->
     try
-        build(Out, AppDirs)
+        build(Out, Rebar, list_to_atom(Release), AppDirs)
     catch
         Class:Reason:Stack -> {error, {crashed, {Class, Reason, Stack}}}
     end.
@@ -55,18 +64,19 @@ finish({error, {Step, Reason}}) ->
     ok = logger_std_h:filesync(stderr),
     halt(1).
 
-build(Out, AppDirs) ->
+build(Out, Rebar, Release, AppDirs) ->
     Rel = filename:join(Out, "orch"),
     ConfigFile = filename:join(Out, "orch.config"),
     maybe
         ok ?= step(outdir, filelib:ensure_path(Out)),
-        {ok, Apps} ?= step(apps, apps(AppDirs)),
-        ok ?= step(closure, closure(Apps)),
-        ok ?= step(rel, write_term(Rel ++ ".rel", release(Apps))),
+        {ok, Found} ?= step(apps, apps(AppDirs)),
+        {ok, {Vsn, Tops}} ?= step(declaration, declared(Rebar, Release)),
+        {ok, Apps} ?= step(closure, closure(Tops, Found)),
+        ok ?= step(rel, write_term(Rel ++ ".rel", release(Release, Vsn, Apps))),
         ok ?= step(make_script, make_script(Rel, AppDirs)),
         {ok, Script} ?= step(script, consult_one(Rel ++ ".script")),
         Rewritten = rewrite(Script, Apps),
-        ok ?= step(layout, check_script(Rewritten, Apps)),
+        ok ?= step(layout, check_script(Rewritten, Apps, Tops)),
         ok ?= step(script, write_term(Rel ++ ".script", Rewritten)),
         ok ?= step(boot, systools:script2boot(Rel)),
         {ok, Config} ?= step(config, config()),
@@ -99,22 +109,58 @@ app_of(Dir) ->
         _ -> {error, {bad_app_dir, Dir}}
     end.
 
-%% The orchestrator is present and every declared dependency is supplied.
-closure(Apps) ->
-    Names = [kernel, stdlib | [Name || {Name, _, _} <- Apps]],
-    Missing = lists:usort([Dep || {_, _, Deps} <- Apps, Dep <- Deps, not lists:member(Dep, Names)]),
-    case {lists:member(chryso_orchestrator, Names), Missing} of
-        {true, []} -> ok;
-        {false, _} -> {error, no_chryso_orchestrator};
-        {true, _} -> {error, {missing_dependencies, Missing}}
+%% The release's version and top applications, from the umbrella's relx
+%% section. Only plain application names are accepted.
+declared(Rebar, Release) ->
+    maybe
+        {ok, Terms} ?= file:consult(Rebar),
+        {relx, Relx} ?= lists:keyfind(relx, 1, Terms),
+        [{Vsn, Tops}] ?= [{V, Ts} || {release, {R, V}, Ts} <- Relx, R =:= Release],
+        true ?= is_list(Vsn) andalso Tops =/= [] andalso lists:all(fun is_atom/1, Tops),
+        {ok, {Vsn, Tops}}
+    else
+        {error, _} = Error -> Error;
+        _ -> {error, {no_release, Release}}
     end.
 
-release(Apps) ->
+%% Every application the tops need, dependencies first in `applications`
+%% order, from the supplied directories. kernel and stdlib come from OTP. A
+%% dependency nobody supplies, or a supplied application the release does not
+%% need, is refused.
+closure(Tops, Found) ->
+    Base = [kernel, stdlib],
+    {Order, Missing} = lists:foldl(
+        fun(App, Acc) -> visit(App, Found, Base, Acc) end, {[], []}, Tops
+    ),
+    Apps = lists:reverse(Order),
+    Unused = [Name || {Name, _, _} <- Found, not lists:keymember(Name, 1, Apps)],
+    case {lists:usort(Missing), Unused} of
+        {[], []} -> {ok, Apps};
+        {[], _} -> {error, {unused_applications, Unused}};
+        {M, _} -> {error, {missing_dependencies, M}}
+    end.
+
+visit(App, Found, Base, {Order, Missing} = Acc) ->
+    case {lists:member(App, Base), lists:keymember(App, 1, Order), lists:keyfind(App, 1, Found)} of
+        {true, _, _} ->
+            Acc;
+        {false, true, _} ->
+            Acc;
+        {false, false, false} ->
+            {Order, [App | Missing]};
+        {false, false, {App, _Vsn, Deps} = Entry} ->
+            {Order1, Missing1} = lists:foldl(
+                fun(Dep, A) -> visit(Dep, Found, Base, A) end, {Order, Missing}, Deps
+            ),
+            {[Entry | Order1], Missing1}
+    end.
+
+release(Release, Vsn, Apps) ->
     Erts = erlang:system_info(version),
-    {_, OrchVsn, _} = lists:keyfind(chryso_orchestrator, 1, Apps),
-    Id = OrchVsn ++ "+otp-" ++ erlang:system_info(otp_release) ++ "+erts-" ++ Erts,
+    Id = Vsn ++ "+otp-" ++ erlang:system_info(otp_release) ++ "+erts-" ++ Erts,
     Base = [{App, otp_vsn(App)} || App <- [kernel, stdlib]],
-    {release, {"chrysopolis-orch", Id}, {erts, Erts}, Base ++ [{N, V} || {N, V, _} <- Apps]}.
+    Name = "chrysopolis-" ++ atom_to_list(Release),
+    {release, {Name, Id}, {erts, Erts}, Base ++ [{N, V} || {N, V, _} <- Apps]}.
 
 otp_vsn(App) ->
     _ = application:load(App),
@@ -150,19 +196,22 @@ unversioned(Dir, Apps) ->
     unicode:characters_to_list(lists:foldl(Rewrite, Dir, Apps)).
 
 %% Every path is kernel's or stdlib's versioned directory or a chryso
-%% application's unversioned one, and the orchestrator starts permanent. The
-%% script repeats paths (one {path, _} per phase), so they compare as sets.
-check_script({script, _Id, Instructions}, Apps) ->
+%% application's unversioned one, and every top application of the release
+%% starts permanent. The script repeats paths (one {path, _} per phase), so
+%% they compare as sets.
+check_script({script, _Id, Instructions}, Apps, Tops) ->
     Allowed = lists:usort(
         [otp_dir(App) || App <- [kernel, stdlib]] ++
             ["$ROOT/lib/" ++ atom_to_list(Name) ++ "/ebin" || {Name, _, _} <- Apps]
     ),
     Paths = lists:usort(lists:append([Dirs || {path, Dirs} <- Instructions])),
-    Start = {apply, {application, start_boot, [chryso_orchestrator, permanent]}},
-    case {ordsets:subtract(Paths, Allowed), lists:member(Start, Instructions)} of
-        {[], true} -> ok;
-        {Stray, true} -> {error, {unexpected_paths, Stray}};
-        {_, false} -> {error, {missing, Start}}
+    Starts = [{apply, {application, start_boot, [Top, permanent]}} || Top <- Tops],
+    case
+        {ordsets:subtract(Paths, Allowed), [S || S <- Starts, not lists:member(S, Instructions)]}
+    of
+        {[], []} -> ok;
+        {Stray, []} -> {error, {unexpected_paths, Stray}};
+        {_, Missing} -> {error, {missing, Missing}}
     end.
 
 otp_dir(App) ->

@@ -15,7 +15,7 @@ pub fn validateAll(sys: system.Contract, description: model.Description, diagnos
         return err;
     };
     system.validate(sys) catch |err| {
-        // The pre-B2 system validator has error tags rather than a diagnostic
+        // The older system validator has error tags rather than a diagnostic
         // parameter. Preserve them for existing callers and supply context here.
         diagnostic.* = .{ .path = "system_abi", .invariant = @errorName(err) };
         return err;

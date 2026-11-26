@@ -74,8 +74,9 @@ valid(device, V) when is_atom(V) ->
     V =/= missing;
 valid(drivers, [_ | _] = V) ->
     lists:all(fun(D) -> ?IS_NON_NEG(D) end, V) andalso length(V) =:= length(lists:usort(V));
+%% The largest wait is a chryso_backoff cap, at most 2^32 - 1 ms.
 valid(backoff_ms, {First, Largest}) when ?IS_POS(First), ?IS_POS(Largest) ->
-    First =< Largest;
+    First =< Largest andalso Largest =< 16#FFFFFFFF;
 valid(K, V) when (K =:= scan_ms orelse K =:= deadline_ms), ?IS_POS(V) ->
     true;
 valid(K, V) when (K =:= settle_ms orelse K =:= floor), ?IS_NON_NEG(V) ->

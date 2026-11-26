@@ -75,6 +75,8 @@ def owner(path: str) -> str | None:
         return "root"
     if path.startswith("src/pd/smp/"):
         return "smp"
+    if path.startswith("src/pd/worker/"):
+        return "worker"
     if path.startswith("src/pd/test_support/"):
         return "test_support"
     return None
@@ -97,15 +99,21 @@ def permitted_framework(path: str, kind: str) -> bool:
         "src/pd/test_support/spec_fixture.c",
         "src/pd/test_support/command_fixture.c",
         "src/pd/test_support/arena_fixture.c",
+        "src/pd/test_support/pool_fixture.c",
+        "src/pd/test_support/fixture_ppc.c",
     ):
         return kind == "kernel"
     if path == "src/pd/smp/smp.c":
         return kind == "kernel"
+    # A worker slot's pure units stay free of Microkit; only its adapter
+    # reaches it, and no worker code reaches LionsOS.
+    if path == "src/pd/worker/native/worker.c":
+        return kind == "kernel"
     if not path.startswith(BEAM):
         return False
     relative = path[len(BEAM) :]
-    # control/ holds a pure unit; only its adapter may reach Microkit.
-    if relative == "control/runtime_control_dev.c":
+    # control/ holds pure units; only its two adapters may reach Microkit.
+    if relative in ("control/runtime_control_dev.c", "control/runtime_pool_dev.c"):
         return kind == "kernel"
     if kind == "kernel":
         return relative.startswith(
@@ -180,15 +188,17 @@ def check_sources(root: Path) -> None:
     entries += DIRECT_SOURCE.findall(source + helpers)
     entries += PROBE_SOURCE.findall(source + helpers)
     # The production and timed-test Root ELFs intentionally compile the same
-    # pure publisher, spec consumer, command and restart decisions, and the
-    # BEAM glue and the fallback peer share the status reader; all other
-    # target source memberships remain unique.
+    # pure publisher, spec consumer, command and restart decisions, the
+    # BEAM glue and the fallback peer share the status reader, and the worker
+    # and the pool fixture (in beam_test) share the journal. Every other
+    # target source membership remains unique.
     shared_root = {
         "src/pd/root/status.c": 2,
         "src/pd/root/spec.c": 2,
         "src/pd/root/command.c": 2,
         "src/pd/root/restart_plan.c": 2,
         "src/lib/abi/root_status_reader.c": 2,
+        "src/lib/journal/journal.c": 2,
     }
     duplicates = {name: count for name, count in Counter(entries).items() if count > 1}
     if duplicates and duplicates != shared_root:

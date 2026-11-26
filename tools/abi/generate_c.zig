@@ -68,6 +68,13 @@ pub const headers = [_]Header{
         .records = &.{ "ArenaStatus", "ErtsArg", "ErtsArgs" },
         .checkers = &.{ "arena_status", "erts_args" },
     },
+    .{
+        .name = "pool_control.h",
+        .guard = "CHRYSOPOLIS_POOL_CONTROL_H",
+        .summary = "Pool commands and replies, written and read by BEAM through\n * /dev/chrysopool and decided inside beam_server.",
+        .records = &.{ "PoolCommand", "PoolReply" },
+        .checkers = &.{ "pool_command", "pool_reply" },
+    },
 };
 
 comptime {
@@ -536,6 +543,50 @@ fn writeChecker(w: *Writer, checker: checks.Checker) Writer.Error!void {
         start = end;
     }
     try w.writeAll("  return chryso_abi_reject_ok;\n}\n\n");
+    if (journalWindow(checker)) |window| try writeJournalParts(w, checker, window);
+}
+
+/// The journal window a checker walks, or null for any other checker.
+fn journalWindow(checker: checks.Checker) ?checks.Window {
+    for (checker.rules) |rule| switch (rule.scope) {
+        .window => |window| if (window.mode == .journal) return window,
+        else => {},
+    };
+    return null;
+}
+
+/// A journal checker split in two, from the same rules: the header alone,
+/// and one entry by sequence. A consumer checks the header and exactly the
+/// entries it takes, never the older live slots a producer may legally be
+/// overwriting once they are acknowledged.
+fn writeJournalParts(w: *Writer, checker: checks.Checker, window: checks.Window) Writer.Error!void {
+    try w.print(
+        \\/* The whole-page rules of chryso_check_{s}, without its window. */
+        \\[[__nodiscard__]] static inline chryso_abi_reject
+        \\chryso_check_{s}_header(const uint8_t *bytes, size_t len) {{
+        \\  if (bytes == nullptr || len != {d}u) {{
+        \\    return chryso_abi_reject_size;
+        \\  }}
+        \\
+    , .{ checker.name, checker.name, checker.size });
+    for (checker.rules) |rule| if (rule.scope == .whole) try writeCheck(w, rule.check, "bytes", rule.class, "  ");
+    try w.writeAll("  return chryso_abi_reject_ok;\n}\n\n");
+    try w.print(
+        \\/* The window rules of chryso_check_{s} for the entry of one sequence,
+        \\ * in their precedence order, against the header's generation. */
+        \\[[__nodiscard__]] static inline chryso_abi_reject
+        \\chryso_check_{s}_entry(const uint8_t *bytes, size_t len, uint64_t sequence) {{
+        \\  if (bytes == nullptr || len != {d}u) {{
+        \\    return chryso_abi_reject_size;
+        \\  }}
+        \\  if (sequence == 0u) {{
+        \\    return chryso_abi_reject_torn;
+        \\  }}
+        \\  const uint8_t *const at = bytes + {d}u + (size_t)((sequence - 1u) % {d}u) * {d}u;
+        \\
+    , .{ checker.name, checker.name, checker.size, window.base, window.capacity, window.stride });
+    for (checker.rules) |rule| if (rule.scope == .window) try writeCheck(w, rule.check, "at", rule.class, "  ");
+    try w.writeAll("  return chryso_abi_reject_ok;\n}\n\n");
 }
 
 const status_copy =
@@ -716,6 +767,13 @@ test "rendering is deterministic and carries the pinned layout" {
             "chryso_check_arena_status(const uint8_t *bytes, size_t len)",
             "static_assert(sizeof(chryso_erts_args) == 128);",
             "chryso_check_erts_args(const uint8_t *bytes, size_t len)",
+        } },
+        .{ .header = 7, .snippets = &.{
+            "static_assert(sizeof(chryso_pool_command) == 320);",
+            "static_assert(offsetof(chryso_pool_command, body) == 64);",
+            "static_assert(sizeof(chryso_pool_reply) == 64);",
+            "chryso_check_pool_command(const uint8_t *bytes, size_t len)",
+            "chryso_check_pool_reply(const uint8_t *bytes, size_t len)",
         } },
     };
     for (expected) |case| {

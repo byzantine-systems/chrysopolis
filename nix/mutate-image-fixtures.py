@@ -3,13 +3,13 @@
 image-gates-negative runs check-image.py report on the untouched copy first,
 which must pass, then on each mutant, which must fail naming its law:
 
-  extra-mr-frame   one more MR frame than capacity.json counts      F1
+  extra-mr-frame   one more MR frame than capacity.json counts      frames-exact
   kernel-16k       capacity.json declares 16 KiB of kernel objects
-                   per PD                                           F2
-  reserve-32m      the image reserve shrunk to 32 MiB               F3
-  drop-tcb         one TCB gone from the object list                F4
-  past-end         one ELF frame moved past the end of RAM          F5
-  tiers-inflated   the reserved tiers take all but 1 MiB of room    F6
+                   per PD                                           kernel-objects
+  reserve-32m      the image reserve shrunk to 32 MiB               image-reserve
+  drop-tcb         one TCB gone from the object list                tcb-counts
+  past-end         one ELF frame moved past the end of RAM          ram-placement
+  tiers-inflated   the reserved tiers take all but 1 MiB of room    base-total
   tcb-understated  object_sizes.json says a TCB is 2 KiB            report
   unknown-type     an object type the parser does not know          report
   heading          the kernel objects heading renamed               report
@@ -25,12 +25,12 @@ from typing import Any
 
 LAWS = {
     "control": None,
-    "extra-mr-frame": "F1",
-    "kernel-16k": "F2",
-    "reserve-32m": "F3",
-    "drop-tcb": "F4",
-    "past-end": "F5",
-    "tiers-inflated": "F6",
+    "extra-mr-frame": "frames-exact",
+    "kernel-16k": "kernel-objects",
+    "reserve-32m": "image-reserve",
+    "drop-tcb": "tcb-counts",
+    "past-end": "ram-placement",
+    "tiers-inflated": "base-total",
     "tcb-understated": "report",
     "unknown-type": "report",
     "heading": "report",

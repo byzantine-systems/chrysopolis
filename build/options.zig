@@ -1,5 +1,17 @@
 const std = @import("std");
 
+/// A worker.elf built wrong on purpose, for a smoke's negative control. No
+/// shipped image stages one.
+pub const WorkerDefect = enum {
+    none,
+    /// accepts an identity naming another slot (WORKER_SKIP_SLOT_CHECK)
+    slot,
+    /// answers rounds during a stall (WORKER_DEFECT_STALL_ECHO)
+    stall_echo,
+    /// never answers while idle (WORKER_DEFECT_IDLE_SILENT)
+    idle_silent,
+};
+
 pub const Options = struct {
     board_dir: []const u8,
     board: []const u8,
@@ -21,6 +33,7 @@ pub const Options = struct {
     diagnostic: bool,
     trace: bool,
     arena_bump: bool,
+    worker_defect: WorkerDefect,
 
     pub fn init(b: *std.Build) Options {
         return .{
@@ -44,6 +57,7 @@ pub const Options = struct {
             .diagnostic = b.option(bool, "diagnostic", "build first-party C with ReleaseSafe and warnings as errors") orelse false,
             .trace = b.option(bool, "trace", "build the beam_server wake-path trace and /dev/chrysotrace (CHRYSO_TRACE)") orelse false,
             .arena_bump = b.option(bool, "arena-bump", "negative control: the beam arena never reuses freed pages (CHRYSO_ARENA_BUMP)") orelse false,
+            .worker_defect = b.option(WorkerDefect, "worker-defect", "negative control: a worker.elf built wrong on purpose") orelse .none,
         };
     }
 };

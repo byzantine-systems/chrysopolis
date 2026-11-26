@@ -94,6 +94,10 @@ static void test_budget_then_gone(void) {
       case root_restart_ignore_gone:
         ignored++;
         break;
+      case root_restart_hold:
+        /* Only a slot is held, and root_restart_decide knows no slots. */
+        CHECK(false);
+        break;
       }
     }
     CHECK(resumes == budget);

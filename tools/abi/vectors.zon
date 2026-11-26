@@ -211,6 +211,24 @@
     .{ .name = "arena_status_version", .checker = "arena_status", .edits = .{.{ .set = .{ .field = "version", .value = 2 } }}, .expect = .version },
     .{ .name = "arena_status_call_unknown", .checker = "arena_status", .edits = .{.{ .set = .{ .field = "last_refused_call", .value = 5 } }}, .expect = .unknown_kind },
 
+    // Pool commands and replies.
+    .{ .name = "pool_command_ok", .checker = "pool_command", .expect = .ok },
+    .{ .name = "pool_command_extremes", .checker = "pool_command", .edits = .{ .{ .set = .{ .field = "slot", .value = 0xffff } }, .{ .set = .{ .field = "generation", .value = 0xffff_ffff_ffff_ffff } } }, .expect = .ok },
+    .{ .name = "pool_command_magic", .checker = "pool_command", .base = .zeroes, .expect = .magic },
+    .{ .name = "pool_command_reply_magic", .checker = "pool_command", .edits = .{.{ .set = .{ .field = "magic", .value = 0x3152_4f50_5952_4843 } }}, .expect = .magic },
+    .{ .name = "pool_command_version", .checker = "pool_command", .edits = .{.{ .set = .{ .field = "version", .value = 2 } }}, .expect = .version },
+    .{ .name = "pool_command_op_unset", .checker = "pool_command", .edits = .{.{ .set = .{ .field = "op", .value = 0 } }}, .expect = .unknown_kind },
+    .{ .name = "pool_command_op_unknown", .checker = "pool_command", .edits = .{.{ .set = .{ .field = "op", .value = 2 } }}, .expect = .unknown_kind },
+    .{ .name = "pool_command_body", .checker = "pool_command", .edits = .{.{ .byte = .{ .field = "body", .index = 255, .value = 1 } }}, .expect = .reserved },
+    .{ .name = "pool_command_reserved1", .checker = "pool_command", .edits = .{.{ .byte = .{ .field = "reserved1", .index = 0, .value = 1 } }}, .expect = .reserved },
+    .{ .name = "pool_reply_ok", .checker = "pool_reply", .expect = .ok },
+    .{ .name = "pool_reply_refused", .checker = "pool_reply", .edits = .{ .{ .set = .{ .field = "result", .value = 5 } }, .{ .set = .{ .field = "ticks", .value = 0 } } }, .expect = .ok },
+    .{ .name = "pool_reply_magic", .checker = "pool_reply", .base = .zeroes, .expect = .magic },
+    .{ .name = "pool_reply_version", .checker = "pool_reply", .edits = .{.{ .set = .{ .field = "version", .value = 0 } }}, .expect = .version },
+    .{ .name = "pool_reply_result_unset", .checker = "pool_reply", .edits = .{.{ .set = .{ .field = "result", .value = 0 } }}, .expect = .unknown_kind },
+    .{ .name = "pool_reply_result_unknown", .checker = "pool_reply", .edits = .{.{ .set = .{ .field = "result", .value = 7 } }}, .expect = .unknown_kind },
+    .{ .name = "pool_reply_reserved", .checker = "pool_reply", .edits = .{.{ .byte = .{ .field = "reserved", .index = 23, .value = 1 } }}, .expect = .reserved },
+
     // ERTS args. Order and value ranges are beam_server's, not the checker's.
     .{ .name = "erts_args_ok", .checker = "erts_args", .expect = .ok },
     .{ .name = "erts_args_empty_map", .checker = "erts_args", .edits = .{.{ .set = .{ .field = "entries[0].flag", .value = 0 } }}, .expect = .ok },
@@ -225,7 +243,18 @@
     .{ .name = "identity_status_magic", .checker = "worker_identity", .edits = .{.{ .set = .{ .field = "header.magic", .value = 0x3154535759524843 } }}, .expect = .magic },
     .{ .name = "identity_version", .checker = "worker_identity", .edits = .{.{ .set = .{ .field = "header.abi_version", .value = 2 } }}, .expect = .version },
     .{ .name = "identity_generation_zero", .checker = "worker_identity", .edits = .{.{ .set = .{ .field = "header.generation", .value = 0 } }}, .expect = .torn },
-    .{ .name = "identity_generation_max", .checker = "worker_identity", .edits = .{.{ .set = .{ .field = "header.generation", .value = 0xffff_ffff_ffff_ffff } }}, .expect = .ok },
+    .{ .name = "identity_generation_max", .checker = "worker_identity", .edits = .{.{ .set = .{ .field = "header.generation", .value = 0xffff_ffff_ffff_ffff } }}, .reseal = true, .expect = .ok },
+    // A body edit without a reseal is what a BEAM crash mid-write leaves.
+    .{ .name = "identity_body_torn", .checker = "worker_identity", .edits = .{.{ .set = .{ .field = "header.workload_ref", .value = 12 } }}, .expect = .checksum },
+    .{ .name = "identity_crc_off_by_one", .checker = "worker_identity", .edits = .{.{ .add = .{ .field = "header.crc32", .value = 1 } }}, .expect = .checksum },
+    .{ .name = "identity_slot_resealed", .checker = "worker_identity", .edits = .{.{ .set = .{ .field = "header.slot", .value = 15 } }}, .reseal = true, .expect = .ok },
+    // The run-time words sit outside the CRC, so the BEAM changes them freely.
+    .{ .name = "identity_drain_outside_crc", .checker = "worker_identity", .edits = .{.{ .set = .{ .field = "header.desired", .value = 2 } }}, .expect = .ok },
+    .{ .name = "identity_round_outside_crc", .checker = "worker_identity", .edits = .{.{ .set = .{ .field = "header.round", .value = 0xffff_ffff_ffff_ffff } }}, .expect = .ok },
+    .{ .name = "identity_desired_unset", .checker = "worker_identity", .edits = .{.{ .set = .{ .field = "header.desired", .value = 0 } }}, .expect = .unknown_kind },
+    .{ .name = "worker_status_failed_with_reason", .checker = "worker_status", .edits = .{ .{ .set = .{ .field = "header.phase", .value = 5 } }, .{ .set = .{ .field = "header.fail_reason", .value = 3 } } }, .expect = .ok },
+    .{ .name = "worker_status_reason_while_ready", .checker = "worker_status", .edits = .{.{ .set = .{ .field = "header.fail_reason", .value = 3 } }}, .expect = .range },
+    .{ .name = "worker_status_phase_unset", .checker = "worker_status", .edits = .{.{ .set = .{ .field = "header.phase", .value = 0 } }}, .expect = .unknown_kind },
     .{ .name = "worker_status_ok", .checker = "worker_status", .expect = .ok },
     .{ .name = "worker_status_magic", .checker = "worker_status", .base = .zeroes, .expect = .magic },
     .{ .name = "worker_status_version", .checker = "worker_status", .edits = .{.{ .set = .{ .field = "header.abi_version", .value = 0xffff_ffff } }}, .expect = .version },
@@ -258,6 +287,10 @@
     .{ .name = "journal_capacity", .checker = "completion_journal", .edits = .{.{ .set = .{ .field = "header.capacity", .value = 16 } }}, .expect = .range },
     .{ .name = "journal_entry_size", .checker = "request_journal", .edits = .{.{ .set = .{ .field = "header.entry_size", .value = 255 } }}, .expect = .range },
     .{ .name = "journal_wrong_magic_kind", .checker = "completion_journal", .base = .journal_max, .expect = .magic },
+    .{ .name = "request_kind_zero", .checker = "request_journal", .edits = .{.{ .set = .{ .field = "entries[0].kind", .value = 0 } }}, .expect = .unknown_kind },
+    .{ .name = "completion_kind_zero", .checker = "completion_journal", .edits = .{.{ .set = .{ .field = "entries[4].kind", .value = 0 } }}, .expect = .unknown_kind },
+    .{ .name = "completion_cancelled", .checker = "completion_journal", .edits = .{.{ .set = .{ .field = "entries[0].status", .value = 7 } }}, .expect = .ok },
+    .{ .name = "completion_status_past_cancelled", .checker = "completion_journal", .edits = .{.{ .set = .{ .field = "entries[0].status", .value = 8 } }}, .expect = .unknown_kind },
 
     // Wire images pinned by hand from the layout in interfaces/orchestrator_abi.zig, not built
     // from the model. The rest of each record is zero. Bank 0's CRC, 0x19b0a44c, was computed

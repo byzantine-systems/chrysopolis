@@ -19,11 +19,11 @@
  * runs many times on cases that are not the answer.
  *
  * Laws of this harness, in suite_hegel_prop.c, each with a planted defect:
- * H1 a failing body is a failure with a blob, shrunk to the boundary
- * H2 the blob replays that failure
- * H3 one seed draws one sequence
- * H4 a draw past the choice budget is an overrun, never a valid case
- * H5 a machine failure shrinks to the rules that reach it
+ * - a failing body is a failure with a blob, shrunk to the boundary
+ * - the blob replays that failure
+ * - one seed draws one sequence
+ * - a draw past the choice budget is an overrun, never a valid case
+ * - a machine failure shrinks to the rules that reach it
  */
 
 #include <stdbool.h>

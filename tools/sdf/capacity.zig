@@ -33,39 +33,47 @@
 //!
 //! Microkit defaults are filled in before any rule is applied: budget 1000 us,
 //! period equal to the budget, stack 8 KiB, CPU 0. Utilisation is reported as a
-//! sum of ceil(budget * 1000 / period), never bounded: most PDs keep the
-//! full-budget default, so the sum is far above 1000 by design and priority
-//! decides who runs.
+//! sum of ceil(budget * 1000 / period), never bounded as a whole: most PDs keep
+//! the full-budget default, so the sum is far above 1000 by design and priority
+//! decides who runs. A CPU group is the exception: the worker pool runs above
+//! beam_server, so its summed share has a bound, or a busy pool would starve
+//! the controller that has to stop it.
 //!
 //! Laws (capacity_test.zig), each killed by the planted defect beside it:
-//! - U1 add is associative and commutative with identity zero, and overflow
+//! - add is associative and commutative with identity zero, and overflow
 //!   is an error on every dimension (add saturates)
-//! - U2 if a.add(b) fits then a fits, and removing a PD, MR or channel from a
+//! - if a.add(b) fits then a fits, and removing a PD, MR or channel from a
 //!   fitting topology keeps it fitting (fits compares the wrong field)
-//! - U3 for fragments with disjoint MR names, usage(A + B) equals
+//! - for fragments with disjoint MR names, usage(A + B) equals
 //!   usage(A).add(usage(B)) (memory counted per map)
-//! - U4 a second map of an MR leaves memory unchanged and adds one alias
+//! - a second map of an MR leaves memory unchanged and adds one alias
 //!   (bytes summed per map)
-//! - U5 MMIO costs nothing and an MR costs its size rounded up to its page
+//! - MMIO costs nothing and an MR costs its size rounded up to its page
 //!   (MMIO counted, rounding skipped)
-//! - U6 a fixed RAM MR outside [ram_base, paddr_top), or overlapping another,
+//! - a fixed RAM MR outside [ram_base, paddr_top), or overlapping another,
 //!   is rejected (containment dropped)
-//! - L1 a topology exactly at the memory limit is accepted and one page more
+//! - a topology exactly at the memory limit is accepted and one page more
 //!   is memory_overflow (< for <=)
-//! - L2 a tier that fits only inside the headroom is rejected (tier taken
+//! - a tier that fits only inside the headroom is rejected (tier taken
 //!   from the headroom)
-//! - L3 a duplicate channel id, a duplicate child id, id 62 and an id in each
+//! - a duplicate channel id, a duplicate child id, id 62 and an id in each
 //!   reserved block are rejected with their rule (reserved blocks skipped)
-//! - L4 base plus reserved PDs equal to 63 is accepted and 64 is rejected
+//! - base plus reserved PDs equal to 63 is accepted and 64 is rejected
 //!   (reserved PDs ignored)
-//! - L5 budget above period or zero is rejected, and an omitted period equals
+//! - budget above period or zero is rejected, and an omitted period equals
 //!   the budget (defaults not filled)
-//! - L6 an unmodelled feature, or a CPU at or above the core count, is
+//! - an unmodelled feature, or a CPU at or above the core count, is
 //!   rejected (unmodelled features ignored)
-//! - L7 permuting PDs, MRs, maps and channels gives the same manifest bytes
+//! - permuting PDs, MRs, maps and channels gives the same manifest bytes
 //!   (insertion-order output)
-//! - L8 a topology with no PD, no MR or no Root child is rejected (empty
+//! - a topology with no PD, no MR or no Root child is rejected (empty
 //!   accepted)
+//! - U8 inside an indexed block, id first + k is held only by prefix ++ "k":
+//!   another PD, or slot j at id first + k with j != k, is reserved_id
+//!   (ownership by prefix alone)
+//! - a CPU group exactly at its bound is accepted, one permille more is
+//!   cpu_group, and a missing member is cpu_group (missing member counted as
+//!   free)
 
 const std = @import("std");
 
@@ -161,15 +169,54 @@ pub const Tier = struct { name: []const u8, usage: Usage };
 
 pub const Space = enum { child, channel };
 
-/// Ids in [first, first + count) of one PD's space. With an owner, only that
-/// peer (channel) or child may hold them. Without one, nothing may yet.
+/// Who may hold an id inside a reserved block.
+pub const Owner = union(enum) {
+    /// Nothing may hold one yet.
+    none,
+    /// Only this peer (channel) or child.
+    peer: []const u8,
+    /// Id first + k only by the PD named prefix ++ "k" (k in decimal, no
+    /// leading zero), so a slot's id and its name cannot drift apart.
+    indexed: []const u8,
+
+    /// True when `holder`, at offset k inside the block, is this owner.
+    pub fn admits(owner: Owner, holder: ?[]const u8, k: u8) bool {
+        const name = holder orelse return false;
+        return switch (owner) {
+            .none => false,
+            .peer => |peer| std.mem.eql(u8, peer, name),
+            .indexed => |prefix| indexedName(prefix, name) == k,
+        };
+    }
+};
+
+/// k when name is prefix ++ the decimal of k with no leading zero, else null.
+pub fn indexedName(prefix: []const u8, name: []const u8) ?u8 {
+    if (!std.mem.startsWith(u8, name, prefix)) return null;
+    const digits = name[prefix.len..];
+    if (digits.len == 0 or (digits.len > 1 and digits[0] == '0')) return null;
+    for (digits) |c| if (!std.ascii.isDigit(c)) return null;
+    return std.fmt.parseInt(u8, digits, 10) catch null;
+}
+
+/// Ids in [first, first + count) of one PD's space, held only by `owner`.
 pub const Reservation = struct {
     label: []const u8,
     pd: []const u8,
     space: Space,
     first: u8,
     count: u8,
-    owner: ?[]const u8 = null,
+    owner: Owner = .none,
+};
+
+/// A set of PDs whose summed budget over period must stay at or below
+/// max_permille of one core: the PDs named prefix ++ "k" for k < count. Every
+/// member must exist, so a missing slot cannot pass for a cheaper pool.
+pub const CpuGroup = struct {
+    label: []const u8,
+    prefix: []const u8,
+    count: u8,
+    max_permille: u64,
 };
 
 pub const Input = struct {
@@ -179,6 +226,7 @@ pub const Input = struct {
     cpus: u8,
     tiers: []const Tier,
     reservations: []const Reservation,
+    cpu_groups: []const CpuGroup = &.{},
 };
 
 pub const Rule = enum {
@@ -196,6 +244,7 @@ pub const Rule = enum {
     id_range,
     duplicate_id,
     reserved_id,
+    cpu_group,
     pd_limit,
     child_limit,
     memory_overflow,
@@ -272,11 +321,39 @@ fn checkReserved(in: Input, d: *Diagnostic, pd: []const u8, space: Space, id: u8
     for (in.reservations) |r| {
         if (r.space != space or !std.mem.eql(u8, r.pd, pd)) continue;
         if (id < r.first or id - r.first >= r.count) continue;
-        const allowed = if (r.owner) |owner|
-            if (peer) |p| std.mem.eql(u8, owner, p) else false
-        else
-            false;
-        if (!allowed) return reject(d, .reserved_id, r.label, id, r.first);
+        if (!r.owner.admits(peer, id - r.first)) return reject(d, .reserved_id, r.label, id, r.first);
+    }
+}
+
+/// One PD's claim on a core in permille, ceil(budget * 1000 / period), with
+/// Microkit's defaults filled in.
+fn permilleOf(pd: Pd, policy: Policy, d: *Diagnostic) error{Rejected}!u64 {
+    const budget = pd.budget orelse policy.default_budget;
+    const period = pd.period orelse budget;
+    if (budget == 0 or budget > period) return reject(d, .invalid_budget, pd.name, budget, period);
+    const scaled = std.math.mul(u64, budget, 1000) catch
+        return reject(d, .arithmetic_overflow, pd.name, budget, 1000);
+    // divCeil fails only on a zero divisor, and period >= budget > 0 here.
+    return std.math.divCeil(u64, scaled, period) catch unreachable;
+}
+
+/// Sums each group's members and holds the sum to its bound. A member that is
+/// missing is rejected rather than counted as free.
+fn checkCpuGroups(t: Topology, in: Input, d: *Diagnostic) error{Rejected}!void {
+    for (in.cpu_groups) |group| {
+        // Members are PDs, so a group never exceeds the PD limit, and the
+        // membership bits below fit one u64.
+        if (group.count == 0 or group.count > max_pds) return reject(d, .cpu_group, group.label, group.count, max_pds);
+        var seen: u64 = 0;
+        var total: u64 = 0;
+        for (t.pds) |pd| {
+            const k = indexedName(group.prefix, pd.name) orelse continue;
+            if (k >= group.count) return reject(d, .cpu_group, pd.name, k, group.count);
+            seen |= @as(u64, 1) << @intCast(k);
+            total = try sum(d, group.label, total, try permilleOf(pd, in.policy, d));
+        }
+        if (@popCount(seen) != group.count) return reject(d, .cpu_group, group.label, @popCount(seen), group.count);
+        if (total > group.max_permille) return reject(d, .cpu_group, group.label, total, group.max_permille);
     }
 }
 
@@ -316,14 +393,7 @@ pub fn check(t: Topology, in: Input, d: *Diagnostic) error{Rejected}!Manifest {
     for (t.pds) |pd| {
         const cpu = pd.cpu orelse 0;
         if (cpu >= in.cpus) return reject(d, .unsupported_cpu, pd.name, cpu, in.cpus);
-        const budget = pd.budget orelse in.policy.default_budget;
-        const period = pd.period orelse budget;
-        if (budget == 0 or budget > period) return reject(d, .invalid_budget, pd.name, budget, period);
-        const scaled = std.math.mul(u64, budget, 1000) catch
-            return reject(d, .arithmetic_overflow, pd.name, budget, 1000);
-        // divCeil fails only on a zero divisor, and period >= budget > 0 here.
-        const permille = std.math.divCeil(u64, scaled, period) catch unreachable;
-        m.utilisation_permille = try sum(d, pd.name, m.utilisation_permille, permille);
+        m.utilisation_permille = try sum(d, pd.name, m.utilisation_permille, try permilleOf(pd, in.policy, d));
 
         const stack = pd.stack_size orelse in.policy.default_stack;
         if (stack < in.policy.min_stack or stack > in.policy.max_stack or stack % 0x1000 != 0)
@@ -340,6 +410,7 @@ pub fn check(t: Topology, in: Input, d: *Diagnostic) error{Rejected}!Manifest {
     }
     m.root_children = children[root].mask;
     if (m.root_children == 0) return reject(d, .empty_topology, in.root, 0, 1);
+    try checkCpuGroups(t, in, d);
 
     // Channel and IRQ ids share each PD's channel space.
     var ids: [max_pds]Ids = @splat(.{});
@@ -419,6 +490,9 @@ pub const Meta = struct {
     /// The test affordances the profile adds, by name.
     affordances: []const []const u8,
     control_pages: bool,
+    /// The worker slots the topology declares as PDs, 0 while they are a
+    /// reserved tier.
+    pool_slots: u8,
 };
 
 fn lessByName(comptime T: type) fn ([]const T, u16, u16) bool {
@@ -471,6 +545,8 @@ pub fn write(m: *const Manifest, t: Topology, in: Input, meta: Meta, w: *std.Io.
     try s.endArray();
     try s.objectField("control_pages");
     try s.write(meta.control_pages);
+    try s.objectField("pool_slots");
+    try s.write(meta.pool_slots);
 
     try s.objectField("board");
     try s.beginObject();

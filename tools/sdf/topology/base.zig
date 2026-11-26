@@ -24,6 +24,7 @@ const abi = @import("runtime_abi");
 const mod = @import("sdf");
 const profiles = @import("../profiles.zig");
 const affordances = @import("test_affordances.zig");
+const pool = @import("pool.zig");
 
 const SystemDescription = mod.sdf.SystemDescription;
 const Pd = SystemDescription.ProtectionDomain;
@@ -367,6 +368,9 @@ pub fn build(allocator: std.mem.Allocator, sdf: *SystemDescription, blob: *mod.d
 
     if (spec.restart_debug) try affordances.debugChannels(sdf, root, beam_server, spec.fallback_peer);
     if (spec.fallback_peer) try affordances.fallbackPeer(allocator, sdf, root, root_status);
+    // Last, so no profile's existing ids or rendering order move. Every id the
+    // slots use is pinned by the ABI rather than allocated.
+    if (spec.pool) try pool.workers(allocator, sdf, root, beam_server);
 
     return .{ .root = root, .beam_server = beam_server };
 }

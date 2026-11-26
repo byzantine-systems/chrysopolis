@@ -81,6 +81,7 @@ zig-pkg/
 /_build/
 # rebar3 output of apps/*, including the copied generated codec.
 /apps/*/_build/
+/apps/_build/
 /ebin/
 
 # ---

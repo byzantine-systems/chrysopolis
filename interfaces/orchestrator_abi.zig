@@ -38,6 +38,8 @@ pub const magic = struct {
     pub const completion = wireMagic("CHRYCMP1");
     pub const arena = wireMagic("CHRYMEM1");
     pub const erts_args = wireMagic("ERTSARG1");
+    pub const pool_command = wireMagic("CHRYPOC1");
+    pub const pool_reply = wireMagic("CHRYPOR1");
 };
 
 pub const RootChildWireState = enum(u8) {
@@ -82,6 +84,10 @@ pub const RootControlKind = enum(u32) {
     fault_inject = 1,
     // An accepted ROOT_PP_RESTART_CHILD; the outcome follows as its own event.
     restart_child = 2,
+    // An accepted START_SLOT: b = the slot generation Root now holds.
+    start_slot = 3,
+    // An accepted STOP_CHILD of a pool slot: b = the generation it stopped.
+    stop_slot = 4,
 };
 
 /// `RootEvent.detail` of a `spec_reject` event: why Root did not apply the
@@ -172,6 +178,39 @@ pub const WorkerHealth = enum(u32) {
     unhealthy = 2,
 };
 
+/// `WorkerIdentityHeader.desired`: what the BEAM wants this incarnation to do.
+pub const SlotDesired = enum(u32) {
+    unset = 0,
+    run = 1,
+    drain = 2,
+};
+
+/// `WorkerStatusHeader.phase`: the worker's own boot and service machine.
+pub const WorkerPhase = enum(u32) {
+    unset = 0,
+    booting = 1,
+    scrubbing = 2,
+    reconciling = 3,
+    ready = 4,
+    failed = 5,
+    draining = 6,
+    drained = 7,
+};
+
+/// `WorkerStatusHeader.fail_reason` while the phase is `failed`.
+pub const WorkerFailReason = enum(u32) {
+    none = 0,
+    identity_magic = 1,
+    identity_version = 2,
+    identity_slot = 3,
+    identity_class = 4,
+    identity_generation = 5,
+    identity_reserved = 6,
+    identity_checksum = 7,
+    identity_desired = 8,
+    journal = 9,
+};
+
 pub const RequestKind = enum(u32) {
     work = 1,
     drain = 2,
@@ -192,6 +231,24 @@ pub const CompletionStatus = enum(u32) {
     deadline_expired = 4,
     draining = 5,
     internal_error = 6,
+    /// The request was cancelled before the worker started it. It never ran.
+    cancelled = 7,
+};
+
+/// The workloads a native slot serves, named by a work entry's `workload_id`.
+/// Any other value is answered `unsupported`.
+///
+/// - `echo` answers the payload.
+/// - `checksum` answers the payload's CRC-32, 4 bytes little-endian.
+/// - `spin` takes a 4-byte little-endian chunk count and burns that many
+///   chunks of CPU, moving `progress` after each.
+/// - `stall` takes the same count and burns as long without moving
+///   `progress` or answering rounds, so the BEAM can tell a hung worker.
+pub const NativeWorkload = enum(u32) {
+    echo = 1,
+    checksum = 2,
+    spin = 3,
+    stall = 4,
 };
 
 pub const SlotPhase = enum(u32) {
@@ -314,6 +371,7 @@ pub const atomic_fields = [_]AtomicField{
     .{ .record = "SpecHeader", .field = "active_bank", .width = 4 },
     .{ .record = "SpecBank", .field = "bank_seq", .width = 4 },
     .{ .record = "WorkerIdentityHeader", .field = "completion_ack", .width = 8 },
+    .{ .record = "WorkerIdentityHeader", .field = "round", .width = 8 },
     .{ .record = "WorkerStatusHeader", .field = "request_ack", .width = 8 },
     .{ .record = "WorkerStatusHeader", .field = "status_seq", .width = 8 },
     .{ .record = "JournalHeader", .field = "published_seq", .width = 8 },
@@ -443,12 +501,31 @@ pub const SpecBank = extern struct {
     reserved_tail: [1682]u8 = [_]u8{0} ** 1682,
 };
 
+/// `PoolCommand.op`: what the BEAM asks of one pool slot through
+/// /dev/chrysopool. Later ops append; none moves the record.
+pub const PoolOp = enum(u16) {
+    unset = 0,
+    bump_round = 1,
+};
+
+/// `PoolReply.result`: beam_server's decision on a pool command, made from
+/// a copy of the slot's identity page before anything is written.
+pub const PoolResult = enum(u16) {
+    unset = 0,
+    ok = 1,
+    bad_slot = 2,
+    dormant = 3,
+    invalid_identity = 4,
+    stale = 5,
+    exhausted = 6,
+};
+
 pub const SpecPage = extern struct {
     header: SpecHeader,
     banks: [2]SpecBank,
 };
 
-// The device framing of one PPC (B3.5). On the PPC itself the label is the
+// The device framing of one PPC. On the PPC itself the label is the
 // opcode alone and exactly four MRs carry args; the reply label is the
 // CtlResult and four MRs carry values. Any other word count is bad_arg and
 // no MR is read.
@@ -467,8 +544,13 @@ pub const SpecPage = extern struct {
 // SYNC: args zero; values {seq, accepted, rate_limited, rejected}, refused
 // while publication is stopped. RESTART_CHILD: values {RootEventKind of the
 // outcome, RootGiveupReason or 0, lifetime_count, seq after publication}.
-// Slot opcodes are refused until pool slots exist. Every well-formed
-// request spends a rate token; an empty bucket answers rate_limited.
+// START_SLOT: args {slot, root_generation, seq, generation}; runs a stopped
+// slot at a generation newer than its own, never charging its fault budget.
+// STOP_CHILD: the same args with the slot's running generation; stops that
+// incarnation only. Both reply {slot generation, seq after publication,
+// lifetime_count, 0}, and stale {root_generation, seq, slot generation, 0}.
+// RESUME_CHILD and RECLAIM_SLOT are refused. Every well-formed request
+// spends a rate token; an empty bucket answers rate_limited.
 pub const CtlCommand = extern struct {
     magic: u64,
     version: u16,
@@ -485,6 +567,41 @@ pub const CtlReply = extern struct {
     reserved0: u32 = 0,
     values: [4]u64,
     reserved: [16]u8 = [_]u8{0} ** 16,
+};
+
+/// One command to a pool slot, written to /dev/chrysopool by the BEAM and
+/// decided inside beam_server; no PPC. BUMP_ROUND: `slot` and the identity
+/// `generation` the BEAM believes the slot runs. beam_server checks a copy
+/// of the slot's identity page and, only when the slot exists, its identity
+/// is valid, names that slot and carries that generation, and the round is
+/// below its maximum, raises the identity's `round` by one and notifies the
+/// worker. `body` carries a journal entry for the ops that publish one and
+/// is zero for BUMP_ROUND.
+pub const PoolCommand = extern struct {
+    magic: u64,
+    version: u16,
+    op: u16,
+    slot: u16,
+    reserved0: u16 = 0,
+    generation: u64,
+    reserved1: [40]u8 = [_]u8{0} ** 40,
+    body: [256]u8 = [_]u8{0} ** 256,
+};
+
+/// The answer to one PoolCommand, read back from /dev/chrysopool. For
+/// BUMP_ROUND: the slot and generation decided on, the round now in the
+/// identity page (unchanged on a refusal), and the counter value when it
+/// was raised (zero on a refusal).
+pub const PoolReply = extern struct {
+    magic: u64,
+    version: u16,
+    result: u16,
+    slot: u16,
+    reserved0: u16 = 0,
+    generation: u64,
+    round: u64,
+    ticks: u64,
+    reserved: [24]u8 = [_]u8{0} ** 24,
 };
 
 /// beam_server's arena counters, one record per open of /dev/chrysomem. Written
@@ -554,6 +671,17 @@ pub const ErtsArgs = extern struct {
     reserved: [48]u8 = [_]u8{0} ** 48,
 };
 
+/// One slot's assignment, written by the BEAM, read by the worker.
+///
+/// - The body (magic to crc32, `identity_body_size` bytes) changes only while
+///   Root holds the slot stopped, so a running worker never sees it torn.
+///   `crc32` is CRC-32/IEEE (the spec bank's) over the body with `crc32` read
+///   as zero. It detects a BEAM that crashed mid-write, not a hostile writer.
+/// - `desired`, `round` and `completion_ack` change while the worker runs.
+///   Each is one naturally aligned word, read by the worker on every wakeup.
+/// - `round` is the BEAM's liveness round: the worker echoes it in its status
+///   page, and an idle worker answers every round although it has no timer.
+/// - Generation 0 is never assigned; the slot is dormant.
 pub const WorkerIdentityHeader = extern struct {
     magic: u64,
     abi_version: u32,
@@ -561,17 +689,32 @@ pub const WorkerIdentityHeader = extern struct {
     class: u16,
     generation: u64,
     workload_ref: u64,
-    desired_phase: u32,
-    reserved0: u32 = 0,
+    crc32: u32,
+    desired: u32,
     completion_ack: u64,
-    reserved: [16]u8 = [_]u8{0} ** 16,
+    round: u64,
+    reserved: [8]u8 = [_]u8{0} ** 8,
 };
+
+/// The identity body ends where the fields the BEAM may change at run time
+/// begin, so the layout is the only authority for its size.
+pub const identity_body_size: usize = @offsetOf(WorkerIdentityHeader, "desired");
 
 pub const WorkerIdentity = extern struct {
     header: WorkerIdentityHeader,
     reserved_tail: [4032]u8 = [_]u8{0} ** 4032,
 };
 
+/// One slot's service state, written by the worker with the seqlock protocol
+/// (`status_seq` odd while writing, then the next even value), read by the
+/// BEAM. A new incarnation writes its header, phase `booting` and its own
+/// generation, before anything else, so a page left by the previous
+/// generation never reads as this one's.
+///
+/// - `round_echo` is the last identity round the worker answered.
+/// - `progress` moves while a long step (the heap scrub, one operation) runs,
+///   so a busy worker is told apart from a hung one.
+/// - `identity_crc32` repeats the identity body checksum the worker accepted.
 pub const WorkerStatusHeader = extern struct {
     magic: u64,
     abi_version: u32,
@@ -588,11 +731,16 @@ pub const WorkerStatusHeader = extern struct {
     reserved0: u32 = 0,
     failed_count: u64,
     status_seq: u64,
+    round_echo: u64,
+    progress: u64,
+    fail_reason: u32,
+    identity_crc32: u32,
+    reserved1: [16]u8 = [_]u8{0} ** 16,
 };
 
 pub const WorkerStatus = extern struct {
     header: WorkerStatusHeader,
-    reserved_tail: [4008]u8 = [_]u8{0} ** 4008,
+    reserved_tail: [3968]u8 = [_]u8{0} ** 3968,
 };
 
 pub const JournalHeader = extern struct {
@@ -661,7 +809,8 @@ comptime {
         SpecHeader,       SpecBank,             SpecPage,       CtlCommand,
         CtlReply,         WorkerIdentityHeader, WorkerIdentity, WorkerStatusHeader,
         WorkerStatus,     JournalHeader,        JournalEntry,   JournalPage,
-        ArenaStatus,      ErtsArg,              ErtsArgs,
+        ArenaStatus,      ErtsArg,              ErtsArgs,       PoolCommand,
+        PoolReply,
     }) |T| assertNoImplicitPadding(T);
 }
 
@@ -672,7 +821,8 @@ pub fn validate(diagnostic: *Diagnostic) !void {
         SpecHeader,       SpecBank,             SpecPage,       CtlCommand,
         CtlReply,         WorkerIdentityHeader, WorkerIdentity, WorkerStatusHeader,
         WorkerStatus,     JournalHeader,        JournalEntry,   JournalPage,
-        ArenaStatus,      ErtsArg,              ErtsArgs,
+        ArenaStatus,      ErtsArg,              ErtsArgs,       PoolCommand,
+        PoolReply,
     }) |T| try validateReservedDefaults(T, diagnostic);
     if (@sizeOf(RootStatusPage) != 16384 or @offsetOf(RootStatusPage, "events") != 5048) {
         diagnostic.* = .{ .path = "RootStatusPage", .invariant = "size and event offset" };
@@ -694,6 +844,7 @@ pub fn validate(diagnostic: *Diagnostic) !void {
         @offsetOf(SpecHeader, "active_bank") % @alignOf(u32) != 0 or
         @offsetOf(SpecBank, "bank_seq") % @alignOf(u32) != 0 or
         @offsetOf(WorkerIdentityHeader, "completion_ack") % @alignOf(u64) != 0 or
+        @offsetOf(WorkerIdentityHeader, "round") % @alignOf(u64) != 0 or
         @offsetOf(WorkerStatusHeader, "request_ack") % @alignOf(u64) != 0 or
         @offsetOf(WorkerStatusHeader, "status_seq") % @alignOf(u64) != 0 or
         @offsetOf(JournalHeader, "published_seq") % @alignOf(u64) != 0)
@@ -720,6 +871,9 @@ test "wire records have pinned sizes and offsets" {
     try std.testing.expectEqual(@as(usize, 334), @offsetOf(SpecBank, "reserved_tail"));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(CtlCommand));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(CtlReply));
+    try std.testing.expectEqual(@as(usize, 320), @sizeOf(PoolCommand));
+    try std.testing.expectEqual(@as(usize, 64), @offsetOf(PoolCommand, "body"));
+    try std.testing.expectEqual(@as(usize, 64), @sizeOf(PoolReply));
     try std.testing.expectEqual(@as(usize, 256), @sizeOf(ArenaStatus));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(ErtsArg));
     try std.testing.expectEqual(@as(usize, 128), @sizeOf(ErtsArgs));
@@ -728,8 +882,20 @@ test "wire records have pinned sizes and offsets" {
     try std.testing.expectEqual(@as(usize, 168), @offsetOf(ArenaStatus, "map_top"));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(WorkerIdentityHeader));
     try std.testing.expectEqual(@as(usize, 4096), @sizeOf(WorkerIdentity));
-    try std.testing.expectEqual(@as(usize, 88), @sizeOf(WorkerStatusHeader));
+    // Every identity and status field the worker or the BEAM reads is pinned
+    // by offset, so a layout edit fails here before it reaches a codec.
+    try std.testing.expectEqual(@as(usize, 36), identity_body_size);
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(WorkerIdentityHeader, "crc32"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(WorkerIdentityHeader, "completion_ack"));
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(WorkerIdentityHeader, "round"));
+    try std.testing.expectEqual(@as(usize, 56), @offsetOf(WorkerIdentityHeader, "reserved"));
+    try std.testing.expectEqual(@as(usize, 128), @sizeOf(WorkerStatusHeader));
     try std.testing.expectEqual(@as(usize, 80), @offsetOf(WorkerStatusHeader, "status_seq"));
+    try std.testing.expectEqual(@as(usize, 88), @offsetOf(WorkerStatusHeader, "round_echo"));
+    try std.testing.expectEqual(@as(usize, 96), @offsetOf(WorkerStatusHeader, "progress"));
+    try std.testing.expectEqual(@as(usize, 104), @offsetOf(WorkerStatusHeader, "fail_reason"));
+    try std.testing.expectEqual(@as(usize, 108), @offsetOf(WorkerStatusHeader, "identity_crc32"));
+    try std.testing.expectEqual(@as(usize, 112), @offsetOf(WorkerStatusHeader, "reserved1"));
     try std.testing.expectEqual(@as(usize, 4096), @sizeOf(WorkerStatus));
     try std.testing.expectEqual(@as(usize, 256), @sizeOf(JournalHeader));
     try std.testing.expectEqual(@as(usize, 256), @sizeOf(JournalEntry));
@@ -752,6 +918,9 @@ test "journal enum values match the protocol sketch" {
     try std.testing.expectEqual(@as(u32, 6), @intFromEnum(CompletionStatus.internal_error));
     try std.testing.expectEqual(@as(usize, 4), @sizeOf(WorkerHealth));
     try std.testing.expectEqual(@as(usize, 4), @sizeOf(SlotPhase));
+    try std.testing.expectEqual(@as(usize, 4), @sizeOf(SlotDesired));
+    try std.testing.expectEqual(@as(usize, 4), @sizeOf(WorkerPhase));
+    try std.testing.expectEqual(@as(usize, 4), @sizeOf(WorkerFailReason));
 }
 
 test "typed contract and transition table are valid" {

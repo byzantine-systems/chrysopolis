@@ -101,25 +101,31 @@
             -netdev user,id=net0,hostfwd=tcp::8080-:8080
         '';
 
-        # The one local prep path for apps/chryso_abi: rebuilds the generated
-        # codec and vectors (a cache hit when nothing changed), so rebar3 never
-        # runs against an old store path. Arguments go to rebar3.
-        scripts.chryso-abi-rebar3.exec = ''
+        # rebar3 in the orchestrator umbrella (apps/), the one local path: it
+        # rebuilds the generated codec and the C units' traces first (a cache
+        # hit when nothing changed), so rebar3 never runs against an old store
+        # path. Arguments go to rebar3.
+        scripts.chryso-rebar3.exec = ''
           set -e
           generated=$(nix build --no-link --print-out-paths "$DEVENV_ROOT#orchestrator-abi")
-          cd "$DEVENV_ROOT/apps/chryso_abi"
-          CHRYSO_ABI_GENERATED="$generated" exec rebar3 "$@"
-        '';
-
-        # apps/chryso_core with the C units' traces for prop_root_traces.
-        scripts.chryso-core-rebar3.exec = ''
-          set -e
-          traces=$(nix build --no-link --print-out-paths "$DEVENV_ROOT#root-traces")
-          cd "$DEVENV_ROOT/apps/chryso_core"
-          CHRYSO_ROOT_TRACES="$traces" exec rebar3 "$@"
+          root=$(nix build --no-link --print-out-paths "$DEVENV_ROOT#root-traces")
+          journal=$(nix build --no-link --print-out-paths "$DEVENV_ROOT#journal-traces")
+          liveness=$(nix build --no-link --print-out-paths "$DEVENV_ROOT#liveness-traces")
+          cd "$DEVENV_ROOT/apps"
+          CHRYSO_ABI_GENERATED="$generated" CHRYSO_ROOT_TRACES="$root" \
+            CHRYSO_JOURNAL_TRACES="$journal" CHRYSO_LIVENESS_TRACES="$liveness" \
+            exec rebar3 "$@"
         '';
 
         enterShell = ''
+          # The generated orchestrator_abi.hrl the probes in tests/ include, so a
+          # bare `rebar3 compile` at the root works (rebar.config.script). A cache
+          # hit when the ABI is unchanged. A failed build only warns.
+          if generated=$(nix build --no-link --print-out-paths "$DEVENV_ROOT#orchestrator-abi" 2>/dev/null); then
+            export CHRYSO_ABI_GENERATED="$generated"
+          else
+            echo "warning: orchestrator-abi did not build; CHRYSO_ABI_GENERATED is unset" >&2
+          fi
           echo "========================================================="
           echo " Chrysopolis: BEAM on seL4 Microkit ${chryso.microkitVersion}"
           echo " MICROKIT_SDK=$MICROKIT_SDK"

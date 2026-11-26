@@ -80,6 +80,8 @@ checker(<<"spec_header">>) -> spec_header;
 checker(<<"spec_bank">>) -> spec_bank;
 checker(<<"ctl_command">>) -> ctl_command;
 checker(<<"ctl_reply">>) -> ctl_reply;
+checker(<<"pool_command">>) -> pool_command;
+checker(<<"pool_reply">>) -> pool_reply;
 checker(<<"arena_status">>) -> arena_status;
 checker(<<"erts_args">>) -> erts_args;
 checker(<<"worker_identity">>) -> worker_identity;
@@ -105,6 +107,8 @@ check(spec_header, B, _) -> chryso_abi_codec:check_spec_header(B);
 check(spec_bank, B, Bank) -> chryso_abi_codec:check_spec_bank(B, Bank);
 check(ctl_command, B, _) -> chryso_abi_codec:check_ctl_command(B);
 check(ctl_reply, B, _) -> chryso_abi_codec:check_ctl_reply(B);
+check(pool_command, B, _) -> chryso_abi_codec:check_pool_command(B);
+check(pool_reply, B, _) -> chryso_abi_codec:check_pool_reply(B);
 check(arena_status, B, _) -> chryso_abi_codec:check_arena_status(B);
 check(erts_args, B, _) -> chryso_abi_codec:check_erts_args(B);
 check(worker_identity, B, _) -> chryso_abi_codec:check_worker_identity(B);
@@ -131,6 +135,8 @@ decode(root_status_page, B) -> chryso_abi_codec:decode_root_status_page(B);
 decode(spec_header, B) -> chryso_abi_codec:decode_spec_page(B);
 decode(ctl_command, B) -> chryso_abi_codec:decode_ctl_command(B);
 decode(ctl_reply, B) -> chryso_abi_codec:decode_ctl_reply(B);
+decode(pool_command, B) -> chryso_abi_codec:decode_pool_command(B);
+decode(pool_reply, B) -> chryso_abi_codec:decode_pool_reply(B);
 decode(arena_status, B) -> chryso_abi_codec:decode_arena_status(B);
 decode(erts_args, B) -> chryso_abi_codec:decode_erts_args(B);
 decode(worker_identity, B) -> chryso_abi_codec:decode_worker_identity(B);
@@ -146,6 +152,10 @@ roundtrip(ctl_command, B) ->
     chryso_abi_codec:ctl_command_to_binary(chryso_abi_codec:ctl_command_from_binary(B));
 roundtrip(ctl_reply, B) ->
     chryso_abi_codec:ctl_reply_to_binary(chryso_abi_codec:ctl_reply_from_binary(B));
+roundtrip(pool_command, B) ->
+    chryso_abi_codec:pool_command_to_binary(chryso_abi_codec:pool_command_from_binary(B));
+roundtrip(pool_reply, B) ->
+    chryso_abi_codec:pool_reply_to_binary(chryso_abi_codec:pool_reply_from_binary(B));
 roundtrip(arena_status, B) ->
     chryso_abi_codec:arena_status_to_binary(chryso_abi_codec:arena_status_from_binary(B));
 roundtrip(erts_args, B) ->

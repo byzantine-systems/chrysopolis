@@ -23,7 +23,9 @@ which uses only the probe's own inputs.
 
 -include("orchestrator_abi.hrl").
 
--export([stat/2, stat_errors/1, events/2, ctl_script/2, reconcile/5, latency/3, bench/2]).
+-export([
+    stat/2, stat_errors/1, events/2, ctl_script/2, reconcile/5, latency/3, bench/2, read_page/0
+]).
 
 -define(STAT, "/dev/chrysostat").
 -define(CTL, "/dev/chrysoctl").
@@ -619,6 +621,10 @@ done(Run, Steps, Extra) ->
     Unexpected = lists:sum([U || {U, _} <:- Steps]),
     chryso_test:emit_run(Run, [R || {_, R} <:- Steps] ++ Extra, Unexpected).
 
+-doc """
+One validated status page, retrying a torn copy (`eagain`) a bounded number
+of times. Shared with `chryso_pool`, which joins it with the pool snapshot.
+""".
 -spec read_page() -> {ok, page()} | {error, term()}.
 read_page() ->
     read_page(?STAT_TRIES).

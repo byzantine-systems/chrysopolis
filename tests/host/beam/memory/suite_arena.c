@@ -4,24 +4,24 @@
  * shadow of its bytes stays small: the unit takes the page size as a
  * parameter and nothing in it depends on 4096.
  *
- * - L1 model agreement: every step's result, address and page vector, and
+ * - model agreement: every step's result, address and page vector, and
  *   the view, equal the model's
- * - L2 error atomicity: a refusal leaves the page vector and view unchanged
- * - L3 reuse: after unmap of n pages, map of n pages returns the highest free
+ * - error atomicity: a refusal leaves the page vector and view unchanged
+ * - reuse: after unmap of n pages, map of n pages returns the highest free
  *   run, the freed pages when they are the highest
- * - L4 identity: with only map and brk, the addresses are a top-down bump's
- * - L5 fixed honesty: map_fixed returns its address or fails
- * - L6 zero contract: every page handed out readable reads zero over a
+ * - identity: with only map and brk, the addresses are a top-down bump's
+ * - fixed honesty: map_fixed returns its address or fails
+ * - zero contract: every page handed out readable reads zero over a
  *   0xaa-poisoned shadow once the reported range is cleared, and no other
  *   readable page loses its bytes
- * - L7 conservation: runtime_arena_check holds after every step, and
+ * - conservation: runtime_arena_check holds after every step, and
  *   live + holes equals the span above map_top
- * - L8 pull-back: freeing the page at map_top raises it to the next mapped
+ * - pull-back: freeing the page at map_top raises it to the next mapped
  *   page
- * - L9 brk separation: no mapping below the break's page, no break past
+ * - brk separation: no mapping below the break's page, no break past
  *   map_top
- * - L10 (CHRYSO_ARENA_BUMP build): map_top never rises and freed pages are
- *   never handed out again, so the L3 test is inverted there
+ * - (CHRYSO_ARENA_BUMP build): map_top never rises and freed pages are
+ *   never handed out again, so the reuse test is inverted there
  *
  * Commands name an anchor (the k-th mapped page, a boundary, or a random
  * page) and lengths from a boundary table, resolved against the model's
@@ -31,18 +31,22 @@
  *
  * Planted defects, each on a copy of the tree:
  *
- * | Planted defect | Killed by |
- * |---|---|
- * | unmap clears one page fewer | reuse, pull_back, conservation (L7) |
- * | an error path sets the bitmap before refusing (map_fixed overlaps_brk) |
- * model (L1, L2) | | map ignores holes and only takes the gap | reuse (L3),
- * model | | the first map lands one page lower | identity (L4) | | map_fixed
- * relocates when its first page is mapped | erts_reserve (L5) | | map_fixed
- * read-write reports no zeroing | erts_reserve, model (L6) | | protect commits
- * every page in the range, not only PROT_NONE ones | erts_reserve (L6) | |
- * unmap does not lower the live counter | conservation (L7), model | | the
- * frontier is never raised | pull_back (L8), conservation, model | | brk may
- * reach one page past map_top | brk (L9), model |
+ * - unmap clears one page fewer: killed by reuse, pull_back and
+ *   conservation
+ * - an error path sets the bitmap before refusing (map_fixed overlaps_brk):
+ *   killed by model
+ * - map ignores holes and only takes the gap: killed by reuse and model
+ * - the first map lands one page lower: killed by identity
+ * - map_fixed relocates when its first page is mapped: killed by
+ *   erts_reserve
+ * - map_fixed read-write reports no zeroing: killed by erts_reserve and
+ *   model
+ * - protect commits every page in the range, not only PROT_NONE ones:
+ *   killed by erts_reserve
+ * - unmap does not lower the live counter: killed by conservation and model
+ * - the frontier is never raised: killed by pull_back, conservation and
+ *   model
+ * - brk may reach one page past map_top: killed by brk and model
  */
 #include "runtime_arena.h"
 
@@ -382,7 +386,7 @@ static bool step(runtime_arena *a, model *m, const command *c, tally *t) {
     apply_zero(&s);
     got = s.result;
     got_addr = s.result == runtime_arena_ok ? s.addr : 0;
-    /* L5: an accepted MAP_FIXED is answered at its own address. */
+    /* An accepted MAP_FIXED is answered at its own address. */
     if (got == runtime_arena_ok && got_addr != addr) {
       return false;
     }
@@ -483,7 +487,7 @@ static bool step(runtime_arena *a, model *m, const command *c, tally *t) {
   if (got != want || got_addr != want_addr) {
     return false;
   }
-  /* L2: a refusal changes nothing the observation shows. */
+  /* A refusal changes nothing the observation shows. */
   if (got != runtime_arena_ok) {
     const runtime_arena_view after = runtime_arena_observe(a);
     if (!same_values(&after, &before)) {
@@ -494,11 +498,11 @@ static bool step(runtime_arena *a, model *m, const command *c, tally *t) {
       runtime_arena_check(a) != runtime_arena_check_ok) {
     return false;
   }
-  /* L10: the bump control never reclaims address space. */
+  /* The bump control never reclaims address space. */
   if (bump && m->top > top_before) {
     return false;
   }
-  /* L6: handed-out pages read zero, and readable pages that stayed readable
+  /* Handed-out pages read zero, and readable pages that stayed readable
    * and were not handed out keep the poison the client left in them. */
   for (uint64_t p = 0; p < pages; p++) {
     if (handed[p] && !page_reads(p, 0)) {
@@ -682,7 +686,7 @@ static void test_init(void) {
   CHECK_EQ_U64(v.live_pages + v.hole_pages, 0);
 }
 
-/* L4: maps alone are a top-down bump allocator. */
+/* Maps alone are a top-down bump allocator. */
 static void test_identity(void) {
   runtime_arena a = fresh();
   uint64_t top = base + size;
@@ -698,7 +702,7 @@ static void test_identity(void) {
   }
 }
 
-/* L3: freed pages are handed out again, zeroed. The bump control inverts it. */
+/* Freed pages are handed out again, zeroed. The bump control inverts it. */
 static void test_reuse(void) {
   runtime_arena a = fresh();
   const runtime_arena_step x = runtime_arena_map(&a, 4 * page, false);
@@ -714,7 +718,7 @@ static void test_reuse(void) {
   }
 }
 
-/* L8: freeing the lowest mapping lets the gap grow back. */
+/* Freeing the lowest mapping lets the gap grow back. */
 static void test_pull_back(void) {
   runtime_arena a = fresh();
   const runtime_arena_step x = runtime_arena_map(&a, 2 * page, false);
@@ -758,7 +762,7 @@ static void test_erts_reserve(void) {
   CHECK_EQ_U64(p.resume, 0);
 }
 
-/* L9 and the Linux brk shape. */
+/* The break stays below map_top, in the Linux brk shape. */
 static void test_brk(void) {
   runtime_arena a = fresh();
   CHECK_EQ_U64(runtime_arena_brk(&a, 0).addr, base);

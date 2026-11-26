@@ -26,6 +26,8 @@
  * the environment (which never overwrites a value already there), so ERTS
  * writes a crash dump with no limit, the behaviour every other image avoids.
  * Dump mode runs no zero probe. */
+#include "fixture_ppc.h"
+
 #include <microkit.h>
 
 #include <stddef.h>
@@ -49,16 +51,7 @@ static constexpr size_t block_size = 1u << 20;
 
 void arena_fixture_run(void);
 
-static void put_dec(uint64_t v) {
-  char buf[21];
-  size_t i = sizeof(buf);
-  buf[--i] = '\0';
-  do {
-    buf[--i] = (char)('0' + v % 10);
-    v /= 10;
-  } while (v != 0);
-  microkit_dbg_puts(&buf[i]);
-}
+static void put_dec(uint64_t v) { fixture_put_dec(v); }
 
 static void put_hex(uint64_t v) {
   static const char digits[] = "0123456789abcdef";

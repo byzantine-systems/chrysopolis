@@ -28,19 +28,63 @@
         ${config.packages.abi-tool}/bin/gen-orchestrator-abi erlang ${dir}/erlang
         ${config.packages.abi-tool}/bin/gen-orchestrator-abi vectors ${dir}/vectors
       '';
-      # apps/chryso_abi's rebar3 deps, exported by the rebar3_nix plugin
-      # (`rebar3 as test nix lock -o rebar-deps.nix`), so nothing comes from Hex at build time.
-      chrysoAbiDeps = import ../apps/chryso_abi/rebar-deps.nix {
+      # The orchestrator umbrella's test deps (PropEr, Snabbkaffe), exported by the
+      # rebar3_nix plugin (`rebar3 as test nix lock -o rebar-deps.nix` in apps/), so
+      # nothing comes from Hex at build time.
+      chrysoAppsDeps = import ../apps/rebar-deps.nix {
         inherit (pkgs.beamPackages) fetchHex;
         inherit (pkgs) fetchgit fetchFromGitHub;
         builder = pkgs.beamPackages.buildRebar3;
       };
-      # apps/chryso_core's test deps (PropEr, Snabbkaffe), locked the same way.
-      chrysoCoreDeps = import ../apps/chryso_core/rebar-deps.nix {
-        inherit (pkgs.beamPackages) fetchHex;
-        inherit (pkgs) fetchgit fetchFromGitHub;
-        builder = pkgs.beamPackages.buildRebar3;
-      };
+      # One rebar3 run over the umbrella (apps/rebar.config), hermetic:
+      # buildRebar3 puts the locked deps on ERL_LIBS and REBAR_IGNORE_DEPS stops
+      # rebar3 resolving them, and its patched rebar3 loads plugins only from
+      # the code path (rebar3_proper from nixpkgs), so neither Hex nor git is
+      # reached. Each check runs its own app's part.
+      umbrellaCheck =
+        { name, script }:
+        pkgs.beamPackages.buildRebar3 {
+          inherit name;
+          version = "0.1.0";
+          src = pkgs.lib.fileset.toSource {
+            root = ../apps;
+            fileset = pkgs.lib.fileset.unions [
+              ../apps/rebar.config
+              ../apps/rebar.lock
+              ../apps/chryso_abi/rebar.config
+              ../apps/chryso_abi/rebar.config.script
+              ../apps/chryso_abi/src
+              ../apps/chryso_abi/test
+              ../apps/chryso_core/src
+              ../apps/chryso_core/test
+              ../apps/chryso_orchestrator/rebar.config
+              ../apps/chryso_orchestrator/rebar.config.script
+              ../apps/chryso_orchestrator/src
+              ../apps/chryso_orchestrator/test
+            ];
+          };
+          beamDeps = [
+            chrysoAppsDeps.proper
+            chrysoAppsDeps.snabbkaffe
+          ];
+          buildPlugins = [ pkgs.beamPackages.rebar3-proper ];
+          env = {
+            REBAR_IGNORE_DEPS = "true";
+            CHRYSO_ABI_GENERATED = "${config.packages.orchestrator-abi}";
+            CHRYSO_ROOT_TRACES = "${config.packages.root-traces}";
+            CHRYSO_JOURNAL_TRACES = "${config.packages.journal-traces}";
+            CHRYSO_LIVENESS_TRACES = "${config.packages.liveness-traces}";
+          };
+          buildPhase = ''
+            runHook preBuild
+            export HOME=$TMPDIR
+            ${script}
+            runHook postBuild
+          '';
+          installPhase = ''
+            touch $out
+          '';
+        };
       # check-contracts holds every check visible in the final flake output,
       # including treefmt from devshell.nix, to a contract. Only the attribute
       # names are forced here, so no check depends on the values it lists.
@@ -266,152 +310,43 @@
         runtime-host-tests = config.packages.runtime-host-tests;
 
         # EUnit, PropEr and the shared golden vectors over the generated Erlang
-        # codec. PropEr comes from rebar-deps.nix; the Hex-only plugin and
-        # test-profile deps are dropped from the sandbox copy of rebar.config
-        # so rebar3 never reaches the network. Every erl_opts flag is kept.
-        # Dialyzer stays a local command.
-        abi-erlang = pkgs.stdenvNoCC.mkDerivation {
+        # codec, as the chryso_abi app of the umbrella. Every module in its test
+        # directory: `--app` would run only tests named after a source module,
+        # which skips the property and vector suites.
+        abi-erlang = umbrellaCheck {
           name = "chrysopolis-abi-erlang";
-          src = pkgs.lib.fileset.toSource {
-            root = ../apps/chryso_abi;
-            fileset = pkgs.lib.fileset.unions [
-              ../apps/chryso_abi/rebar.config
-              ../apps/chryso_abi/rebar.config.script
-              ../apps/chryso_abi/src
-              ../apps/chryso_abi/test
-            ];
-          };
-          nativeBuildInputs = [
-            pkgs.beamPackages.erlang
-            pkgs.beamPackages.rebar3
-          ];
-          dontConfigure = true;
-          dontInstall = true;
-          buildPhase = ''
-            runHook preBuild
-            export HOME=$TMPDIR
-            export CHRYSO_ABI_GENERATED=${config.packages.orchestrator-abi}
-            export ERL_LIBS=${chrysoAbiDeps.proper}/lib/erlang/lib
-            erl -noshell -eval '
-              {ok, Terms} = file:consult("rebar.config"),
-              Kept = [T || T <- Terms, not lists:member(element(1, T), [plugins, profiles])],
-              ok = file:write_file("rebar.config", [io_lib:format("~tp.~n", [T]) || T <- Kept]),
-              halt().'
-            rebar3 eunit
-            touch $out
-            runHook postBuild
-          '';
+          script = "rebar3 eunit --dir chryso_abi/test";
         };
 
-        # The orchestrator's pure semantics (apps/chryso_core): compile with
-        # every warning as an error, Dialyzer and xref, then every PropEr law,
-        # including the differential law against the C units' traces and the
-        # console frame codec's laws.
-        # Runs PropEr directly, so neither rebar3 nor its plugins reach the
-        # network in the sandbox.
-        core-erlang = pkgs.stdenvNoCC.mkDerivation {
+        # The orchestrator's pure semantics (apps/chryso_core), plus the static
+        # analysis of the whole umbrella: xref, then Dialyzer twice (src with
+        # every warning, opaque types included, and the suites with the test
+        # profile's settings). Then every core PropEr law, including the
+        # differential laws against the C units' traces, and the cross-node
+        # fence law under Common Test.
+        core-erlang = umbrellaCheck {
           name = "chrysopolis-core-erlang";
-          src = pkgs.lib.fileset.toSource {
-            root = ../apps/chryso_core;
-            fileset = pkgs.lib.fileset.unions [
-              ../apps/chryso_core/src
-              ../apps/chryso_core/test
-            ];
-          };
-          nativeBuildInputs = [ pkgs.beamPackages.erlang ];
-          dontConfigure = true;
-          dontInstall = true;
-          buildPhase = ''
-            runHook preBuild
-            export HOME=$TMPDIR
-            export ERL_LIBS=${chrysoCoreDeps.proper}/lib/erlang/lib:${chrysoCoreDeps.snabbkaffe}/lib/erlang/lib
-            export CHRYSO_ROOT_TRACES=${config.packages.root-traces}
-            mkdir ebin
-            erlc -o ebin +debug_info +warnings_as_errors +warn_missing_spec +warn_missing_doc src/*.erl
-            erlc -o ebin +debug_info +warnings_as_errors -pa ebin test/lifecycle_world.erl test/prop_*.erl
-            # Status 2 means warnings inside OTP's own apps; the PLT is still built.
-            dialyzer --build_plt --apps erts kernel stdlib --output_plt core.plt >/dev/null || [ $? -eq 2 ]
-            dialyzer --plt core.plt -Wunmatched_returns -Werror_handling ebin/chryso_root*.beam ebin/chryso_frame.beam \
-              ebin/chryso_observe.beam ebin/chryso_condition.beam ebin/chryso_plan.beam ebin/chryso_lifecycle.beam
-            erl -noshell -pa ebin -eval '
-              xref:start(s), xref:set_default(s, [{warnings, false}]),
-              ok = xref:set_library_path(s, code:get_path()),
-              {ok, _} = xref:add_directory(s, "ebin"),
-              Bad = [{A, R} || A <- [undefined_function_calls, locals_not_used, deprecated_function_calls],
-                               {ok, R} <- [xref:analyze(s, A)], R =/= []],
-              case Bad of [] -> ok; _ -> io:format("xref: ~p~n", [Bad]), halt(1) end,
-              Mods = [prop_root_policy, prop_root_spec, prop_root_bucket,
-                      prop_root_command, prop_root, prop_root_traces, prop_frame,
-                      prop_observe, prop_condition, prop_plan, prop_lifecycle],
-              Failed = [{M, R} || M <- Mods, R <- [proper:module(M, [{numtests, 300}])], R =/= []],
-              io:format("~nproperty failures: ~p~n", [Failed]),
-              halt(case Failed of [] -> 0; _ -> 1 end).'
-            # The cross-node fence law: a peer node hosts the simulated Root.
-            # Distribution stays on loopback; EPMD starts with the node.
-            erlc -o ebin +debug_info +warnings_as_errors -DTEST -pa ebin \
-              test/chryso_sim_root.erl test/chryso_core_cluster_SUITE.erl
-            mkdir ct_logs
-            ct_run -noshell -name ct@127.0.0.1 -setcookie chryso_core_ct -pa ebin \
-              -dir test -suite chryso_core_cluster_SUITE -logdir ct_logs > ct.out 2>&1 || true
-            grep -q "TEST COMPLETE, 1 ok, 0 failed" ct.out || { cat ct.out; exit 1; }
+          script = ''
+            rebar3 do compile, xref, dialyzer
+            rebar3 as test dialyzer
+            rebar3 as test proper --dir chryso_core/test -n 300
+            # The cluster suite needs distribution on loopback, and rebar3 ct
+            # does not start EPMD.
+            epmd -daemon
+            rebar3 as test ct --dir chryso_core/test --suite chryso_core_cluster_SUITE \
+              --name ct@127.0.0.1 --setcookie chryso_core_ct
             epmd -kill >/dev/null 2>&1 || true
-            touch $out
-            runHook postBuild
           '';
         };
 
-        # apps/chryso_orchestrator on the host: warnings, specs and docs as
-        # errors, Dialyzer and xref, then EUnit and the PropEr suites against
-        # a fake device that wraps chryso_root. Supervisor reports from the
-        # suites' deliberate kills are filtered out.
-        orchestrator-erlang = pkgs.stdenvNoCC.mkDerivation {
+        # apps/chryso_orchestrator on the host: EUnit and the PropEr suites
+        # against a fake device that wraps chryso_root. Its static analysis
+        # runs with the whole umbrella's in core-erlang.
+        orchestrator-erlang = umbrellaCheck {
           name = "chrysopolis-orchestrator-erlang";
-          src = pkgs.lib.fileset.toSource {
-            root = ../apps;
-            fileset = pkgs.lib.fileset.unions [
-              ../apps/chryso_core/src
-              ../apps/chryso_core/test/lifecycle_world.erl
-              ../apps/chryso_core/test/prop_observe.erl
-              ../apps/chryso_orchestrator/src
-              ../apps/chryso_orchestrator/test
-            ];
-          };
-          nativeBuildInputs = [ pkgs.beamPackages.erlang ];
-          dontConfigure = true;
-          dontInstall = true;
-          buildPhase = ''
-            runHook preBuild
-            export HOME=$TMPDIR
-            export ERL_LIBS=${chrysoCoreDeps.proper}/lib/erlang/lib
-            abi=${config.packages.abi-modules}
-            mkdir ebin
-            # The codec again with debug_info, for Dialyzer. The disk's copy has none.
-            erlc -o ebin +debug_info -I $abi/include ${config.packages.orchestrator-abi}/erlang/src/*.erl
-            erlc -o ebin +debug_info chryso_core/src/*.erl
-            erlc -o ebin +debug_info +warnings_as_errors +warn_missing_spec +warn_missing_doc \
-              -I $abi/include -pa ebin chryso_orchestrator/src/*.erl
-            erlc -o ebin +debug_info -pa ebin chryso_core/test/lifecycle_world.erl chryso_core/test/prop_observe.erl
-            erlc -o ebin +debug_info +warnings_as_errors -I $abi/include -pa ebin chryso_orchestrator/test/*.erl
-            dialyzer --build_plt --apps erts kernel stdlib --output_plt orch.plt >/dev/null || [ $? -eq 2 ]
-            dialyzer --plt orch.plt -Wunmatched_returns -Werror_handling \
-              ebin/chryso_lifecycle.beam ebin/chryso_observe.beam ebin/chryso_condition.beam \
-              ebin/chryso_plan.beam ebin/chryso_abi_codec.beam \
-              $(for m in chryso_orchestrator/src/*.erl; do echo ebin/$(basename $m .erl).beam; done)
-            erl -noshell -pa ebin -eval '
-              ok = logger:add_primary_filter(no_sasl, {fun logger_filters:domain/2, {stop, sub, [otp, sasl]}}),
-              xref:start(s), xref:set_default(s, [{warnings, false}]),
-              ok = xref:set_library_path(s, code:get_path()),
-              {ok, _} = xref:add_directory(s, "ebin"),
-              Bad = [{A, R} || A <- [undefined_function_calls, locals_not_used, deprecated_function_calls],
-                               {ok, R} <- [xref:analyze(s, A)], R =/= []],
-              case Bad of [] -> ok; _ -> io:format("xref: ~p~n", [Bad]), halt(1) end,
-              ok = eunit:test([chryso_orchestrator_tests], [verbose]),
-              Mods = [prop_root_page, prop_decisions, prop_orchestrator, prop_config],
-              Failed = [{M, R} || M <- Mods, R <- [proper:module(M, [{numtests, 200}])], R =/= []],
-              io:format("~nproperty failures: ~p~n", [Failed]),
-              halt(case Failed of [] -> 0; _ -> 1 end).'
-            touch $out
-            runHook postBuild
+          script = ''
+            rebar3 eunit --dir chryso_orchestrator/test
+            rebar3 as test proper --dir chryso_orchestrator/test -n 200
           '';
         };
 
@@ -636,8 +571,9 @@
         # independent parse (nix/check-capacity-manifest.py over the
         # phase-zero parser). Also: a second generation from another directory,
         # time zone, locale and umask is byte-identical, each test profile is
-        # production plus exactly its affordances, the board is the SDK's
-        # memory and the testbed's QEMU covers it with one CPU, and each
+        # production plus exactly its affordances, pool is production plus
+        # exactly the 16 slots with base plus reserved unchanged, the board is
+        # the SDK's memory and the testbed's QEMU covers it with one CPU, and each
         # rejection fires for its own reason after a passing control.
         check-capacity-manifest =
           let
@@ -646,6 +582,7 @@
               restart = config.packages.sdf-restart;
               fallback = config.packages.sdf-fallback;
               nomap = config.packages.sdf-nomap;
+              pool = config.packages.sdf-pool;
             };
             genSdf = tool: out: profile: ''
               ${tool}/bin/gen-sdf \
@@ -699,6 +636,8 @@
                   "nomap"
                 ]
             )}
+            # pool is production plus the slots, each costing its reserved tier.
+            ${oracle} pool-delta ${config.packages.sdf} ${config.packages.sdf-pool} 16
             ${oracle} ram ${../tools/testbed/src/chryso_testbed/machine.py} ${config.packages.sdf} ${platformGen}
 
             # The oracle can fail: one page more in a copy of the manifest,
@@ -717,6 +656,12 @@
               "${oracle} oracle drift ${chryso.microkitVersion} ${pkgs.lib.fileContents ../tools/sdf/VERSION}"
             }
             ${mustFail 1 "added PDs" "${oracle} delta ${config.packages.sdf} ${config.packages.sdf} restart"}
+            ${mustFail 1 "pool added PDs"
+              "${oracle} pool-delta ${config.packages.sdf} ${config.packages.sdf} 16"
+            }
+            ${mustFail 1 "pool added PDs"
+              "${oracle} pool-delta ${config.packages.sdf} ${config.packages.sdf-pool} 15"
+            }
             sed 's/size=2G/size=1G/' ${../tools/testbed/src/chryso_testbed/machine.py} > machine.py
             ${mustFail 1 "does not cover" "${oracle} ram machine.py ${config.packages.sdf} ${platformGen}"}
             sed 's/"-m", "size=2G",/"-m", "size=2G", "-smp", "2",/' \
@@ -777,6 +722,67 @@
               exit 1
             fi
           done
+          touch $out
+        '';
+
+        # The worker negative controls stay out of every shipped worker.elf:
+        # each flavour's marker is in its own worker and in no other build's.
+        pool-nc-absent = pkgs.runCommand "chrysopolis-pool-nc-absent" { } ''
+          nm=${chryso.llvm.libllvm}/bin/llvm-nm
+          markers='chryso_worker_skip_slot_check|chryso_worker_defect_stall_echo|chryso_worker_defect_idle_silent'
+          for pair in \
+            ${config.packages.beam-zig-pool-nc}:chryso_worker_skip_slot_check \
+            ${config.packages.beam-zig-worker-stall_echo}:chryso_worker_defect_stall_echo \
+            ${config.packages.beam-zig-worker-idle_silent}:chryso_worker_defect_idle_silent; do
+            got=$($nm "''${pair%%:*}/bin/worker.elf" | grep -Eo " ($markers)$" | tr -d ' ' | sort | tr '\n' ' ')
+            if [ "$got" != "''${pair##*:} " ]; then
+              echo "pool-nc-absent: ''${pair%%:*} carries '$got', wanted ''${pair##*:}" >&2
+              exit 1
+            fi
+          done
+          for elf in ${config.packages.beam-zig}/bin/worker.elf ${config.packages.beam-zig-trace}/bin/worker.elf \
+            ${config.packages.beam-zig-arena-bump}/bin/worker.elf; do
+            if $nm "$elf" | grep -E " ($markers)$" >/dev/null; then
+              echo "pool-nc-absent: $elf carries a negative control's marker" >&2
+              exit 1
+            fi
+          done
+          touch $out
+        '';
+
+        # The pool gate's rules over their whole domain on the real files:
+        # every slot, page, mapper and allowlisted symbol (nix/test-pool-gate.py).
+        pool-gate-laws =
+          pkgs.runCommand "chrysopolis-pool-gate-laws" { nativeBuildInputs = [ pkgs.python3 ]; }
+            ''
+              python3 ${../nix/test-pool-gate.py} ${../nix/check-image.py} \
+                ${config.packages.pool-image}/capdl.json ${config.packages.pool-image}/capacity.json \
+                ${../interfaces/generated/system-abi.json} ${chryso.boardDir} \
+                ${config.packages.beam-zig}/bin/worker.elf
+              touch $out
+            '';
+
+        # The negative control proves the smoke only if it differs from
+        # pool-image in the one way intended: the same SDF, capacity manifest
+        # and patched sections, and a worker.elf whose symbols differ by the
+        # control's marker alone.
+        pool-nc-equivalence = pkgs.runCommand "chrysopolis-pool-nc-equivalence" { } ''
+          set -euo pipefail
+          real=${config.packages.pool-image}
+          control=${config.packages.pool-image-nc}
+          for file in system.sdf capacity.json image.json; do
+            cmp -s "$real/$file" "$control/$file" ||
+              { echo "pool-nc-equivalence: $file differs between pool-image and pool-image-nc" >&2; exit 1; }
+          done
+          nm=${chryso.llvm.libllvm}/bin/llvm-nm
+          $nm -j ${config.packages.beam-zig}/bin/worker.elf | sort > real.sym
+          $nm -j ${config.packages.beam-zig-pool-nc}/bin/worker.elf | sort > control.sym
+          extra=$(comm -13 real.sym control.sym)
+          missing=$(comm -23 real.sym control.sym)
+          if [ "$extra" != chryso_worker_skip_slot_check ] || [ -n "$missing" ]; then
+            echo "pool-nc-equivalence: worker symbols differ by '$extra' added and '$missing' missing" >&2
+            exit 1
+          fi
           touch $out
         '';
 
@@ -859,6 +865,9 @@
                 fallback/fail-peer-ppc) expected='fallback_peer holds 2 signaling caps' ;;
                 fallback/fail-timer-inject-on-beam) expected='beam_server still holds the timer fault channel' ;;
                 nomap/fail-nomap-control-map) expected='nomap SDF still declares or maps a control page' ;;
+                pool/fail-pool-tcb-missing) expected="cnode_root slot [0-9]+ holds 'nothing', not tcb_worker3" ;;
+                pool/fail-pool-wrong-id) expected='worker3 has id 40 in the SDF, 9 in the ABI' ;;
+                pool/fail-pool-identity-rw) expected="worker0 maps worker0_identity with perms 'rw'" ;;
                 *) echo "restart-topology-negative: unexpected fixture $mode/$case_dir" >&2; exit 1 ;;
               esac
               if ! grep -Eq "$expected" "$TMPDIR/err"; then
@@ -872,6 +881,7 @@
           negative production ${config.packages.default}/report.txt ${config.packages.sdf}/system.sdf
           negative fallback ${config.packages.fallback-image}/report.txt ${config.packages.sdf-fallback}/system.sdf
           negative nomap ${config.packages.fallback-nomap-image}/report.txt ${config.packages.sdf-nomap}/system.sdf
+          negative pool ${config.packages.pool-image}/report.txt ${config.packages.sdf-pool}/system.sdf
           touch $out
         '';
 

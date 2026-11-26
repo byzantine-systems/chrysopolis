@@ -53,7 +53,13 @@ def serve(conn: socket.socket) -> None:
             except json.JSONDecodeError:
                 break
             pending = pending.lstrip()[end:]
-            send(conn, {"return": {}, **({"id": request["id"]} if "id" in request else {})})
+            # A running guest's answer to the one query a scenario reads back.
+            reply: dict[str, object] = (
+                {"status": "running", "running": True, "singlestep": False}
+                if request.get("execute") == "query-status"
+                else {}
+            )
+            send(conn, {"return": reply, **({"id": request["id"]} if "id" in request else {})})
 
 
 def read_line(stream: BinaryIO) -> bytes:

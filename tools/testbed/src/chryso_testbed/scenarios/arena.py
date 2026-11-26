@@ -8,8 +8,8 @@ quiet host, and none is in a gated group.
   read zero (the probe's own control). Since the arena zeroes every hand-out,
   a dirty warm read or a reuse that is missing or dirty fails it.
 - `arena-churn-measure` runs every workload in every arm and writes one JSONL
-  line per chunk. It fails on an instrument bug (a broken conservation law A1,
-  or consumption falling in one incarnation, M1) and on a deadline that is
+  line per chunk. It fails on an instrument bug (a broken conservation law,
+  or consumption falling in one incarnation) and on a deadline that is
   not exhaustion. An exhausted arena is a measurement, recorded with the
   workload it happened in.
 - `arena-exhaust-smoke` checks the out-of-memory properties: the BEAM faults
@@ -20,7 +20,7 @@ quiet host, and none is in a gated group.
 - `arena-churn-smoke` runs `binary_sbc` on the sbc arm, the workload that
   exhausted the bump arena in its second chunk, for every chunk while eight
   held binaries are checked after each. It fails on exhaustion, a changed held
-  binary, a broken A1', or a relocated MAP_FIXED.
+  binary, a broken conservation law, or a relocated MAP_FIXED.
 - `arena-churn-negative` runs the same on `arena-bump-image`, whose arena never
   reuses a page, and passes only when that exhausts before the last chunk.
 
@@ -183,9 +183,9 @@ async def measure_arm(ctx: Context, arm: str, image: str) -> ArmResult:
                 samples.append(arena.sample(arm, dict(record.fields)))
             arena.append_jsonl(out, samples, image=store, iteration=iteration())
             if not all(s.conserved for s in samples):
-                raise m.console.fail(f"{arm}/{workload}: conservation (A1) broken: {samples}")
+                raise m.console.fail(f"{arm}/{workload}: the conservation law broke: {samples}")
             if not arena.monotone(samples):
-                raise m.console.fail(f"{arm}/{workload}: consumption fell (M1): {samples}")
+                raise m.console.fail(f"{arm}/{workload}: consumption fell: {samples}")
             by_workload[workload] = samples
             if exhausted_in is not None:
                 break
@@ -312,7 +312,7 @@ async def arena_churn_smoke(ctx: Context) -> None:
     if any(h != "ok" for h in run.held):
         raise AssertionError(f"a held binary changed during churn: {run.held}")
     if not all(s.conserved for s in run.samples):
-        raise AssertionError(f"conservation (A1') broken: {run.samples}")
+        raise AssertionError(f"the conservation law broke: {run.samples}")
     if any(s.fixed_reloc != 0 for s in run.samples):
         raise AssertionError(f"MAP_FIXED answered elsewhere: {run.samples[-1]}")
     last = run.samples[-1]

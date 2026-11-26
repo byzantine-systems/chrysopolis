@@ -86,6 +86,14 @@ prop_total_right_size() ->
 %% Reserved spans of each valid page, as {Offset, Length}.
 reserved_spans(ctl_command) ->
     [{?CHRYSO_CTL_COMMAND_RESERVED0_OFFSET, 4}, {?CHRYSO_CTL_COMMAND_RESERVED_OFFSET, 16}];
+reserved_spans(pool_command) ->
+    [
+        {?CHRYSO_POOL_COMMAND_RESERVED0_OFFSET, 2},
+        {?CHRYSO_POOL_COMMAND_RESERVED1_OFFSET, 40},
+        {?CHRYSO_POOL_COMMAND_BODY_OFFSET, 256}
+    ];
+reserved_spans(pool_reply) ->
+    [{?CHRYSO_POOL_REPLY_RESERVED0_OFFSET, 2}, {?CHRYSO_POOL_REPLY_RESERVED_OFFSET, 24}];
 reserved_spans(worker_status) ->
     [
         {?CHRYSO_WORKER_STATUS_HEADER_RESERVED0_OFFSET, 4},
@@ -108,7 +116,9 @@ prop_reserved_byte() ->
     ?FORALL(
         {Checker, Pick, Byte},
         {
-            oneof([ctl_command, worker_status, root_status_page, spec_bank]),
+            oneof([
+                ctl_command, pool_command, pool_reply, worker_status, root_status_page, spec_bank
+            ]),
             non_neg_integer(),
             range(1, 255)
         },

@@ -6,6 +6,7 @@
 
 #include <chrysopolis/beam_memory.h>
 #include <chrysopolis/orchestrator_abi.h>
+#include <chrysopolis/pool_control.h>
 #include <chrysopolis/root_control.h>
 #include <chrysopolis/system_abi.h>
 #include <chrysopolis/worker_identity.h>
@@ -16,6 +17,7 @@
  * must be a no-op behind its guard. */
 #define ABI_HEADER_MEMORY <chrysopolis/beam_memory.h>
 #define ABI_HEADER_ORCHESTRATOR <chrysopolis/orchestrator_abi.h>
+#define ABI_HEADER_POOL <chrysopolis/pool_control.h>
 #define ABI_HEADER_ROOT_CONTROL <chrysopolis/root_control.h>
 #define ABI_HEADER_SYSTEM <chrysopolis/system_abi.h>
 #define ABI_HEADER_IDENTITY <chrysopolis/worker_identity.h>
@@ -23,6 +25,7 @@
 #define ABI_HEADER_STATUS <chrysopolis/worker_status.h>
 #include ABI_HEADER_MEMORY
 #include ABI_HEADER_ORCHESTRATOR
+#include ABI_HEADER_POOL
 #include ABI_HEADER_ROOT_CONTROL
 #include ABI_HEADER_SYSTEM
 #include ABI_HEADER_IDENTITY
@@ -44,6 +47,16 @@ static_assert(offsetof(chryso_arena_status, map_start) == 160);
 static_assert(offsetof(chryso_arena_status, map_top) == 168);
 static_assert(offsetof(chryso_arena_status, zeroed_pages) == 200);
 static_assert(offsetof(chryso_arena_status, reserved) == 208);
+static_assert(sizeof(chryso_pool_command) == 320);
+static_assert(offsetof(chryso_pool_command, slot) == 12);
+static_assert(offsetof(chryso_pool_command, generation) == 16);
+static_assert(offsetof(chryso_pool_command, reserved1) == 24);
+static_assert(offsetof(chryso_pool_command, body) == 64);
+static_assert(sizeof(chryso_pool_reply) == 64);
+static_assert(offsetof(chryso_pool_reply, generation) == 16);
+static_assert(offsetof(chryso_pool_reply, round) == 24);
+static_assert(offsetof(chryso_pool_reply, ticks) == 32);
+static_assert(offsetof(chryso_pool_reply, reserved) == 40);
 static_assert(sizeof(chryso_erts_arg) == 16);
 static_assert(sizeof(chryso_erts_args) == 128);
 static_assert(offsetof(chryso_erts_args, entries) == 16);

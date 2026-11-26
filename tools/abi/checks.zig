@@ -321,6 +321,24 @@ fn ctlRules(comptime T: type, comptime magic: u64, comptime kind: []const u8, co
 const ctl_command_rules = ctlRules(abi.CtlCommand, abi.magic.command, "opcode", "PpOpcode");
 const ctl_reply_rules = ctlRules(abi.CtlReply, abi.magic.reply, "result", "CtlResult");
 
+const pool_command_rules = [_]Rule{
+    rule(.magic, .whole, .{ .magic = .{ .int = int(abi.PoolCommand, "magic"), .value = abi.magic.pool_command } }),
+    rule(.version, .whole, .{ .version = .{ .int = int(abi.PoolCommand, "version"), .value = abi.abi_version } }),
+    rule(.reserved, .whole, .{ .zero = span(abi.PoolCommand, "reserved0") }),
+    rule(.reserved, .whole, .{ .zero = span(abi.PoolCommand, "reserved1") }),
+    // Only BUMP_ROUND exists, and it carries no body.
+    rule(.reserved, .whole, .{ .zero = span(abi.PoolCommand, "body") }),
+    rule(.unknown_kind, .whole, .{ .member = .{ .int = int(abi.PoolCommand, "op"), .enumeration = "PoolOp", .reject_zero = true } }),
+};
+
+const pool_reply_rules = [_]Rule{
+    rule(.magic, .whole, .{ .magic = .{ .int = int(abi.PoolReply, "magic"), .value = abi.magic.pool_reply } }),
+    rule(.version, .whole, .{ .version = .{ .int = int(abi.PoolReply, "version"), .value = abi.abi_version } }),
+    rule(.reserved, .whole, .{ .zero = span(abi.PoolReply, "reserved0") }),
+    rule(.reserved, .whole, .{ .zero = span(abi.PoolReply, "reserved") }),
+    rule(.unknown_kind, .whole, .{ .member = .{ .int = int(abi.PoolReply, "result"), .enumeration = "PoolResult", .reject_zero = true } }),
+};
+
 const arena_status_rules = [_]Rule{
     rule(.magic, .whole, .{ .magic = .{ .int = int(abi.ArenaStatus, "magic"), .value = abi.magic.arena } }),
     rule(.version, .whole, .{ .version = .{ .int = int(abi.ArenaStatus, "version"), .value = abi.abi_version } }),
@@ -345,10 +363,14 @@ const worker_identity_rules = [_]Rule{
     rule(.magic, .whole, .{ .magic = .{ .int = int(Identity, "header.magic"), .value = abi.magic.worker_identity } }),
     rule(.version, .whole, .{ .version = .{ .int = int(Identity, "header.abi_version"), .value = abi.abi_version } }),
     rule(.torn, .whole, .{ .nonzero = int(Identity, "header.generation") }),
-    rule(.reserved, .whole, .{ .zero = span(Identity, "header.reserved0") }),
+    rule(.checksum, .whole, .{ .crc32 = .{
+        .span = .{ .offset = 0, .len = abi.identity_body_size },
+        .crc = int(Identity, "header.crc32"),
+        .zeroed = &.{},
+    } }),
     rule(.reserved, .whole, .{ .zero = span(Identity, "header.reserved") }),
     rule(.reserved, .whole, .{ .zero = span(Identity, "reserved_tail") }),
-    rule(.unknown_kind, .whole, .{ .member = .{ .int = int(Identity, "header.desired_phase"), .enumeration = "SlotPhase", .reject_zero = true } }),
+    rule(.unknown_kind, .whole, .{ .member = .{ .int = int(Identity, "header.desired"), .enumeration = "SlotDesired", .reject_zero = true } }),
 };
 
 const WorkerStatus = abi.WorkerStatus;
@@ -357,9 +379,12 @@ const worker_status_rules = [_]Rule{
     rule(.version, .whole, .{ .version = .{ .int = int(WorkerStatus, "header.abi_version"), .value = abi.abi_version } }),
     rule(.torn, .whole, .{ .seqlock = int(WorkerStatus, "header.status_seq") }),
     rule(.reserved, .whole, .{ .zero = span(WorkerStatus, "header.reserved0") }),
+    rule(.reserved, .whole, .{ .zero = span(WorkerStatus, "header.reserved1") }),
     rule(.reserved, .whole, .{ .zero = span(WorkerStatus, "reserved_tail") }),
-    rule(.unknown_kind, .whole, .{ .member = .{ .int = int(WorkerStatus, "header.phase"), .enumeration = "SlotPhase", .reject_zero = false } }),
+    rule(.unknown_kind, .whole, .{ .member = .{ .int = int(WorkerStatus, "header.phase"), .enumeration = "WorkerPhase", .reject_zero = true } }),
     rule(.unknown_kind, .whole, .{ .member = .{ .int = int(WorkerStatus, "header.health"), .enumeration = "WorkerHealth", .reject_zero = false } }),
+    rule(.unknown_kind, .whole, .{ .member = .{ .int = int(WorkerStatus, "header.fail_reason"), .enumeration = "WorkerFailReason", .reject_zero = false } }),
+    rule(.range, .whole, .{ .only_for_kind = .{ .int = int(WorkerStatus, "header.fail_reason"), .kind = int(WorkerStatus, "header.phase"), .value = @intFromEnum(abi.WorkerPhase.failed) } }),
 };
 
 fn journalRules(comptime magic: u64, comptime completion: bool) [15]Rule {
@@ -384,10 +409,11 @@ fn journalRules(comptime magic: u64, comptime completion: bool) [15]Rule {
         rule(.reserved, journal_entries, .{ .payload_tail = .{ .length = int(Entry, "payload_length"), .payload = span(Entry, "payload") } }),
     };
     const kinds = if (completion) [_]Rule{
-        rule(.unknown_kind, journal_entries, .{ .member = .{ .int = int(Entry, "kind"), .enumeration = "CompletionKind", .reject_zero = false } }),
+        // No kind has the value 0, so a live entry without one is refused.
+        rule(.unknown_kind, journal_entries, .{ .member = .{ .int = int(Entry, "kind"), .enumeration = "CompletionKind", .reject_zero = true } }),
         rule(.unknown_kind, journal_entries, .{ .member = .{ .int = int(Entry, "status"), .enumeration = "CompletionStatus", .reject_zero = false } }),
     } else [_]Rule{
-        rule(.unknown_kind, journal_entries, .{ .member = .{ .int = int(Entry, "kind"), .enumeration = "RequestKind", .reject_zero = false } }),
+        rule(.unknown_kind, journal_entries, .{ .member = .{ .int = int(Entry, "kind"), .enumeration = "RequestKind", .reject_zero = true } }),
     };
     const ranges = [_]Rule{
         rule(.range, .whole, .{ .equal = .{ .int = int(Journal, "header.capacity"), .value = abi.journal_capacity } }),
@@ -412,6 +438,8 @@ pub const checkers = [_]Checker{
     .{ .name = "completion_journal", .record = "JournalPage", .size = @sizeOf(Journal), .rules = &completion_journal_rules },
     .{ .name = "arena_status", .record = "ArenaStatus", .size = @sizeOf(abi.ArenaStatus), .rules = &arena_status_rules },
     .{ .name = "erts_args", .record = "ErtsArgs", .size = @sizeOf(abi.ErtsArgs), .rules = &erts_args_rules },
+    .{ .name = "pool_command", .record = "PoolCommand", .size = @sizeOf(abi.PoolCommand), .rules = &pool_command_rules },
+    .{ .name = "pool_reply", .record = "PoolReply", .size = @sizeOf(abi.PoolReply), .rules = &pool_reply_rules },
 };
 
 pub fn findChecker(list: []const Checker, name: []const u8) ?Checker {
@@ -614,9 +642,10 @@ pub fn validateCoverage(list: []const Checker, description: model.Description, d
         }
     }
     for (abi.atomic_fields) |atomic| {
-        // Acks, the bank index and the journal head are counters, not seqlocks.
-        if (std.mem.endsWith(u8, atomic.field, "_ack") or std.mem.eql(u8, atomic.field, "active_bank") or
-            std.mem.eql(u8, atomic.field, "published_seq")) continue;
+        // Acks, the liveness round, the bank index and the journal head are
+        // counters, not seqlocks.
+        if (std.mem.endsWith(u8, atomic.field, "_ack") or std.mem.eql(u8, atomic.field, "round") or
+            std.mem.eql(u8, atomic.field, "active_bank") or std.mem.eql(u8, atomic.field, "published_seq")) continue;
         var found = false;
         for (list) |checker| {
             for (checker.rules) |item| {
@@ -781,7 +810,7 @@ test "check tables are valid and cover every reserved span" {
     var diagnostic: abi.Diagnostic = .{};
     try validate(&diagnostic);
     try std.testing.expectEqualStrings("", diagnostic.path);
-    try std.testing.expectEqual(@as(usize, 11), checkers.len);
+    try std.testing.expectEqual(@as(usize, 13), checkers.len);
     try std.testing.expectEqual(@as(usize, 5048), status_events.window.base);
     try std.testing.expectEqual(@as(usize, 64), spec_bank.selected.base);
     try std.testing.expectEqual(@as(usize, 2016), spec_bank.selected.stride);

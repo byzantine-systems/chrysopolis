@@ -13,7 +13,7 @@
  * - encode: every reached state encodes, over a poisoned buffer, to a record
  *   its generated checker accepts, with zero reserved bytes, every counter
  *   copied, and last_refused_call none exactly while nothing was refused;
- * - A1 conservation: under a bump allocator map_start - map_low equals
+ * - conservation: under a bump allocator map_start - map_low equals
  *   mapped_pages * page, and a reusing allocator breaks it.
  *
  * Planted defects (each run on a copy of the tree):
@@ -151,7 +151,7 @@ static void test_refusal_rows(void) {
   CHECK_EQ_U64(s.seq, 4);
 }
 
-/* B1: an ENOMEM refusal stays recorded after a later refusal of another
+/* An ENOMEM refusal stays recorded after a later refusal of another
  * kind, so the BEAM's exit is still classified oom. */
 static void test_enomem_sticky(void) {
   runtime_mem_stats s = {};
@@ -346,7 +346,7 @@ static bool encodes_faithfully(const runtime_mem_stats *s) {
          out.last_refused_len == (any ? s->last_refused_len : 0);
 }
 
-/* A1: a bump allocator lowers the top by exactly each mapping's pages, so
+/* A bump allocator lowers the top by exactly each mapping's pages, so
  * map_start - map_low == mapped_pages * page, whatever the lengths, the
  * initial gap left by libc_init, or MAP_FIXED requests it relocates. */
 static uint64_t bump_trace(prop_rng *rng, runtime_mem_stats *s, bool reuse) {
@@ -387,7 +387,8 @@ static void test_conservation(void) {
     (void)bump_trace(&rng, &s, false);
     CHECK_EQ_U64(s.map_start - s.map_low, s.mapped_pages * page);
   }
-  /* A recycler breaks the equality, which is how A1 tells bump from reuse. */
+  /* A recycler breaks the equality, which is how the bump law tells bump
+   * from reuse. */
   size_t broken = 0;
   for (size_t r = 0; r < rounds; r++) {
     runtime_mem_stats s = {};

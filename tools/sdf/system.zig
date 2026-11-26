@@ -31,6 +31,7 @@ const dtb = mod.dtb;
 const cap = @import("capacity.zig");
 const profiles = @import("profiles.zig");
 const base = @import("topology/base.zig");
+const pool = @import("topology/pool.zig");
 const extract = @import("topology/extract.zig");
 
 fn rangesOverlap(a_start: u64, a_size: u64, b_start: u64, b_size: u64) !bool {
@@ -46,6 +47,7 @@ const classes = [_]profiles.WorkerClass{
 
 const abi_shape: profiles.Abi = .{
     .classes = &classes,
+    .pool_utilisation_max_percent = abi.pool_utilisation_max_percent,
     .slot_pages_bytes = abi.pool_region_sizes[0] + abi.pool_region_sizes[1] + abi.pool_region_sizes[2] + abi.pool_region_sizes[3],
     .pool_child_base = abi.pool_child_base,
     .pool_slots = abi.pool_slots,
@@ -115,7 +117,8 @@ pub fn main() !void {
     // The one page from the base covers every encodable exit code (the code
     // is masked to a byte).
     const pd_count = sdf.pds.items.len + root.child_pds.items.len;
-    const expected_pd_count = abi.non_crasher_pd_count + @as(usize, @intFromBool(spec.crasher)) + @as(usize, @intFromBool(spec.fallback_peer));
+    const expected_pd_count = abi.non_crasher_pd_count + @as(usize, @intFromBool(spec.crasher)) +
+        @as(usize, @intFromBool(spec.fallback_peer)) + @as(usize, if (spec.pool) abi.pool_slots else 0);
     if (pd_count != expected_pd_count) {
         std.debug.print("SDF has {d} PDs, expected {d}\n", .{ pd_count, expected_pd_count });
         return error.UnexpectedProtectionDomainCount;
@@ -160,6 +163,15 @@ pub fn main() !void {
                 return error.ReservedBeamWindowMapped;
             }
         }
+        // A slot's page is the intended occupant of its window, at exactly the
+        // ABI address and nowhere else.
+        if (try pool.beamVaddrOf(map.mr.name)) |expected| {
+            if (lo != expected) {
+                std.debug.print("slot map '{s}' sits at 0x{x}, expected 0x{x}\n", .{ map.mr.name, lo, expected });
+                return error.SlotWindowMismatch;
+            }
+            continue;
+        }
         for (0..abi.pool_slots) |slot| {
             const offset = try std.math.mul(u64, @intCast(slot), abi.pool_beam_window_stride);
             for (abi.pool_beam_base_vaddrs, abi.pool_region_sizes) |window_base, size| {
@@ -187,15 +199,17 @@ pub fn main() !void {
     }
 
     const topology = try extract.extract(allocator, &sdf);
-    const tiers = try profiles.tiers(abi_shape, profiles.policy);
-    const reservations = profiles.reservations(abi_shape);
+    const tiers = try profiles.tiersFor(spec, abi_shape, profiles.policy);
+    const reservations = profiles.reservations(abi_shape, spec);
+    const group = profiles.cpuGroup(spec, abi_shape);
     const input: cap.Input = .{
         .root = root.name,
         .board = profiles.board,
         .policy = profiles.policy,
         .cpus = spec.cpus,
-        .tiers = &tiers,
+        .tiers = tiers.slice(),
         .reservations = &reservations,
+        .cpu_groups = if (group) |*g| g[0..1] else &.{},
     };
     var diagnostic: cap.Diagnostic = .{};
     const manifest = cap.check(topology, input, &diagnostic) catch {
@@ -212,6 +226,7 @@ pub fn main() !void {
         .sdfgen = profiles.sdfgen_version,
         .affordances = profiles.affordancesOf(args.profile),
         .control_pages = spec.control_pages,
+        .pool_slots = if (spec.pool) abi.pool_slots else 0,
     }, &json.writer);
 
     var out = try std.fs.cwd().openDir(args.out, .{});

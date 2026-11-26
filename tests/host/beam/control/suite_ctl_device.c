@@ -6,17 +6,17 @@
  * Then the machine as a property: random command sequences against a model,
  * the header table as a Mealy machine plus these laws:
  *
- * - T1 every step's status and next phase are the table's
- * - T2 outside closed, a foreign fd gets busy on open and not_owner otherwise,
+ * - every step's status and next phase are the table's
+ * - outside closed, a foreign fd gets busy on open and not_owner otherwise,
  *   and changes nothing
- * - T3 a successful write returns the command's opcode and four arguments
- * - T4 a successful read returns the label and values of the reply that
+ * - a successful write returns the command's opcode and four arguments
+ * - a successful read returns the label and values of the reply that
  *   followed the reader's last write, so no reply crosses a close, a reopen or
  *   another fd
- * - T5 a refused step leaves the owner untouched, except an invalid reply
+ * - a refused step leaves the owner untouched, except an invalid reply
  *   frame, which returns the call to idle
- * - T6 a reply is read at most once: the read after it is no_reply
- * - T7 a zeroed owner is closed, the state a BEAM restart leaves
+ * - a reply is read at most once: the read after it is no_reply
+ * - a zeroed owner is closed, the state a BEAM restart leaves
  *
  * Inputs come from menus of the machine's boundary values (fds 0 and owner
  * plus or minus 256, sizes around one record, labels around the CtlResult
@@ -308,7 +308,7 @@ static void test_stat_decide(void) {
 
 /* ---- the machine as a property ---- */
 
-static_assert(runtime_ctl_closed == 0, "a zeroed owner is closed (T7)");
+static_assert(runtime_ctl_closed == 0, "a zeroed owner is closed");
 
 static constexpr size_t rounds = 1000;
 static constexpr size_t max_cmds = 64;
@@ -392,7 +392,7 @@ typedef struct {
   /* The reply waiting to be read, valid in reply_ready. */
   uint64_t label;
   uint64_t values[runtime_ctl_words];
-  /* The last successful step was a read (T6). */
+  /* The last successful step was a read, so the next read finds no reply. */
   bool just_read;
 } model;
 
@@ -590,7 +590,7 @@ static bool step(runtime_ctl_owner *o, model *m, const command *c, tally *t) {
     } else {
       want = runtime_ctl_ok;
       next = runtime_ctl_calling;
-      /* T3 */
+      /* A successful write hands out the command's opcode and arguments. */
       ok &= got != runtime_ctl_ok ||
             (call.opcode == record_in.opcode &&
              memcmp(call.args, record_in.args, sizeof call.args) == 0);
@@ -633,7 +633,7 @@ static bool step(runtime_ctl_owner *o, model *m, const command *c, tally *t) {
     } else {
       want = runtime_ctl_ok;
       next = runtime_ctl_idle;
-      /* T4 */
+      /* A successful read returns the reply that completed the call. */
       chryso_ctl_reply reply = {};
       memcpy(&reply, &buf.bytes[1], sizeof reply);
       ok &= got != runtime_ctl_ok ||
@@ -653,10 +653,11 @@ static bool step(runtime_ctl_owner *o, model *m, const command *c, tally *t) {
   case ev_count:
     break;
   }
-  /* T1, T2 */
+  /* Every step's status and next phase are the table's, a foreign fd
+   * included. */
   ok &= got == want && o->phase == next;
   ok &= next == runtime_ctl_closed || o->fd == m->owner;
-  /* T5: a refusal changes nothing, but an invalid frame ends the call. */
+  /* A refusal changes nothing, but an invalid frame ends the call. */
   if (want != runtime_ctl_ok && want != runtime_ctl_unavailable) {
     ok &= memcmp(o, &before, sizeof before) == 0;
   }

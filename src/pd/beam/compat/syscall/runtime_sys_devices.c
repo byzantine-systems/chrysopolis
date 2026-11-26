@@ -21,6 +21,7 @@
 #include "runtime_control_dev.h"
 #include "runtime_fd.h"
 #include "runtime_pd_restart.h"
+#include "runtime_pool_dev.h"
 #include "runtime_sys_mem.h"
 #include "runtime_syscall_handlers.h"
 #include "runtime_trace.h"
@@ -102,6 +103,11 @@ long runtime_sys_openat(va_list ap) {
   if (path != nullptr && runtime_control_dev_handles_path(path)) {
     va_end(copy);
     return runtime_control_dev_open(path, flags);
+  }
+
+  if (path != nullptr && runtime_pool_dev_handles_path(path)) {
+    va_end(copy);
+    return runtime_pool_dev_open(flags);
   }
 
   /* In a production image this is false for every path, which then falls

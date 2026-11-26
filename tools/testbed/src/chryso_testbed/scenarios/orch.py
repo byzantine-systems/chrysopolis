@@ -320,6 +320,30 @@ type Part = tuple[str, Program]
 ORCH_DRIVERS: tuple[Driver, ...] = ("serial", "timer", "blk", "eth")
 
 
+def replay_problem(part: str, fields: dict[str, str]) -> str | None:
+    """What is wrong with one part's `replay` record, or None. The log must
+    replay through the pure step, the audit must have checked every kept
+    entry against the controller's transition table and found each move
+    allowed, the root port must have been handed exactly the commands the
+    controller decided, and the drivers counted by their published `ready`
+    condition must match the conditions `status/0` serves."""
+    if fields.get("verdict") != "match":
+        return f"part {part}: the decision log did not replay: {fields}"
+    if fields.get("checked") is None or fields.get("checked") != fields.get("kept"):
+        return f"part {part}: the audit did not check every kept entry: {fields}"
+    if fields.get("table") != "ok":
+        return f"part {part}: a logged move is not in the transition table: {fields}"
+    if fields.get("sent") is None or fields.get("sent") != fields.get("decided"):
+        return f"part {part}: the shell sent commands it never decided: {fields}"
+    counts = [fields.get(k) for k in ("ready", "not_ready", "unknown")]
+    served = [fields.get(f"c_{k}") for k in ("ready", "not_ready", "unknown")]
+    if None in counts or counts != served:
+        return f"part {part}: the ready counts disagree with the served conditions: {fields}"
+    if sum(int(c) for c in counts if c is not None) != int(fields.get("total", "-1")):
+        return f"part {part}: the ready counts do not add up to the drivers: {fields}"
+    return None
+
+
 def orch_driver(budget: int) -> tuple[Part, ...]:
     """The smoke's program in named parts, for a Root that gives each driver
     `budget` restarts. `tests/test_smokes.py` folds it through the model."""
@@ -391,8 +415,8 @@ async def run_orch_driver(ctx: Context, m: Machine) -> dict[str, object]:
             (replay,) = probes.records(result, "replay")
             fields = dict(replay.fields)
             replays.append({"part": name, **fields})
-            if fields.get("verdict") != "match":
-                raise m.console.fail(f"part {name}: the decision log did not replay: {fields}")
+            if problem := replay_problem(name, fields):
+                raise m.console.fail(problem)
     events, _ = rootlog.read(
         await probes.run(m, f"chryso_ctl:events(finish, {ring.head}).", "CTL_EVENTS.FINISH")
     )
@@ -424,9 +448,10 @@ NEGATIVE_CONTROLS: tuple[tuple[str, str], ...] = (
     # `unasked`.
     ("nc-gone", r"got gone, allowed \['unasked'\]"),
     # Reach: part want's want of timer. Diverge: a second identical command.
-    # Propagate: Root answers already_done, so the counts stay right, and the
-    # entry is still in the decision ring when the part ends. Fire: replay.
-    ("nc-twice", r"part want: the decision log did not replay"),
+    # Propagate: Root answers already_done, so Root's counts stay right, and
+    # the log, written before the effects, replays. The root port counts two
+    # commands for one decided. Fire: the send accounting.
+    ("nc-twice", r"part want: the shell sent commands it never decided"),
 )
 
 
@@ -521,8 +546,8 @@ async def run_orch_restart(ctx: Context, m: Machine) -> dict[str, object]:
         (replay,) = probes.records(
             await probes.run(m, "chryso_orch:replay(r2).", "ORCH_REPLAY.R2"), "replay"
         )
-        if replay.get("verdict") != "match":
-            raise m.console.fail(f"the decision log did not replay: {dict(replay.fields)}")
+        if problem := replay_problem("after-halt", dict(replay.fields)):
+            raise m.console.fail(problem)
         pre = stat_fields(await probes.run(m, f"chryso_ctl:stat(s2, {timer}).", "CTL_STAT.S2"))
         model = await run((Halt(kind="halt"),))
         if (n := ctl_restarts(m, timer)) != 1:

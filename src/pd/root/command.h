@@ -14,7 +14,18 @@
  *   HELLO          read-only       repeatable    n/a      retry freely
  *   SYNC           read-only       repeatable    n/a      retry freely
  *   RESTART_CHILD  preconditioned  already_done  stale    already_done
- *   slot opcodes   refused until pool slots exist (B6)
+ *   START_SLOT     preconditioned  already_done  stale    already_done
+ *   STOP_CHILD     preconditioned  already_done  stale    already_done
+ *   RESUME_CHILD   refused
+ *   RECLAIM_SLOT   refused
+ *
+ * START_SLOT {slot, root_generation, seq, generation} runs a stopped slot
+ * as a new incarnation. generation must be newer than the slot's: a start at
+ * the same or an older one is stale, so one generation is never issued twice.
+ * STOP_CHILD {slot, root_generation, seq, generation} stops a running slot,
+ * and only the incarnation the caller observed: another generation is stale.
+ * Neither charges the slot's fault budget. A stale reply carries
+ * {root_generation, seq, the slot's generation, 0}.
  *
  * The fence is the published status seq: a completed command publishes, so
  * the seq it observed never matches again. Only the last completed command
@@ -33,6 +44,10 @@ typedef enum : uint8_t {
   root_command_none,
   /* Restart decision.child through the shared budget path. */
   root_command_restart,
+  /* Run slot decision.child at generation args[3]. */
+  root_command_start_slot,
+  /* Stop slot decision.child's running incarnation. */
+  root_command_stop_slot,
 } root_command_action;
 
 /* The bucket's refill machine. running accrues tokens from clock samples;
@@ -75,9 +90,14 @@ typedef struct {
   /* The last even seq on the page, meaningful only while publishing. */
   uint64_t seq;
   bool publishing;
-  /* Children present in this image, and those RESTART_CHILD may address. */
+  /* Children present in this image, those RESTART_CHILD may address, and
+   * the pool slots START_SLOT and STOP_CHILD may. */
   uint64_t present_mask;
   uint64_t driver_mask;
+  uint64_t slot_mask;
+  /* Where START_SLOT resumes a slot, the shared child ELF entry. 0 means the
+   * image was assembled without one, and every start is refused. */
+  uint64_t slot_entry;
   /* child_count records indexed by child id. */
   size_t child_count;
   const root_child_record *records;
@@ -89,7 +109,7 @@ typedef struct {
   root_child child;
   uint16_t opcode;
   uint64_t args[root_command_words];
-  /* Reply values; for root_command_restart the adapter fills them. */
+  /* Reply values; for an action the adapter fills them. */
   uint64_t values[root_command_words];
 } root_command_decision;
 
@@ -112,9 +132,9 @@ root_command_frame(root_command_state *state, unsigned int channel,
 /* Decides a framed command. Unused words must be zero (bad_arg, no token);
  * then one token is spent or rate_limited returned; then the opcode's
  * preconditions run. A rejection never carries an action, so it reaches no
- * capability. For root_command_restart the adapter acts, fills values and
- * calls root_command_complete. opcode must have passed root_command_frame;
- * state, view, view->records and args must be non-null. */
+ * capability. For an action the adapter acts, fills values and calls
+ * root_command_complete. opcode must have passed root_command_frame; state,
+ * view, view->records and args must be non-null. */
 [[__nodiscard__]] root_command_decision
 root_command_decide(root_command_state *state, const root_command_view *view,
                     uint16_t opcode,

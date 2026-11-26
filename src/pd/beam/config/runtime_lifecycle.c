@@ -36,6 +36,8 @@ extern void root_status_probe(void) __attribute__((weak));
 extern void spec_fixture_run(void) __attribute__((weak));
 /* Also test-image only: drives Root's PPC commands before ERTS starts. */
 extern void command_fixture_run(void) __attribute__((weak));
+/* Also test-image only: assigns and starts pool slots before ERTS starts. */
+extern void pool_fixture_run(void) __attribute__((weak));
 /* Also test-image only: probes calloc's zero-fill after libc, before ERTS. */
 extern void arena_fixture_run(void) __attribute__((weak));
 
@@ -81,6 +83,9 @@ runtime_status_t runtime_lifecycle_start(void) {
   }
   if (command_fixture_run != NULL) {
     command_fixture_run();
+  }
+  if (pool_fixture_run != NULL) {
+    pool_fixture_run();
   }
 
   /* Binding the filesystem precedes libc because libc_init_file installs its

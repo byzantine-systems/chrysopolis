@@ -22,7 +22,7 @@ prop_model_agrees_with_c() ->
         exactly(corpus_dir()),
         begin
             Files = corpus(Dir),
-            Diverged = [{filename:basename(F), E} || F <- Files, {error, E} <- [replay_safe(F)]],
+            Diverged = [{filename:basename(F), E} || F <- Files, {error, E} <- [replay(F)]],
             ?WHENFAIL(
                 ?LOG_ERROR("~b of ~b traces diverged:~n~p", [
                     length(Diverged), length(Files), Diverged
@@ -45,13 +45,6 @@ corpus(Dir) ->
     binary_to_integer(Count) =:= length(Files) orelse error({manifest_count, Count, length(Files)}),
     Files.
 
-replay_safe(File) ->
-    try replay(File) of
-        ok -> ok
-    catch
-        error:Reason -> {error, Reason}
-    end.
-
 replay(File) ->
     {ok, Bin} = file:read_file(File),
     Lines = [L || L <- binary:split(Bin, <<"\n">>, [global]), L =/= <<>>],
@@ -59,6 +52,8 @@ replay(File) ->
     [{_, Init} | Rest] = Numbered,
     run(chryso_root:new(config(fields(Init))), Rest, File).
 
+%% Replays a trace to its end: ok, or {error, Why} at the first line where
+%% the model and the C part. Line structure the C never prints diverges too.
 run(_Root, [{_, <<"end">>}], _File) ->
     ok;
 run(Root, [{_, <<"tick ", _/binary>>} | Rest], File) ->
@@ -70,8 +65,7 @@ run(
 ) ->
     #{<<"child">> := Child, <<"now">> := Now} = fields(F),
     {Decided, Root1} = chryso_root:fault(Root, int(Child), page(S), int(Now)),
-    check(File, N, DN, decide_line(D), decided(Decided)),
-    run(Root1, Rest, File);
+    then(check(File, N, DN, decide_line(D), decided(Decided)), Root1, Rest, File);
 run(Root, [{N, <<"cmd ", C/binary>>} | Rest0], File) ->
     #{<<"op">> := Op, <<"count">> := Count, <<"now">> := Now, <<"args">> := Args} = fields(C),
     {Page, ExpectDecide, Rest1} =
@@ -83,24 +77,42 @@ run(Root, [{N, <<"cmd ", C/binary>>} | Rest0], File) ->
         end,
     {Reply, Decided, Root1} =
         chryso_root:command(Root, int(Op), int(Count), ints(Args), int(Now), Page),
-    case {ExpectDecide, Decided} of
-        {none, none} -> ok;
-        {{DN1, Want}, #{}} -> check(File, N, DN1, Want, decided(Decided));
-        _ -> error({File, N, decide_mismatch, ExpectDecide, Decided})
-    end,
-    [{RN, <<"reply ", R1/binary>>} | Rest2] = Rest1,
-    check(File, N, RN, reply_line(R1), reply(Reply)),
-    run(Root1, Rest2, File);
+    case {ExpectDecide, Decided, Rest1} of
+        {{DN1, Want}, #{}, [{RN, <<"reply ", R1/binary>>} | Rest2]} ->
+            Both = [
+                check(File, N, DN1, Want, decided(Decided)),
+                check(File, N, RN, reply_line(R1), reply(Reply))
+            ],
+            then(first_error(Both), Root1, Rest2, File);
+        {none, none, [{RN, <<"reply ", R1/binary>>} | Rest2]} ->
+            then(check(File, N, RN, reply_line(R1), reply(Reply)), Root1, Rest2, File);
+        {_, _, [{RN, <<"reply ", _/binary>>} | _]} ->
+            {error,
+                {trace_divergence, filename:basename(File), {input_line, N}, {output_line, RN},
+                    {c, ExpectDecide}, {model, Decided}}};
+        {_, _, Other} ->
+            {error, {filename:basename(File), N, no_reply_line, lists:sublist(Other, 1)}}
+    end;
 run(_Root, [{N, Line} | _], File) ->
-    error({File, N, unexpected_line, Line}).
+    {error, {filename:basename(File), N, unexpected_line, Line}};
+run(_Root, [], File) ->
+    {error, {filename:basename(File), no_end_line}}.
+
+then(ok, Root, Rest, File) -> run(Root, Rest, File);
+then({error, _} = E, _Root, _Rest, _File) -> E.
+
+first_error(Results) ->
+    case [E || {error, _} = E <- Results] of
+        [] -> ok;
+        [E | _] -> E
+    end.
 
 check(_File, _N, _LineNo, Same, Same) ->
     ok;
 check(File, N, LineNo, Want, Got) ->
-    error(
+    {error,
         {trace_divergence, filename:basename(File), {input_line, N}, {output_line, LineNo},
-            {c, Want}, {model, Got}}
-    ).
+            {c, Want}, {model, Got}}}.
 
 %% --- the model's outputs in the trace's words ---------------------------------
 

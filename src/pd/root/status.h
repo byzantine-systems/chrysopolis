@@ -52,12 +52,14 @@ typedef struct {
 
 /* Resets state and, when page is non-null, writes every byte of the page
  * before publishing seq = 2. budget[] is each child's compiled lifetime
- * ceiling; every present row starts running with no spec applied. A null page
- * leaves publication disabled, which changes nothing about Root's fault
- * policy. present_mask bits at or above chryso_child_count are ignored.
- * state must be non-null. */
+ * ceiling; every present row starts running with no spec applied, except a
+ * present slot (slot_mask), which starts stopped with desired stopped and
+ * slot generation 0. A null page leaves publication disabled, which changes
+ * nothing about Root's fault policy. Bits at or above chryso_child_count are
+ * ignored. state must be non-null. */
 void root_status_init(root_status_state *state, chryso_root_status_page *page,
-                      uint64_t present_mask, uint64_t now, uint64_t frequency,
+                      uint64_t present_mask, uint64_t slot_mask, uint64_t now,
+                      uint64_t frequency,
                       const uint32_t budget[static chryso_child_count]);
 
 /* Records the policy Root now decides with. Nothing reaches the page until
@@ -81,6 +83,10 @@ void root_status_note_restart(root_status_state *state, unsigned int child,
                               bool beam_restart);
 void root_status_note_gone(root_status_state *state, unsigned int child,
                            uint64_t now, bool clock_valid);
+/* A slot held stopped: its down interval opens, as for a fault, and closes
+ * at its next start (root_status_note_restart). */
+void root_status_note_stopped(root_status_state *state, unsigned int child,
+                              uint64_t now, bool clock_valid);
 
 /* Writes the header, the row for child when record is non-null, every
  * present row after root_status_note_policy, and up to three events, between

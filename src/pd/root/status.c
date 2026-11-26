@@ -36,15 +36,36 @@ static void clear_page(chryso_root_status_page *page) {
   }
 }
 
+static bool slot(uint64_t slot_mask, unsigned int child) {
+  return child < chryso_child_count &&
+         (slot_mask & (UINT64_C(1) << child)) != 0;
+}
+
+/* The wire form of a record's state. No default, so -Wswitch flags a new
+ * state that lacks one. */
+static uint8_t wire_state(root_child_state state) {
+  switch (state) {
+  case root_child_live:
+    return chryso_root_child_wire_state_live;
+  case root_child_stopped:
+    return chryso_root_child_wire_state_stopped;
+  case root_child_gone:
+    break;
+  }
+  return chryso_root_child_wire_state_gone;
+}
+
 void root_status_init(root_status_state *state, chryso_root_status_page *page,
-                      uint64_t present_mask, uint64_t now, uint64_t frequency,
+                      uint64_t present_mask, uint64_t slot_mask, uint64_t now,
+                      uint64_t frequency,
                       const uint32_t budget[static chryso_child_count]) {
   *state = (root_status_state){};
   state->present_mask = present_mask;
   for (unsigned int i = 0; i < chryso_child_count; i++) {
     state->effective_budget[i] = present(state, i) ? budget[i] : 0;
-    state->desired[i] = present(state, i) ? chryso_root_desired_running
-                                          : chryso_root_desired_unset;
+    state->desired[i] = !present(state, i)   ? chryso_root_desired_unset
+                        : slot(slot_mask, i) ? chryso_root_desired_stopped
+                                             : chryso_root_desired_running;
   }
   state->root_generation = 1; /* Root is not restartable in this topology. */
   state->beam_incarnation = 1;
@@ -66,7 +87,9 @@ void root_status_init(root_status_state *state, chryso_root_status_page *page,
     if (!present(state, i)) {
       continue;
     }
-    page->children[i].state = chryso_root_child_wire_state_live;
+    page->children[i].state = slot(slot_mask, i)
+                                  ? chryso_root_child_wire_state_stopped
+                                  : chryso_root_child_wire_state_live;
     page->children[i].desired = state->desired[i];
     page->children[i].effective_budget = state->effective_budget[i];
     page->children[i].boot_ticks = stamp;
@@ -147,6 +170,11 @@ void root_status_note_gone(root_status_state *state, unsigned int child,
   }
 }
 
+void root_status_note_stopped(root_status_state *state, unsigned int child,
+                              uint64_t now, bool clock_valid) {
+  root_status_note_gone(state, child, now, clock_valid);
+}
+
 void root_status_note_policy(root_status_state *state, uint64_t generation,
                              uint32_t bank,
                              const uint32_t budget[static chryso_child_count],
@@ -190,9 +218,7 @@ root_status_publish(root_status_state *state, chryso_root_status_page *page,
   if (record != nullptr) {
     const root_status_observation *obs = &state->observations[child];
     chryso_root_child_status *row = &page->children[child];
-    row->state = record->state == root_child_gone
-                     ? chryso_root_child_wire_state_gone
-                     : chryso_root_child_wire_state_live;
+    row->state = wire_state(record->state);
     row->desired = state->desired[child];
     row->flags = (uint16_t)(obs->fault_flags |
                             (obs->down_open ? chryso_down_interval_open : 0u));
@@ -205,6 +231,7 @@ root_status_publish(root_status_state *state, chryso_root_status_page *page,
     row->last_restart_ticks = obs->last_restart_ticks;
     row->cumulative_down_ticks = obs->cumulative_down_ticks;
     row->window_count = record->window_count;
+    row->slot_generation = record->slot_generation;
   }
   if (state->policy_dirty) {
     for (unsigned int i = 0; i < chryso_child_count; i++) {

@@ -2,15 +2,15 @@
  * Laws of the Hegel harness (hegel_prop.h), each with the planted defect that
  * kills it, on a copy of the tree:
  *
- * - H1 a failing body is a failure with a blob, shrunk to the boundary.
+ * - a failing body is a failure with a blob, shrunk to the boundary.
  *   Defect: complete() reports an interesting case as valid.
- * - H2 the blob replays that failure.
+ * - the blob replays that failure.
  *   Defect: hp_run ignores config.replay and explores.
- * - H3 one seed draws one sequence.
+ * - one seed draws one sequence.
  *   Defect: configure() leaves has_seed false.
- * - H4 a draw past the choice budget is an overrun, never valid.
+ * - a draw past the choice budget is an overrun, never valid.
  *   Defect: hp_below ignores HEGEL_E_STOP_TEST.
- * - H5 a machine failure shrinks to the rules that reach it.
+ * - a machine failure shrinks to the rules that reach it.
  *   Defect: hp_machine_next never ends its round.
  */
 #include "check.h"
@@ -18,7 +18,7 @@
 
 #include <string.h>
 
-/* H1, H2: fails from 500 up, so the smallest counterexample is 500. */
+/* Fails from 500 up, so the smallest counterexample is 500. */
 typedef struct {
   uint64_t last_failing;
 } threshold_seen;
@@ -35,8 +35,8 @@ static void threshold(hp_case *c, void *ctx) {
 static void test_failure_shrinks_and_replays(void) {
   threshold_seen seen = {};
   hp_result first = {};
-  hp_run(&(hp_config){.name = "H1", .seed = 1, .cases = 200}, threshold, &seen,
-         &first);
+  hp_run(&(hp_config){.name = "failure", .seed = 1, .cases = 200}, threshold,
+         &seen, &first);
   CHECK_EQ_U64(first.verdict, hp_failed);
   CHECK(first.interesting > 0);
   CHECK(first.blob[0] != '\0');
@@ -46,7 +46,8 @@ static void test_failure_shrinks_and_replays(void) {
   threshold_seen again = {};
   hp_result replayed = {};
   hp_run(
-      &(hp_config){.name = "H2", .seed = 2, .cases = 200, .replay = first.blob},
+      &(hp_config){
+          .name = "replay", .seed = 2, .cases = 200, .replay = first.blob},
       threshold, &again, &replayed);
   CHECK_EQ_U64(replayed.verdict, hp_failed);
   CHECK_EQ_U64(again.last_failing, 500);
@@ -54,7 +55,7 @@ static void test_failure_shrinks_and_replays(void) {
   CHECK(replayed.valid == 0);
 }
 
-/* H3: every draw of the run, folded in order. The first case alone proves
+/* Every draw of the run, folded in order. The first case alone proves
  * nothing: libhegel starts from the simplest case, whatever the seed. */
 typedef struct {
   uint64_t hash;
@@ -86,9 +87,9 @@ static void test_seed_fixes_the_sequence(void) {
   run_draws a = {};
   run_draws b = {};
   run_draws other = {};
-  run_seed("H3a", 42, &a);
-  run_seed("H3b", 42, &b);
-  run_seed("H3c", 43, &other);
+  run_seed("seed-a", 42, &a);
+  run_seed("seed-a-again", 42, &b);
+  run_seed("seed-b", 43, &other);
   CHECK(a.draws > 8);
   CHECK_EQ_U64(a.draws, b.draws);
   CHECK_EQ_U64(a.hash, b.hash);
@@ -96,7 +97,7 @@ static void test_seed_fixes_the_sequence(void) {
   CHECK(a.hash != other.hash);
 }
 
-/* H4: draws until the engine stops the case. */
+/* Draws until the engine stops the case. */
 static void unbounded(hp_case *c, void *ctx) {
   (void)ctx;
   for (uint64_t i = 0; i < UINT64_C(10000000) && !hp_stopped(c); i++) {
@@ -106,14 +107,14 @@ static void unbounded(hp_case *c, void *ctx) {
 
 static void test_budget_is_an_overrun(void) {
   hp_result r = {};
-  hp_run(&(hp_config){.name = "H4", .seed = 3, .cases = 10}, unbounded, nullptr,
-         &r);
+  hp_run(&(hp_config){.name = "overrun", .seed = 3, .cases = 10}, unbounded,
+         nullptr, &r);
   CHECK(r.overrun > 0);
   CHECK_EQ_U64(r.valid, 0);
   CHECK(r.verdict != hp_passed);
 }
 
-/* H5: rule 3 of five fails on its fourth call, so the shrunk machine runs
+/* Rule 3 of five fails on its fourth call, so the shrunk machine runs
  * rule 3 four times and nothing else. */
 typedef struct {
   uint64_t last_steps;
@@ -144,8 +145,8 @@ static void machine(hp_case *c, void *ctx) {
 static void test_machine_shrinks_to_its_rules(void) {
   machine_seen seen = {};
   hp_result r = {};
-  hp_run(&(hp_config){.name = "H5", .seed = 5, .cases = 200}, machine, &seen,
-         &r);
+  hp_run(&(hp_config){.name = "machine", .seed = 5, .cases = 200}, machine,
+         &seen, &r);
   CHECK_EQ_U64(r.verdict, hp_failed);
   CHECK_EQ_U64(seen.last_threes, 4);
   CHECK_EQ_U64(seen.last_steps, 4);

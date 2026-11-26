@@ -62,7 +62,7 @@ PING_TIMEOUT: Final = 20.0
 CORRUPTION: Final = 0xEE
 # What a driver prints once it has been stopped. A restarted driver is
 # confirmed by service instead (`serving`), since another console writer can
-# splice into its line (FINDINGS W3).
+# splice into its line.
 SETTLED: Final[dict[tuple[Driver, str], str]] = {
     ("blk", "giveup"): r"driver stopped: \d+ client\(s\) marked not ready",
 }

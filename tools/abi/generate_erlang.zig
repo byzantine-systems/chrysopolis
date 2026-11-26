@@ -12,7 +12,7 @@ const snake = naming.snake;
 const camel = naming.camel;
 const upper = naming.upper;
 
-pub const RenderError = Writer.Error || error{ UnknownRecord, UnknownChecker, UnknownField };
+pub const RenderError = Writer.Error || error{ UnknownRecord, UnknownChecker, UnknownField, UnsupportedRule };
 
 /// Nominal generation types: a spec generation and a slot generation must never be interchanged.
 const Nominal = struct { record: []const u8, field: []const u8, type_name: []const u8 };
@@ -482,14 +482,23 @@ fn writeToBinary(w: *Writer, record: model.Record) Writer.Error!void {
     try w.writeAll(">>.\n\n");
 }
 
+/// The record a CRC rule seals: the row type of a row scope (a spec bank), the
+/// checker's own record for a whole-record scope (a worker identity).
+fn sealedRecord(checker: checks.Checker, scope: checks.Scope) RenderError!model.Record {
+    const page = try findRecord(checker.record);
+    return switch (scope) {
+        .whole => page,
+        .rows, .selected => |rows| try findRecord((try fieldAt(page, rows.base)).element),
+        .window => error.UnsupportedRule,
+    };
+}
+
 /// `seal_<record>/1` for each CRC rule: fills in the CRC, reading the zeroed spans as zero.
 fn writeSeal(w: *Writer, checker: checks.Checker) RenderError!void {
-    const page = try findRecord(checker.record);
     for (checker.rules) |rule| {
         if (rule.check != .crc32) continue;
         const crc = rule.check.crc32;
-        const rows = rule.scope.selected;
-        const bank = try findRecord((try fieldAt(page, rows.base)).element);
+        const bank = try sealedRecord(checker, rule.scope);
         const name = snake(bank.name);
         // Pieces between the stored CRC and the zeroed spans, in offset order.
         const Piece = struct { offset: usize, len: usize, kind: enum { keep, crc, zeroed } };
@@ -511,6 +520,12 @@ fn writeSeal(w: *Writer, checker: checks.Checker) RenderError!void {
         const end = crc.span.offset + crc.span.len;
         if (end > cursor) {
             pieces[count] = .{ .offset = cursor, .len = end - cursor, .kind = .keep };
+            count += 1;
+        }
+        // Bytes after the span are kept as they are, so the function takes the
+        // whole record even when the CRC covers only its prefix.
+        if (bank.size > end) {
+            pieces[count] = .{ .offset = end, .len = bank.size - end, .kind = .keep };
             count += 1;
         }
         try w.print("-doc \"Stores the CRC-32 of a `{s}`, computed with the CRC and zeroed fields read as zero.\".\n", .{bank.name});
@@ -643,9 +658,26 @@ fn writeEnum(w: *Writer, enumeration: model.Enum) Writer.Error!void {
         try w.print("{f}_value({s}) -> {d}{s}\n", .{ name, value.name, value.value, if (i + 1 == enumeration.values.len) "." else ";" });
     }
     try w.writeByte('\n');
-    if (!enumeration.wire) return;
+    // The predicate exists only for an enum a checker tests, since the codec
+    // compiles with warnings as errors and an unused function is one.
+    if (!enumeration.wire or !checkedEnum(enumeration.name)) return;
     for (enumeration.values) |value| try w.print("is_{f}({d}) -> true;\n", .{ name, value.value });
     try w.print("is_{f}(_) -> false.\n\n", .{name});
+}
+
+/// True when some checker rule tests membership in the named enum.
+fn checkedEnum(name: []const u8) bool {
+    for (checks.checkers) |checker| {
+        for (checker.rules) |rule| {
+            const member: checks.Member = switch (rule.check) {
+                .member => |value| value,
+                .kind_member => |value| value.member,
+                else => continue,
+            };
+            if (std.mem.eql(u8, member.enumeration, name)) return true;
+        }
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -719,7 +751,7 @@ fn writeExports(w: *Writer) RenderError!void {
     }
     for (checks.checkers) |checker| {
         for (checker.rules) |rule| {
-            if (rule.check == .crc32) try w.print(", seal_{f}/1", .{snake((try fieldAt(try findRecord(checker.record), rule.scope.selected.base)).element)});
+            if (rule.check == .crc32) try w.print(", seal_{f}/1", .{snake((try sealedRecord(checker, rule.scope)).name)});
         }
     }
     for (model.description.records) |record| try w.print(", {f}_from_binary/1, {f}_to_binary/1", .{ snake(record.name), snake(record.name) });

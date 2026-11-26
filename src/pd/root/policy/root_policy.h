@@ -49,18 +49,38 @@ typedef enum : uint8_t {
   root_child_live,
   /* Root stopped the child for good. Nothing restarts or resumes it. */
   root_child_gone,
+  /* A pool slot Root holds stopped: from init, after a fault and after a
+   * STOP_CHILD. A fault never restarts a slot; only START_SLOT at a newer
+   * slot generation runs it again. */
+  root_child_stopped,
 } root_child_state;
 
 /* Per-child restart accounting. Lifetime never decays. A zero-initialised
  * record is live and has never been restarted. The timestamp-valid bit lets
- * tick zero be the first real charge. */
+ * tick zero be the first real charge. slot_generation is the generation of
+ * the slot's current or last incarnation, 0 before its first START_SLOT, and
+ * only ever grows. */
 typedef struct {
   unsigned int lifetime_count;
   unsigned int window_count;
   uint64_t last_charge_ticks;
   bool last_charge_valid;
   root_child_state state;
+  uint64_t slot_generation;
 } root_child_record;
+
+/* The child ids of count slots from first, or 0 when they do not fit the
+ * mask. Every bit of the result is below root_child_mask_bits. */
+[[__nodiscard__]] static inline uint64_t root_slot_mask(unsigned int first,
+                                                        unsigned int count) {
+  if (count == 0 || first >= root_child_mask_bits ||
+      count > root_child_mask_bits - first) {
+    return 0;
+  }
+  const uint64_t ones =
+      count == root_child_mask_bits ? UINT64_MAX : (UINT64_C(1) << count) - 1;
+  return ones << first;
+}
 
 typedef enum {
   root_restart_resume,
@@ -71,6 +91,9 @@ typedef enum {
   root_restart_giveup_no_entry,
   /* The child is already gone: make no Microkit call at all. */
   root_restart_ignore_gone,
+  /* A pool slot within budget: charged, then stopped and held until the BEAM
+   * starts a newer generation. Root never restarts a slot on its own. */
+  root_restart_hold,
 } root_restart_action;
 
 /*
@@ -122,6 +145,7 @@ root_restart_giveup_reason(root_restart_action action) {
     return "no-restart-entry";
   case root_restart_resume:
   case root_restart_ignore_gone:
+  case root_restart_hold:
     break;
   }
   return "";

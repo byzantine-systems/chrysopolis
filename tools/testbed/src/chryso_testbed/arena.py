@@ -5,17 +5,17 @@ A sample is one chunk of a churn workload: the arena record from
 `/dev/chrysomem` plus the VM's own memory figures. The laws are stated over
 samples, so the scenario and the unit tests share them:
 
-- A1', conservation: the span above the arena's lowest mapping is exactly its
+- conservation: the span above the arena's lowest mapping is exactly its
   live pages plus its holes, `base + size - map_top == (live + holes) * PAGE`.
   live_pages is the arena's counter and hole_pages comes from its bitmap, so
   the law holds only while the two agree. It holds with or without reuse.
-- A1, the bump law: with no reuse the top consumed by mappings is exactly the
+- the bump law: with no reuse the top consumed by mappings is exactly the
   pages mapped, `map_start - map_low == mapped_pages * PAGE`. Only the
   CHRYSO_ARENA_BUMP control keeps it. The recycler breaks it on purpose.
-- M1, monotone footprint: the lowest address ever mapped and the highest break
+- monotone footprint: the lowest address ever mapped and the highest break
   never move back within one incarnation, so `consumption` never falls. With
   reuse, `live_consumption` (the pages mapped now) does fall.
-- M2, slope: the arena bytes consumed per cycle, fitted over the second half
+- slope: the arena bytes consumed per cycle, fitted over the second half
   of a run so warm-up is excluded, minus the `null` control's slope, so the
   probe's own footprint is not charged to the workload.
 """
@@ -77,12 +77,12 @@ class Sample:
 
     @property
     def conserved(self) -> bool:
-        """A1' for this sample."""
+        """The conservation law for this sample."""
         return self.base + self.size - self.map_top == (self.live_pages + self.hole_pages) * PAGE
 
     @property
     def bump_conserved(self) -> bool:
-        """A1, the law only a bump allocator keeps."""
+        """The bump law, which only a bump allocator keeps."""
         if self.map_low == 0:
             return self.mapped_pages == 0
         return self.map_start - self.map_low == self.mapped_pages * PAGE
@@ -101,7 +101,7 @@ def sample(arm: str, fields: Mapping[str, str]) -> Sample:
 
 
 def monotone(samples: Sequence[Sample]) -> bool:
-    """M1: the footprint never falls within one incarnation."""
+    """The footprint never falls within one incarnation."""
     return all(
         b.consumption >= a.consumption
         for a, b in pairwise(samples)
@@ -126,7 +126,7 @@ def slope(points: Sequence[tuple[int, int]]) -> float:
 
 
 def net_slope(samples: Sequence[Sample], control: Sequence[Sample]) -> float:
-    """M2: the workload's bytes per cycle with the null control's subtracted."""
+    """The workload's bytes per cycle with the null control's subtracted."""
 
     def points(ss: Sequence[Sample]) -> list[tuple[int, int]]:
         return [(s.cycles, s.consumption) for s in ss]

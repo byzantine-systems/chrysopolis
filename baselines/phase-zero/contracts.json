@@ -94,7 +94,8 @@
       "a signaling or PPC cap in Root's CNode and a second PPC caller are rejected",
       "map-right, cache-attribute, and control-window address mutations are rejected",
       "fallback controls pass, then a peer write map, a peer PPC cap, and a timer inject end left on beam_server are rejected",
-      "a nomap control passes, then a surviving control map is rejected"
+      "a nomap control passes, then a surviving control map is rejected",
+      "in pool mode, a slot's missing Root TCB cap, a slot at the wrong child id and a worker writing its own identity page each fail for their own reason, after a passing control"
     ]
   },
   "runtime-host-tests": {
@@ -374,7 +375,8 @@
     "kind": "pure",
     "protects": [
       "each report law fails on its planted defect in a copy of a real image's report and manifest, after a passing control",
-      "each section law fails on a planted mistake in the real image assembly: a skipped, doubled, stale, foreign-profile or unrecorded patch"
+      "each section law fails on a planted mistake in the real image assembly: a skipped, doubled, stale, foreign-profile or unrecorded patch",
+      "each pool law fails on a mutant of the real pool-image capDL or worker.elf, after a passing control, and malformed capDL is refused as malformed"
     ]
   },
   "image-profiles": {
@@ -389,6 +391,24 @@
     "kind": "pure",
     "protects": [
       "every current flake check has a documented contract naming what it protects"
+    ]
+  },
+  "pool-nc-absent": {
+    "kind": "generated-artifact",
+    "protects": [
+      "the readiness smoke's skipped slot check is built only into the control worker.elf, never into a shipped, traced or arena control one, checked against the control's marker"
+    ]
+  },
+  "pool-nc-equivalence": {
+    "kind": "generated-artifact",
+    "protects": [
+      "pool-image-nc differs from pool-image only by its worker: the same system.sdf, capacity.json and image record, and worker symbols that differ by the control's marker alone"
+    ]
+  },
+  "pool-gate-laws": {
+    "kind": "pure",
+    "protects": [
+      "every pool gate rule fails for every slot, page, mapper and allowlisted symbol it covers, on in-memory mutants of the real pool-image capDL and worker.elf, after the untouched files pass"
     ]
   }
 }

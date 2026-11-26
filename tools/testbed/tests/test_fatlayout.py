@@ -434,7 +434,7 @@ def test_a_mount_finishes_a_cut_rename_its_record_names(
     assert short_name(dst) in mounted
 
 
-# --- leftover directory sectors in free clusters (W9) ------------------------------------
+# --- leftover directory sectors in free clusters -----------------------------------------
 
 
 def fat_table(image: Path) -> list[int]:

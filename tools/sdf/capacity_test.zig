@@ -41,7 +41,7 @@ const policy: cap.Policy = .{
 const reservations = [_]cap.Reservation{
     .{ .label = "pool children", .pd = "root", .space = .child, .first = 6, .count = 16 },
     .{ .label = "pool channels", .pd = "beam", .space = .channel, .first = 6, .count = 16 },
-    .{ .label = "beam control", .pd = "beam", .space = .channel, .first = 53, .count = 1, .owner = "root" },
+    .{ .label = "beam control", .pd = "beam", .space = .channel, .first = 53, .count = 1, .owner = .{ .peer = "root" } },
 };
 
 fn input(tiers: []const cap.Tier) cap.Input {
@@ -154,7 +154,7 @@ fn expectRule(rule: cap.Rule, t: cap.Topology, in: cap.Input) !void {
 fn manifestBytes(t: cap.Topology, in: cap.Input, buf: []u8) ![]const u8 {
     const m = try accept(t, in);
     var w: std.Io.Writer = .fixed(buf);
-    try cap.write(&m, t, in, .{ .profile = "test", .microkit = "2.3.0", .sdfgen = "0.35.0", .affordances = &.{}, .control_pages = true }, &w);
+    try cap.write(&m, t, in, .{ .profile = "test", .microkit = "2.3.0", .sdfgen = "0.35.0", .affordances = &.{}, .control_pages = true, .pool_slots = 0 }, &w);
     return w.buffered();
 }
 
@@ -187,7 +187,7 @@ test "the base fixture is accepted and counted" {
     try testing.expectEqual(2250, m.utilisation_permille);
 }
 
-test "U1 add is a commutative monoid that fails on overflow" {
+test "add is a commutative monoid that fails on overflow" {
     errdefer seedOnFailure();
     var p = prng();
     const r = p.random();
@@ -206,7 +206,7 @@ test "U1 add is a commutative monoid that fails on overflow" {
     try testing.expectError(error.Overflow, (cap.Usage{ .memory_bytes = max }).add(.{ .memory_bytes = 1 }));
 }
 
-test "U2 fitting is downward closed" {
+test "fitting is downward closed" {
     errdefer seedOnFailure();
     var p = prng();
     const r = p.random();
@@ -259,7 +259,7 @@ fn addFragment(b: *Built, r: std.Random, tag: u8, names: *[8][16]u8) !void {
     b.map(.{ .pd = "beam", .mr = mr_name });
 }
 
-test "U3 usage is additive over fragments with disjoint names" {
+test "usage is additive over fragments with disjoint names" {
     errdefer seedOnFailure();
     var p = prng();
     const r = p.random();
@@ -286,7 +286,7 @@ test "U3 usage is additive over fragments with disjoint names" {
     }
 }
 
-test "U4 a second map of an MR costs nothing" {
+test "a second map of an MR costs nothing" {
     var b = Built.from(base);
     b.map(.{ .pd = "driver", .mr = "heap" });
     const before = try accept(base, input(&.{}));
@@ -295,7 +295,7 @@ test "U4 a second map of an MR costs nothing" {
     try testing.expectEqual(before.aliases + 1, after.aliases);
 }
 
-test "U5 MMIO is free and an MR costs whole pages" {
+test "MMIO is free and an MR costs whole pages" {
     const before = try accept(base, input(&.{}));
     const cases = [_]struct { mr: cap.Mr, cost: u64, mmio: u64 }{
         .{ .mr = .{ .name = "x", .size = 0x1001 }, .cost = 0x2000, .mmio = 0 },
@@ -313,7 +313,7 @@ test "U5 MMIO is free and an MR costs whole pages" {
     }
 }
 
-test "U6 fixed RAM regions are contained and disjoint" {
+test "fixed RAM regions are contained and disjoint" {
     const cases = [_]struct { mr: cap.Mr, rule: cap.Rule }{
         // Straddles the bottom of RAM.
         .{ .mr = .{ .name = "x", .size = 0x2000, .paddr = 0x4000_0000 - 0x1000 }, .rule = .region_outside_ram },
@@ -335,7 +335,7 @@ test "U6 fixed RAM regions are contained and disjoint" {
     _ = try accept(b.topology(), input(&.{}));
 }
 
-test "L1 the memory limit is inclusive" {
+test "the memory limit is inclusive" {
     const m = try accept(base, input(&.{}));
     const free = m.limit.memory_bytes - m.base.memory_bytes;
     var exact = Built.from(base);
@@ -346,7 +346,7 @@ test "L1 the memory limit is inclusive" {
     try expectRule(.memory_overflow, over.topology(), input(&.{}));
 }
 
-test "L2 a tier never borrows the headroom" {
+test "a tier never borrows the headroom" {
     const m = try accept(base, input(&.{}));
     const free = m.limit.memory_bytes - m.base.memory_bytes;
     try testing.expectEqual(board.ram_size - policy.kernel_image_reserve - policy.headroom, m.limit.memory_bytes);
@@ -357,7 +357,7 @@ test "L2 a tier never borrows the headroom" {
     try expectRule(.memory_overflow, base, input(&borrows));
 }
 
-test "L3 id collisions, range and reserved blocks are rejected" {
+test "id collisions, range and reserved blocks are rejected" {
     const Case = struct { rule: cap.Rule, edit: *const fn (*Built) void };
     const cases = [_]Case{
         .{ .rule = .duplicate_id, .edit = struct {
@@ -429,7 +429,7 @@ test "L3 id collisions, range and reserved blocks are rejected" {
     _ = try accept(b.topology(), input(&.{}));
 }
 
-test "L4 base plus reserved PDs may reach 63 and no further" {
+test "base plus reserved PDs may reach 63 and no further" {
     const at: [1]cap.Tier = .{.{ .name = "pool", .usage = .{ .pds = cap.max_pds - base_pds.len } }};
     _ = try accept(base, input(&at));
     const past: [1]cap.Tier = .{.{ .name = "pool", .usage = .{ .pds = cap.max_pds - base_pds.len + 1 } }};
@@ -438,7 +438,7 @@ test "L4 base plus reserved PDs may reach 63 and no further" {
     try expectRule(.child_limit, base, input(&children));
 }
 
-test "L5 budgets are checked after Microkit's defaults" {
+test "budgets are checked after Microkit's defaults" {
     var over = Built.from(base);
     over.pds[2].budget = 500;
     over.pds[2].period = 400;
@@ -458,7 +458,7 @@ test "L5 budgets are checked after Microkit's defaults" {
     try expectRule(.invalid_stack, stack.topology(), input(&.{}));
 }
 
-test "L6 what the model does not count is refused" {
+test "what the model does not count is refused" {
     var vm = Built.from(base);
     vm.unmodelled = &.{.{ .kind = .virtual_machine, .pd = "beam" }};
     try expectRule(.unmodelled, vm.topology(), input(&.{}));
@@ -470,7 +470,7 @@ test "L6 what the model does not count is refused" {
     try expectRule(.unsupported_cpu, base, two);
 }
 
-test "L7 the manifest does not depend on declaration order" {
+test "the manifest does not depend on declaration order" {
     errdefer seedOnFailure();
     var p = prng();
     const r = p.random();
@@ -487,7 +487,7 @@ test "L7 the manifest does not depend on declaration order" {
     }
 }
 
-test "L8 an empty topology is not a pass" {
+test "an empty topology is not a pass" {
     try expectRule(.empty_topology, .{ .pds = &.{}, .mrs = &base_mrs, .maps = &.{}, .channels = &.{}, .irqs = &.{} }, input(&.{}));
     try expectRule(.empty_topology, .{ .pds = &base_pds, .mrs = &.{}, .maps = &.{}, .channels = &.{}, .irqs = &.{} }, input(&.{}));
     const lone = [_]cap.Pd{.{ .name = "root" }};
@@ -504,4 +504,88 @@ test "names are unique and references resolve" {
     var parent = Built.from(base);
     parent.pd(.{ .name = "lost", .parent = "nobody", .child_id = child(3) });
     try expectRule(.dangling_reference, parent.topology(), input(&.{}));
+}
+
+/// worker0 .. worker3, each a Root child at 6 + k with a beam channel at 6 + k.
+const slot_names = blk: {
+    var names: [4][]const u8 = undefined;
+    for (&names, 0..) |*name, k| name.* = std.fmt.comptimePrint("worker{d}", .{k});
+    break :blk names;
+};
+
+const pool_reservations = [_]cap.Reservation{
+    .{ .label = "pool children", .pd = "root", .space = .child, .first = 6, .count = 4, .owner = .{ .indexed = "worker" } },
+    .{ .label = "pool channels", .pd = "beam", .space = .channel, .first = 6, .count = 4, .owner = .{ .indexed = "worker" } },
+    .{ .label = "beam control", .pd = "beam", .space = .channel, .first = 53, .count = 1, .owner = .{ .peer = "root" } },
+};
+
+/// The base plus four slots, slot k at Root child child_ids[k] and beam
+/// channel channel_ids[k], each running budgets[k] of 4000 us.
+fn pooled(child_ids: [4]u8, channel_ids: [4]u8, budgets: [4]u64) Built {
+    var b = Built.from(base);
+    for (slot_names, child_ids, channel_ids, budgets) |name, c, id, budget| {
+        b.pd(.{ .name = name, .parent = "root", .child_id = child(c), .budget = budget, .period = 4000 });
+        b.channel(.{ .a = .{ .pd = "beam", .id = ch(id) }, .b = .{ .pd = name, .id = ch(0) } });
+    }
+    return b;
+}
+
+fn poolInput(groups: []const cap.CpuGroup) cap.Input {
+    var in = input(&.{});
+    in.reservations = &pool_reservations;
+    in.cpu_groups = groups;
+    return in;
+}
+
+const in_order = [4]u8{ 6, 7, 8, 9 };
+const cheap = [4]u64{ 100, 100, 100, 100 };
+
+test "an indexed block binds each id to its slot's name" {
+    _ = try accept(pooled(in_order, in_order, cheap).topology(), poolInput(&.{}));
+
+    // Two slots swapped in Root's child space: each name holds the other's id.
+    try expectRule(.reserved_id, pooled(.{ 7, 6, 8, 9 }, in_order, cheap).topology(), poolInput(&.{}));
+    // The same swap in beam_server's channel space.
+    try expectRule(.reserved_id, pooled(in_order, .{ 6, 7, 9, 8 }, cheap).topology(), poolInput(&.{}));
+
+    // A PD that is not a slot inside the child block.
+    var stranger = pooled(in_order, in_order, cheap);
+    stranger.pds[stranger.n_pds - 1].name = "crasher";
+    stranger.channels[stranger.n_channels - 1].b.pd = "crasher";
+    try expectRule(.reserved_id, stranger.topology(), poolInput(&.{}));
+
+    // Names are matched exactly: a leading zero or a suffix is not slot k.
+    try testing.expectEqual(@as(?u8, 3), cap.indexedName("worker", "worker3"));
+    try testing.expectEqual(@as(?u8, 12), cap.indexedName("worker", "worker12"));
+    for ([_][]const u8{ "worker", "worker03", "worker3a", "workers3", "worker256", "Worker3", "worker-1" }) |name| {
+        try testing.expectEqual(@as(?u8, null), cap.indexedName("worker", name));
+    }
+    try testing.expect(cap.Owner.admits(.{ .indexed = "worker" }, "worker0", 0));
+    try testing.expect(!cap.Owner.admits(.{ .indexed = "worker" }, null, 0));
+    try testing.expect(!cap.Owner.admits(.none, "worker0", 0));
+}
+
+test "a CPU group is bounded, inclusive, and counts every member" {
+    // 4 x 100/4000 = 4 x 25 permille.
+    const exact = [_]cap.CpuGroup{.{ .label = "pool", .prefix = "worker", .count = 4, .max_permille = 100 }};
+    _ = try accept(pooled(in_order, in_order, cheap).topology(), poolInput(&exact));
+
+    // One microsecond more on one slot rounds that slot up to 26 permille.
+    try expectRule(.cpu_group, pooled(in_order, in_order, .{ 101, 100, 100, 100 }).topology(), poolInput(&exact));
+
+    // A missing slot is not a cheaper pool.
+    var missing = pooled(in_order, in_order, cheap);
+    missing.n_pds -= 1;
+    missing.n_channels -= 1;
+    try expectRule(.cpu_group, missing.topology(), poolInput(&exact));
+
+    // A slot past the group's count, and a group no PD limit could hold.
+    const short = [_]cap.CpuGroup{.{ .label = "pool", .prefix = "worker", .count = 3, .max_permille = 1000 }};
+    try expectRule(.cpu_group, pooled(in_order, in_order, cheap).topology(), poolInput(&short));
+    const huge = [_]cap.CpuGroup{.{ .label = "pool", .prefix = "worker", .count = 64, .max_permille = 1000 }};
+    try expectRule(.cpu_group, pooled(in_order, in_order, cheap).topology(), poolInput(&huge));
+
+    // The whole-image utilisation stays a report: the group bounds only its members.
+    const m = try accept(pooled(in_order, in_order, cheap).topology(), poolInput(&exact));
+    try testing.expectEqual(2250 + 100, m.utilisation_permille);
 }

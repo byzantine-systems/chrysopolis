@@ -35,6 +35,8 @@
         "arena-mcs0-image"
         "arena-sbc-image"
         "arena-bump-image"
+        "pool-image"
+        "pool-image-nc"
       ];
 
       manifest = pkgs.writeText "testbed-manifest.json" (
@@ -113,6 +115,8 @@
         dontInstall = true;
         env.CHRYSO_FRAME_VECTORS = "${config.packages.frame-vectors}";
         env.CHRYSO_CONDITION_VECTORS = "${config.packages.condition-vectors}";
+        env.CHRYSO_SLOT_VECTORS = "${config.packages.slot-vectors}";
+        env.CHRYSO_LIVE_VECTORS = "${config.packages.live-vectors}";
         buildPhase = ''
           runHook preBuild
           export HOME=$TMPDIR PYTHONPATH=$PWD/src
@@ -124,6 +128,43 @@
           runHook postBuild
         '';
       };
+
+      # A vectors package: the named core modules and the writer, compiled
+      # deterministically, written twice (the second time under another
+      # umask and time zone) and compared, so nondeterminism fails the build.
+      vectors =
+        {
+          name,
+          modules,
+          writer,
+        }:
+        pkgs.stdenvNoCC.mkDerivation {
+          name = "chrysopolis-${name}-vectors";
+          src = lib.fileset.toSource {
+            root = ../apps/chryso_core;
+            fileset = lib.fileset.unions (
+              map (m: ../apps/chryso_core/src + "/${m}.erl") modules
+              ++ [ (../apps/chryso_core/test + "/${writer}.erl") ]
+            );
+          };
+          nativeBuildInputs = [ pkgs.beamPackages.erlang ];
+          dontConfigure = true;
+          buildPhase = ''
+            runHook preBuild
+            mkdir ebin first second
+            erlc -o ebin +deterministic +warnings_as_errors src/*.erl test/${writer}.erl
+            erl -noshell -pa ebin -eval 'ok = ${writer}:write("first"), halt().'
+            (cd second && umask 077 && TZ=Pacific/Kiritimati \
+              erl -noshell -pa ../ebin -eval 'ok = ${writer}:write("."), halt().')
+            diff -r first second
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            cp -r first $out
+            runHook postInstall
+          '';
+        };
     in
     {
       packages.testbed-manifest = manifest;
@@ -214,6 +255,7 @@
           fileset = pkgs.lib.fileset.unions [
             ../apps/chryso_core/src/chryso_condition.erl
             ../apps/chryso_core/src/chryso_observe.erl
+            ../apps/chryso_core/src/chryso_stamp.erl
             ../apps/chryso_core/test/chryso_condition_vectors.erl
           ];
         };
@@ -223,7 +265,8 @@
           runHook preBuild
           mkdir ebin first second
           erlc -o ebin +deterministic +warnings_as_errors \
-            src/chryso_observe.erl src/chryso_condition.erl test/chryso_condition_vectors.erl
+            src/chryso_stamp.erl src/chryso_observe.erl src/chryso_condition.erl \
+            test/chryso_condition_vectors.erl
           erl -noshell -pa ebin -eval 'ok = chryso_condition_vectors:write("first"), halt().'
           (cd second && umask 077 && TZ=Pacific/Kiritimati \
             erl -noshell -pa ../ebin -eval 'ok = chryso_condition_vectors:write("."), halt().')
@@ -235,6 +278,22 @@
           cp -r first $out
           runHook postInstall
         '';
+      };
+
+      # Slot conditions from chryso_slot_observe, as chryso_pool_page prints
+      # them, for pool.derive. Generated twice and compared.
+      packages.slot-vectors = vectors {
+        name = "slot";
+        modules = [ "chryso_slot_observe" ];
+        writer = "chryso_slot_vectors";
+      };
+
+      # Seeded chryso_heartbeat traces with the report after every step, for
+      # pool.live_reports. Generated twice and compared.
+      packages.live-vectors = vectors {
+        name = "live";
+        modules = [ "chryso_heartbeat" ];
+        writer = "chryso_live_vectors";
       };
 
       # Console-frame vectors from the Erlang reader. Generated twice and
