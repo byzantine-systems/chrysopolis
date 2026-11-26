@@ -172,12 +172,13 @@ failure(Key, Now, Old, Config) ->
             #{last := Last, attempt := A} -> after_quiet(Now - Last, Clear, A)
         end,
     Failures = recent(Now, previous(Old), Window, Budget),
-    %% A failure reported out of order, before the last one (a crash time read
-    %% back after a restart), never moves the hold earlier nor the last
-    %% failure back. In order, each retry draws its own delay.
+    %% A failure reported out of order, at or before the last one (a crash
+    %% time read back after a restart, or the same crash reported twice),
+    %% never moves the hold earlier nor the last failure back. In order, each
+    %% retry draws its own delay.
     {Last1, Held} =
         case Old of
-            #{last := L, next_at := N} when Now < L ->
+            #{last := L, next_at := N} when Now =< L ->
                 {L, max(N, Now + delay(Key, Attempt, Config))};
             _ ->
                 {Now, Now + delay(Key, Attempt, Config)}

@@ -17,6 +17,7 @@ law, so the test never copies the random draw.
 | Planted defect | Caught by |
 |---|---|
 | a failure reported before the last one shortening the hold | prop_a_late_failure_never_shortens_a_hold |
+| a failure reported at the last one's time shortening the hold (`<` for `=<`) | prop_a_late_failure_never_shortens_a_hold |
 | a quarantine lifted by a later failure | prop_agrees_with_the_history |
 | linear growth | prop_sleeps_double_within_their_jitter |
 | the retry time set at the failure | prop_sleeps_double_within_their_jitter |
@@ -298,7 +299,8 @@ rows({Kind, K}, B, B1) ->
 prop_a_late_failure_never_shortens_a_hold() ->
     ?FORALL(
         {{Config, Events}, Back},
-        {case_(), integer(1, 100000)},
+        %% 0 is a duplicate report of the last failure itself.
+        {case_(), integer(0, 100000)},
         begin
             {B, _} = run(Config, Events),
             Wrong = [
