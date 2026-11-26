@@ -184,8 +184,8 @@ busy_channel_restarts_once(_) ->
         ?_assertEqual(true, sent_as_decided())
     ].
 
-%% The chosen failure: past the top supervisor's intensity (3 in 10 s) the tree
-%% shuts down instead of looping.
+%% The chosen failure: past the drivers' supervisor's intensity (3 in 10 s)
+%% the tree shuts down instead of looping, since the top restarts no half.
 crash_looping_port_stops_the_tree(Sup) ->
     Ref = monitor(process, Sup),
     lists:foreach(

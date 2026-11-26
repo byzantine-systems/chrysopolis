@@ -4,8 +4,17 @@ Reads the application environment, validates it, and starts the tree. A bad
 value fails startup with `{bad_config, Key, Value}` instead of crashing the
 controller later.
 
-Law (`prop_config`): the defaults validate, and a config with exactly one bad
-key fails naming that key.
+The pool starts only with `pool = on`. Its keys are validated either way, so
+a typo is caught before the pool is switched on. `pool_layout` is
+`{Small, Large, ChildBase}`: the counts of each class and Root's child id of
+slot 0 (`interfaces/system_abi.zig`). One rule spans keys: with the pool on,
+`round_ms * hang_rounds` must exceed twice the largest class period
+(`class_period_us`), so a worker that only waits for its next period is
+never judged hung. It fails naming `round_ms`.
+
+Laws (`prop_config`): the defaults validate, a config with exactly one bad
+key fails naming that key, and a pool whose rounds are too short for its
+class period fails naming `round_ms`.
 """.
 -behaviour(application).
 
@@ -22,18 +31,39 @@ key fails naming that key.
     deadline_ms => 1000,
     backoff_ms => {100, 1600},
     settle_ms => 500,
-    floor => 1
+    floor => 1,
+    pool => none,
+    pool_device => chryso_pool_files,
+    pool_layout => {12, 4, 6},
+    round_ms => 1000,
+    round_deadline_ms => 500,
+    hang_rounds => 3,
+    grace_rounds => 1,
+    pool_resync_ms => 1000,
+    start_deadline_ms => 2000,
+    slot_backoff_ms => {100, 5000},
+    slot_budget => 5,
+    slot_window_ms => 60000,
+    degraded_percent => 25,
+    class_period_us => 4000
 }).
+-define(DRIVER_KEYS, [device, drivers, scan_ms, deadline_ms, backoff_ms, settle_ms, floor]).
+%% Root's child ids end below 63 (Microkit's channel and child id limit).
+-define(CHILD_LIMIT, 63).
 
--doc "A validated configuration: the device module and the controller's config.".
--type settings() :: #{device := module(), controller := chryso_lifecycle_ctl:config()}.
+-doc "A validated configuration: Root's device module, the drivers' config and the pool's.".
+-type settings() :: #{
+    device := module(),
+    controller := chryso_lifecycle_ctl:config(),
+    pool := none | chryso_slots:config()
+}.
 
 -doc false.
 -spec start(application:start_type(), term()) -> supervisor:startlink_ret().
 start(_Type, _Args) ->
     case validate(config()) of
-        {ok, #{device := Device, controller := Config}} ->
-            chryso_orchestrator_sup:start_link(Device, Config);
+        {ok, #{device := Device, controller := Config, pool := Pool}} ->
+            chryso_orchestrator_sup:start_link(Device, Config, Pool);
         {error, _} = Error ->
             Error
     end.
@@ -63,10 +93,52 @@ validate(Config) ->
     ],
     case Bad of
         [] ->
-            {Device, Controller} = maps:take(device, maps:with(maps:keys(?DEFAULTS), Config)),
-            {ok, #{device => Device, controller => Controller}};
+            {Device, Controller} = maps:take(device, maps:with(?DRIVER_KEYS, Config)),
+            case pool(Config) of
+                {ok, Pool} -> {ok, #{device => Device, controller => Controller, pool => Pool}};
+                {error, _} = Error -> Error
+            end;
         [{K, V} | _] ->
             {error, {bad_config, K, V}}
+    end.
+
+%% The pool's config from keys already valid one by one, or the cross-key
+%% rule's failure.
+-spec pool(#{atom() => term()}) -> {ok, none | chryso_slots:config()} | {error, term()}.
+pool(#{pool := none}) ->
+    {ok, none};
+pool(#{pool := on} = C) ->
+    #{round_ms := Round, hang_rounds := Hang, class_period_us := Period} = C,
+    case Round * Hang * 1000 > 2 * Period of
+        false ->
+            {error, {bad_config, round_ms, Round}};
+        true ->
+            {Small, Large, Base} = maps:get(pool_layout, C),
+            {First, Cap} = maps:get(slot_backoff_ms, C),
+            {ok, #{
+                device => maps:get(pool_device, C),
+                layout => #{
+                    classes => lists:duplicate(Small, 0) ++ lists:duplicate(Large, 1),
+                    child_base => Base
+                },
+                round_ms => Round,
+                round_deadline_ms => maps:get(round_deadline_ms, C),
+                hang_rounds => Hang,
+                grace_rounds => maps:get(grace_rounds, C),
+                resync_ms => maps:get(pool_resync_ms, C),
+                start_deadline_ms => maps:get(start_deadline_ms, C),
+                backoff => #{
+                    first_ms => First,
+                    cap_ms => Cap,
+                    jitter => full,
+                    clear_ms => maps:get(slot_window_ms, C),
+                    budget => maps:get(slot_budget, C),
+                    window_ms => maps:get(slot_window_ms, C),
+                    reset_on_success => false,
+                    seed => 0
+                },
+                degraded_percent => maps:get(degraded_percent, C)
+            }}
     end.
 
 -spec valid(atom(), term()) -> boolean().
@@ -80,6 +152,30 @@ valid(backoff_ms, {First, Largest}) when ?IS_POS(First), ?IS_POS(Largest) ->
 valid(K, V) when (K =:= scan_ms orelse K =:= deadline_ms), ?IS_POS(V) ->
     true;
 valid(K, V) when (K =:= settle_ms orelse K =:= floor), ?IS_NON_NEG(V) ->
+    true;
+valid(pool, V) ->
+    V =:= none orelse V =:= on;
+valid(pool_device, V) when is_atom(V) ->
+    V =/= missing;
+valid(pool_layout, {Small, Large, Base}) when
+    ?IS_NON_NEG(Small), ?IS_NON_NEG(Large), ?IS_NON_NEG(Base)
+->
+    Small + Large > 0 andalso Base + Small + Large =< ?CHILD_LIMIT;
+valid(slot_backoff_ms, {First, Cap}) when ?IS_POS(First), ?IS_POS(Cap) ->
+    First =< Cap andalso Cap =< 16#FFFFFFFF;
+valid(slot_budget, V) ->
+    V =:= infinity orelse ?IS_POS(V);
+valid(hang_rounds, V) when is_integer(V) ->
+    V >= 2;
+valid(grace_rounds, V) when ?IS_NON_NEG(V) ->
+    true;
+valid(degraded_percent, V) when is_integer(V) ->
+    V >= 0 andalso V =< 100;
+valid(K, V) when
+    (K =:= round_ms orelse K =:= round_deadline_ms orelse K =:= pool_resync_ms orelse
+        K =:= start_deadline_ms orelse K =:= slot_window_ms orelse K =:= class_period_us),
+    ?IS_POS(V)
+->
     true;
 valid(_Key, _Value) ->
     false.

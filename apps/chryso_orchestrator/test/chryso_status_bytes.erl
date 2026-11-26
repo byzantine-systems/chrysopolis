@@ -44,11 +44,12 @@ tear(Bytes) ->
 
 row(none, Zero) ->
     Zero;
-row(#{state := State, lifetime := L, budget := B, last_restart := T}, Zero) ->
+row(#{state := State, lifetime := L, budget := B, last_restart := T} = Row, Zero) ->
     Zero#{
         state := chryso_abi_codec:root_child_wire_state_value(State),
         desired := ?CHRYSO_ROOT_DESIRED_RUNNING,
         lifetime_count := L,
         effective_budget := B,
-        last_restart_ticks := T
+        last_restart_ticks := T,
+        slot_generation := maps:get(slot_generation, Row, 0)
     }.

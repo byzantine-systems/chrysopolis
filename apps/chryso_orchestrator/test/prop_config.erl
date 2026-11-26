@@ -1,23 +1,60 @@
 -module(prop_config).
 -moduledoc """
-Law of `chryso_orchestrator_app:validate/1`: the defaults validate, and a
-config with exactly one bad key fails naming that key.
+Laws of `chryso_orchestrator_app:validate/1`: the defaults validate (with
+the pool off and on), a config with exactly one bad key fails naming that
+key, and with the pool on, rounds too short for the class period fail
+naming `round_ms` while rounds just long enough pass.
 
 | Planted defect | Caught by |
 |---|---|
 | `backoff_ms` accepted with `First > Largest` | prop_one_bad_key_is_named |
 | `backoff_ms` accepted with a largest wait past 2^32 - 1 | prop_one_bad_key_is_named |
+| a pool layout whose last child passes Microkit's id limit accepted | prop_one_bad_key_is_named |
+| the cross-key rule with `>=` for `>` | prop_rounds_outlast_the_class_period |
 """.
 -include_lib("proper/include/proper.hrl").
 
--export([prop_defaults_validate/0, prop_one_bad_key_is_named/0]).
+-export([
+    prop_defaults_validate/0, prop_one_bad_key_is_named/0, prop_rounds_outlast_the_class_period/0
+]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
 prop_defaults_validate() ->
     ?FORALL(
         _,
         integer(),
-        element(1, chryso_orchestrator_app:validate(chryso_orchestrator_app:config())) =:= ok
+        begin
+            Config = chryso_orchestrator_app:config(),
+            {ok, #{pool := none}} = chryso_orchestrator_app:validate(Config),
+            {ok, #{pool := #{layout := #{classes := Classes}}}} =
+                chryso_orchestrator_app:validate(Config#{pool := on}),
+            length(Classes) =:= 16
+        end
+    ).
+
+%% With the pool on: Round * Hang * 1000 against twice the class period, at
+%% the boundary and on either side of it.
+prop_rounds_outlast_the_class_period() ->
+    ?FORALL(
+        {Round, Hang, Delta},
+        {integer(1, 50), integer(2, 6), integer(-1, 1)},
+        begin
+            %% The period that puts Round * Hang * 1000 exactly at 2 * Period
+            %% plus Delta * 2 microseconds.
+            Period = (Round * Hang * 1000 - Delta * 2) div 2,
+            Config = (chryso_orchestrator_app:config())#{
+                pool := on, round_ms := Round, hang_rounds := Hang, class_period_us := Period
+            },
+            Want = Round * Hang * 1000 > 2 * Period,
+            Got = chryso_orchestrator_app:validate(Config),
+            collect(
+                Want,
+                case Want of
+                    true -> element(1, Got) =:= ok;
+                    false -> Got =:= {error, {bad_config, round_ms, Round}}
+                end
+            )
+        end
     ).
 
 prop_one_bad_key_is_named() ->
@@ -34,7 +71,29 @@ prop_one_bad_key_is_named() ->
     ).
 
 keys() ->
-    [device, drivers, scan_ms, deadline_ms, backoff_ms, settle_ms, floor].
+    [
+        device,
+        drivers,
+        scan_ms,
+        deadline_ms,
+        backoff_ms,
+        settle_ms,
+        floor,
+        pool,
+        pool_device,
+        pool_layout,
+        round_ms,
+        round_deadline_ms,
+        hang_rounds,
+        grace_rounds,
+        pool_resync_ms,
+        start_deadline_ms,
+        slot_backoff_ms,
+        slot_budget,
+        slot_window_ms,
+        degraded_percent,
+        class_period_us
+    ].
 
 %% A value outside the key's domain, at a boundary where one exists.
 bad(device) ->
@@ -48,4 +107,29 @@ bad(backoff_ms) ->
         elements([{A, B}, {0, 5}, 100, {1, 16#100000000}])
     );
 bad(K) when K =:= scan_ms; K =:= deadline_ms -> elements([0, -1, ten]);
-bad(K) when K =:= settle_ms; K =:= floor -> elements([-1, half]).
+bad(K) when K =:= settle_ms; K =:= floor -> elements([-1, half]);
+bad(pool) ->
+    elements([off, true, "on"]);
+bad(pool_device) ->
+    elements([missing, 7, "chryso_pool_files"]);
+bad(pool_layout) ->
+    elements([{0, 0, 6}, {-1, 4, 6}, {12, 4, 48}, {12, 4}, layout]);
+bad(slot_backoff_ms) ->
+    elements([{5, 4}, {0, 5}, {1, 16#100000000}, 100]);
+bad(slot_budget) ->
+    elements([0, -1, many]);
+bad(hang_rounds) ->
+    elements([1, 0, three]);
+bad(grace_rounds) ->
+    elements([-1, none]);
+bad(degraded_percent) ->
+    elements([-1, 101, half]);
+bad(K) when
+    K =:= round_ms;
+    K =:= round_deadline_ms;
+    K =:= pool_resync_ms;
+    K =:= start_deadline_ms;
+    K =:= slot_window_ms;
+    K =:= class_period_us
+->
+    elements([0, -1, ten]).

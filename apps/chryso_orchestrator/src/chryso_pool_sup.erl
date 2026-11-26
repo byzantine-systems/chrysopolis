@@ -1,0 +1,54 @@
+-module(chryso_pool_sup).
+-moduledoc """
+The pool, `rest_for_one`, in dependency order:
+
+1. `chryso_pool_port`, the one owner of `/dev/chrysopool`.
+2. `chryso_slot_sup`, the slot controllers, which read and bump through it.
+3. `chryso_slot_keeper`, which starts and watches them.
+4. `chryso_pool_operator`, which keeps one controller per slot through it.
+
+A port crash restarts everything after it, each controller starting again
+from what it reads. A keeper crash restarts the keeper and the operator, and
+leaves the slot controllers running: the new keeper adopts them. An operator
+crash restarts only the operator, which reads back the keeper's crash times.
+""".
+-behaviour(supervisor).
+
+-export([start_link/1, init/1]).
+
+-doc "Start the pool from a validated `Config`.".
+-spec start_link(Config :: chryso_slots:config()) -> supervisor:startlink_ret().
+start_link(Config) ->
+    supervisor:start_link({local, ?MODULE}, ?MODULE, Config).
+
+-doc false.
+-spec init(chryso_slots:config()) -> {ok, {supervisor:sup_flags(), [supervisor:child_spec()]}}.
+init(#{device := Device, layout := Layout} = Config) ->
+    Flags = #{strategy => rest_for_one, intensity => 3, period => 10},
+    Children = [
+        #{
+            id => chryso_pool_port,
+            start => {chryso_pool_port, start_link, [Device, Layout]},
+            shutdown => 2000
+        },
+        #{
+            id => chryso_slot_sup,
+            start => {chryso_slot_sup, start_link, [Config]},
+            type => supervisor,
+            shutdown => infinity
+        },
+        #{
+            id => chryso_slot_keeper,
+            start => {chryso_slot_keeper, start_link, [chryso_slots:slots(Config)]},
+            shutdown => 2000
+        },
+        #{
+            id => chryso_pool_operator,
+            start =>
+                {chryso_controller, start_link, [
+                    chryso_pool_operator, chryso_slots:operator_spec(Config)
+                ]},
+            shutdown => 2000
+        }
+    ],
+    {ok, {Flags, Children}}.
