@@ -50,14 +50,13 @@
             root = ../apps;
             fileset = pkgs.lib.fileset.unions [
               ../apps/rebar.config
+              ../apps/rebar.config.script
               ../apps/rebar.lock
-              ../apps/chryso_abi/rebar.config
               ../apps/chryso_abi/rebar.config.script
               ../apps/chryso_abi/src
               ../apps/chryso_abi/test
               ../apps/chryso_core/src
               ../apps/chryso_core/test
-              ../apps/chryso_orchestrator/rebar.config
               ../apps/chryso_orchestrator/rebar.config.script
               ../apps/chryso_orchestrator/src
               ../apps/chryso_orchestrator/test

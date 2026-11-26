@@ -1,3 +1,7 @@
+%% The driver orchestrator, inside the umbrella (../rebar.config holds the
+%% shared settings). rebar.config.script adds the generated codec's header.
+%% There is no rebar.config here on purpose: a tool that takes the nearest
+%% rebar.config as the project root then finds the umbrella's, not this app's.
 %% orchestrator_abi.hrl is generated and copied in by chryso_abi's
 %% rebar.config.script, under that app's _build. The path is taken from this
 %% script's directory, since rebar3 may run from the umbrella above.

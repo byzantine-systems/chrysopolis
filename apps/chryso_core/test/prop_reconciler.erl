@@ -383,7 +383,9 @@ pool_fixed() ->
         %% A lost start whose controller came up: the next reading settles it.
         {pool_set, P, [observe, {answer, lost_up}, observe]},
         %% A crash reported after its backoff passed: the restart goes out.
-        {pool_set, P, [observe, {answer, ok}, {tick, 1000}, {old_crash, 0, 1000}]}
+        {pool_set, P, [observe, {answer, ok}, {tick, 1000}, {old_crash, 0, 1000}]},
+        %% Crash times read back while idle, readable and not.
+        {pool_set, P, [{recover, readable}, {recover, unreadable}]}
     ].
 
 %% --- running ----------------------------------------------------------------
