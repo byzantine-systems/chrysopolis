@@ -8,6 +8,11 @@ fails, never skips, when it is missing.
 Beyond the verdict, every canonical image (all reserved bytes zero) must
 survive decode then encode byte for byte, so Erlang places each field where
 the model does, and every decoder must agree with its checker.
+
+Split law: for every journal vector, the whole-page verdict is the first
+failure, by class precedence, of `check_*_header/1` and `check_*_entry/2`
+over each live sequence, and `ok` exactly when all of them are (planted: an
+entry rule left out of the split; the split's entry offset off by one entry).
 """.
 %% EUnit exports the test functions; they need no spec or doc.
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
@@ -72,7 +77,44 @@ check_vector(
     case V of
         #{canonical := true} -> ?assertEqual(Bytes, roundtrip(Checker, Bytes));
         #{canonical := false} -> ok
+    end,
+    case Checker of
+        request_journal -> ?assertEqual(Expect, split(Checker, Bytes));
+        completion_journal -> ?assertEqual(Expect, split(Checker, Bytes));
+        _ -> ok
     end.
+
+%% The split checkers' verdict on a whole page: the header's, then each live
+%% entry's in sequence order, the first failure by class precedence.
+split(Checker, <<_:24/binary, Head:64/little, _/binary>> = B) ->
+    Live = min(Head, 15),
+    Verdicts =
+        [split_header(Checker, B)] ++
+            [split_entry(Checker, B, Seq) || Seq <- lists:seq(Head - Live + 1, Head), Live > 0],
+    first_by_precedence(Verdicts);
+split(Checker, B) ->
+    split_header(Checker, B).
+
+split_header(request_journal, B) -> chryso_abi_codec:check_request_journal_header(B);
+split_header(completion_journal, B) -> chryso_abi_codec:check_completion_journal_header(B).
+
+split_entry(request_journal, B, Seq) -> chryso_abi_codec:check_request_journal_entry(B, Seq);
+split_entry(completion_journal, B, Seq) -> chryso_abi_codec:check_completion_journal_entry(B, Seq).
+
+first_by_precedence(Verdicts) ->
+    case [V || V <- Verdicts, V =/= ok] of
+        [] -> ok;
+        Failures -> hd(lists:sort(fun(A, B) -> rank(A) =< rank(B) end, Failures))
+    end.
+
+rank({error, size}) -> 0;
+rank({error, magic}) -> 1;
+rank({error, version}) -> 2;
+rank({error, torn}) -> 3;
+rank({error, checksum}) -> 4;
+rank({error, reserved}) -> 5;
+rank({error, unknown_kind}) -> 6;
+rank({error, range}) -> 7.
 
 %% Manifest words map onto known atoms only; nothing is created from input.
 checker(<<"root_status_page">>) -> root_status_page;
@@ -82,6 +124,10 @@ checker(<<"ctl_command">>) -> ctl_command;
 checker(<<"ctl_reply">>) -> ctl_reply;
 checker(<<"pool_command">>) -> pool_command;
 checker(<<"pool_reply">>) -> pool_reply;
+checker(<<"pool_empty_body">>) -> pool_empty_body;
+checker(<<"pool_commit_body">>) -> pool_commit_body;
+checker(<<"pool_ack_body">>) -> pool_ack_body;
+checker(<<"pool_publish_body">>) -> pool_publish_body;
 checker(<<"arena_status">>) -> arena_status;
 checker(<<"erts_args">>) -> erts_args;
 checker(<<"worker_identity">>) -> worker_identity;
@@ -109,6 +155,10 @@ check(ctl_command, B, _) -> chryso_abi_codec:check_ctl_command(B);
 check(ctl_reply, B, _) -> chryso_abi_codec:check_ctl_reply(B);
 check(pool_command, B, _) -> chryso_abi_codec:check_pool_command(B);
 check(pool_reply, B, _) -> chryso_abi_codec:check_pool_reply(B);
+check(pool_empty_body, B, _) -> chryso_abi_codec:check_pool_empty_body(B);
+check(pool_commit_body, B, _) -> chryso_abi_codec:check_pool_commit_body(B);
+check(pool_ack_body, B, _) -> chryso_abi_codec:check_pool_ack_body(B);
+check(pool_publish_body, B, _) -> chryso_abi_codec:check_pool_publish_body(B);
 check(arena_status, B, _) -> chryso_abi_codec:check_arena_status(B);
 check(erts_args, B, _) -> chryso_abi_codec:check_erts_args(B);
 check(worker_identity, B, _) -> chryso_abi_codec:check_worker_identity(B);
@@ -137,6 +187,10 @@ decode(ctl_command, B) -> chryso_abi_codec:decode_ctl_command(B);
 decode(ctl_reply, B) -> chryso_abi_codec:decode_ctl_reply(B);
 decode(pool_command, B) -> chryso_abi_codec:decode_pool_command(B);
 decode(pool_reply, B) -> chryso_abi_codec:decode_pool_reply(B);
+decode(pool_empty_body, B) -> chryso_abi_codec:decode_pool_empty_body(B);
+decode(pool_commit_body, B) -> chryso_abi_codec:decode_pool_commit_body(B);
+decode(pool_ack_body, B) -> chryso_abi_codec:decode_pool_ack_body(B);
+decode(pool_publish_body, B) -> chryso_abi_codec:decode_pool_publish_body(B);
 decode(arena_status, B) -> chryso_abi_codec:decode_arena_status(B);
 decode(erts_args, B) -> chryso_abi_codec:decode_erts_args(B);
 decode(worker_identity, B) -> chryso_abi_codec:decode_worker_identity(B);
@@ -156,6 +210,14 @@ roundtrip(pool_command, B) ->
     chryso_abi_codec:pool_command_to_binary(chryso_abi_codec:pool_command_from_binary(B));
 roundtrip(pool_reply, B) ->
     chryso_abi_codec:pool_reply_to_binary(chryso_abi_codec:pool_reply_from_binary(B));
+roundtrip(pool_empty_body, B) ->
+    chryso_abi_codec:pool_empty_body_to_binary(chryso_abi_codec:pool_empty_body_from_binary(B));
+roundtrip(pool_commit_body, B) ->
+    chryso_abi_codec:pool_commit_body_to_binary(chryso_abi_codec:pool_commit_body_from_binary(B));
+roundtrip(pool_ack_body, B) ->
+    chryso_abi_codec:pool_ack_body_to_binary(chryso_abi_codec:pool_ack_body_from_binary(B));
+roundtrip(pool_publish_body, B) ->
+    chryso_abi_codec:journal_entry_to_binary(chryso_abi_codec:journal_entry_from_binary(B));
 roundtrip(arena_status, B) ->
     chryso_abi_codec:arena_status_to_binary(chryso_abi_codec:arena_status_from_binary(B));
 roundtrip(erts_args, B) ->

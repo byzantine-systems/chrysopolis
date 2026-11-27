@@ -326,8 +326,7 @@ const pool_command_rules = [_]Rule{
     rule(.version, .whole, .{ .version = .{ .int = int(abi.PoolCommand, "version"), .value = abi.abi_version } }),
     rule(.reserved, .whole, .{ .zero = span(abi.PoolCommand, "reserved0") }),
     rule(.reserved, .whole, .{ .zero = span(abi.PoolCommand, "reserved1") }),
-    // Only BUMP_ROUND exists, and it carries no body.
-    rule(.reserved, .whole, .{ .zero = span(abi.PoolCommand, "body") }),
+    // The body is the op's own record, checked by its own checker below.
     rule(.unknown_kind, .whole, .{ .member = .{ .int = int(abi.PoolCommand, "op"), .enumeration = "PoolOp", .reject_zero = true } }),
 };
 
@@ -337,6 +336,36 @@ const pool_reply_rules = [_]Rule{
     rule(.reserved, .whole, .{ .zero = span(abi.PoolReply, "reserved0") }),
     rule(.reserved, .whole, .{ .zero = span(abi.PoolReply, "reserved") }),
     rule(.unknown_kind, .whole, .{ .member = .{ .int = int(abi.PoolReply, "result"), .enumeration = "PoolResult", .reject_zero = true } }),
+};
+
+const pool_empty_body_rules = [_]Rule{
+    rule(.reserved, .whole, .{ .zero = span(abi.PoolEmptyBody, "reserved") }),
+};
+
+const pool_commit_body_rules = [_]Rule{
+    rule(.reserved, .whole, .{ .zero = span(abi.PoolCommitBody, "reserved") }),
+};
+
+const pool_ack_body_rules = [_]Rule{
+    // An ack only moves forward, so it is never zero: a zero reads as torn,
+    // as a zero journal generation does.
+    rule(.torn, .whole, .{ .nonzero = int(abi.PoolAckBody, "ack") }),
+    rule(.reserved, .whole, .{ .zero = span(abi.PoolAckBody, "reserved") }),
+};
+
+/// A request entry as the BEAM hands it to beam_server: the request journal's
+/// entry rules, plus `generation` and `sequence` zero, since the journal
+/// fills both when it publishes.
+const pool_publish_body_rules = [_]Rule{
+    rule(.reserved, .whole, .{ .zero = span(Entry, "generation") }),
+    rule(.reserved, .whole, .{ .zero = span(Entry, "sequence") }),
+    rule(.reserved, .whole, .{ .zero = span(Entry, "flags") }),
+    rule(.reserved, .whole, .{ .zero = span(Entry, "reserved0") }),
+    rule(.reserved, .whole, .{ .zero = span(Entry, "reserved1") }),
+    rule(.reserved, .whole, .{ .zero = span(Entry, "status") }),
+    rule(.reserved, .whole, .{ .payload_tail = .{ .length = int(Entry, "payload_length"), .payload = span(Entry, "payload") } }),
+    rule(.unknown_kind, .whole, .{ .member = .{ .int = int(Entry, "kind"), .enumeration = "RequestKind", .reject_zero = true } }),
+    rule(.range, .whole, .{ .at_most = .{ .int = int(Entry, "payload_length"), .value = abi.journal_payload_size } }),
 };
 
 const arena_status_rules = [_]Rule{
@@ -440,6 +469,10 @@ pub const checkers = [_]Checker{
     .{ .name = "erts_args", .record = "ErtsArgs", .size = @sizeOf(abi.ErtsArgs), .rules = &erts_args_rules },
     .{ .name = "pool_command", .record = "PoolCommand", .size = @sizeOf(abi.PoolCommand), .rules = &pool_command_rules },
     .{ .name = "pool_reply", .record = "PoolReply", .size = @sizeOf(abi.PoolReply), .rules = &pool_reply_rules },
+    .{ .name = "pool_empty_body", .record = "PoolEmptyBody", .size = @sizeOf(abi.PoolEmptyBody), .rules = &pool_empty_body_rules },
+    .{ .name = "pool_commit_body", .record = "PoolCommitBody", .size = @sizeOf(abi.PoolCommitBody), .rules = &pool_commit_body_rules },
+    .{ .name = "pool_ack_body", .record = "PoolAckBody", .size = @sizeOf(abi.PoolAckBody), .rules = &pool_ack_body_rules },
+    .{ .name = "pool_publish_body", .record = "JournalEntry", .size = @sizeOf(Entry), .rules = &pool_publish_body_rules },
 };
 
 pub fn findChecker(list: []const Checker, name: []const u8) ?Checker {
@@ -810,7 +843,7 @@ test "check tables are valid and cover every reserved span" {
     var diagnostic: abi.Diagnostic = .{};
     try validate(&diagnostic);
     try std.testing.expectEqualStrings("", diagnostic.path);
-    try std.testing.expectEqual(@as(usize, 13), checkers.len);
+    try std.testing.expectEqual(@as(usize, 17), checkers.len);
     try std.testing.expectEqual(@as(usize, 5048), status_events.window.base);
     try std.testing.expectEqual(@as(usize, 64), spec_bank.selected.base);
     try std.testing.expectEqual(@as(usize, 2016), spec_bank.selected.stride);

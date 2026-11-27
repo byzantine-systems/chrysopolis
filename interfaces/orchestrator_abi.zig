@@ -306,6 +306,69 @@ pub const slot_transitions = [_]Transition{
     .{ .from = .quarantined, .to = .gone, .event = .lifetime_exhausted },
 };
 
+/// What became of one journal request, as the BEAM's ledger
+/// (`chryso_request`) records it. `queued` waits in the BEAM, `published`
+/// sits in the request journal, `active` was taken by the worker (its
+/// `request_ack` reached the entry). `completed`, `cancelled`, `expired` and
+/// `unknown` are terminal: `cancelled` never ran and only a cancel produces
+/// it, `expired` reached its deadline before it was published, and `unknown`
+/// was in flight when its slot was lost, so it may or may not have run.
+pub const RequestState = enum(u8) {
+    unset = 0,
+    queued = 1,
+    published = 2,
+    active = 3,
+    completed = 4,
+    cancelled = 5,
+    expired = 6,
+    unknown = 7,
+};
+
+/// What moves a request. `publish` puts it in the journal; `publish_taken`
+/// puts it there at or below an ack the worker already showed, so it is
+/// active at once; `ack` is the worker's `request_ack` reaching it.
+/// `complete` is a completion other than `cancelled`, `complete_cancelled`
+/// the worker's `cancelled` answer to a CANCEL the BEAM published. `cancel`
+/// settles a request the worker never saw, `expire` one whose deadline
+/// passed while queued, and `lose` the loss of the slot.
+pub const RequestEvent = enum(u8) {
+    publish = 1,
+    publish_taken = 2,
+    ack = 3,
+    complete = 4,
+    complete_cancelled = 5,
+    cancel = 6,
+    expire = 7,
+    lose = 8,
+};
+
+pub const RequestTransition = struct {
+    from: RequestState,
+    to: RequestState,
+    event: RequestEvent,
+};
+
+/// The terminal request states: no row leaves them.
+pub const request_terminal = [_]RequestState{ .completed, .cancelled, .expired, .unknown };
+
+/// Every legal request edge; (from, event) is unique, and nothing leaves a
+/// terminal state, so an id reaches at most one terminal state. Both the
+/// worker (`suite_exec`) and the ledger (`chryso_request:transitions/0`) are
+/// held to this table.
+pub const request_transitions = [_]RequestTransition{
+    .{ .from = .queued, .to = .published, .event = .publish },
+    .{ .from = .queued, .to = .active, .event = .publish_taken },
+    .{ .from = .queued, .to = .cancelled, .event = .cancel },
+    .{ .from = .queued, .to = .expired, .event = .expire },
+    .{ .from = .published, .to = .active, .event = .ack },
+    .{ .from = .published, .to = .completed, .event = .complete },
+    .{ .from = .published, .to = .cancelled, .event = .complete_cancelled },
+    .{ .from = .published, .to = .unknown, .event = .lose },
+    .{ .from = .active, .to = .completed, .event = .complete },
+    .{ .from = .active, .to = .cancelled, .event = .complete_cancelled },
+    .{ .from = .active, .to = .unknown, .event = .lose },
+};
+
 pub const Diagnostic = struct {
     path: []const u8 = "",
     invariant: []const u8 = "",
@@ -320,6 +383,18 @@ pub const RawTransition = struct {
 pub const raw_transitions = blk: {
     var rows: [slot_transitions.len]RawTransition = undefined;
     for (slot_transitions, 0..) |row, i| {
+        rows[i] = .{
+            .from = @intFromEnum(row.from),
+            .to = @intFromEnum(row.to),
+            .event = @intFromEnum(row.event),
+        };
+    }
+    break :blk rows;
+};
+
+pub const raw_request_transitions = blk: {
+    var rows: [request_transitions.len]RawTransition = undefined;
+    for (request_transitions, 0..) |row, i| {
         rows[i] = .{
             .from = @intFromEnum(row.from),
             .to = @intFromEnum(row.to),
@@ -352,6 +427,36 @@ pub fn validateTransitions(rows: []const RawTransition, diagnostic: *Diagnostic)
         for (rows[0..i]) |previous| {
             if (row.from == previous.from and row.event == previous.event) {
                 diagnostic.* = .{ .path = "slot_transitions", .invariant = "unique from/event" };
+                return error.DuplicateTransition;
+            }
+        }
+    }
+}
+
+/// The request table's rules: declared nonzero states and declared events,
+/// (from, event) unique, and no row leaving a terminal state.
+pub fn validateRequestTransitions(rows: []const RawTransition, diagnostic: *Diagnostic) !void {
+    diagnostic.* = .{};
+    for (rows, 0..) |row, i| {
+        if (!enumContains(RequestState, row.from) or !enumContains(RequestState, row.to) or
+            row.from == @intFromEnum(RequestState.unset) or row.to == @intFromEnum(RequestState.unset))
+        {
+            diagnostic.* = .{ .path = "request_transitions", .invariant = "declared nonzero state" };
+            return error.InvalidTransitionPhase;
+        }
+        if (!enumContains(RequestEvent, row.event)) {
+            diagnostic.* = .{ .path = "request_transitions", .invariant = "declared event" };
+            return error.InvalidTransitionEvent;
+        }
+        for (request_terminal) |terminal| {
+            if (row.from == @intFromEnum(terminal)) {
+                diagnostic.* = .{ .path = "request_transitions", .invariant = "terminal states absorb" };
+                return error.TerminalTransition;
+            }
+        }
+        for (rows[0..i]) |previous| {
+            if (row.from == previous.from and row.event == previous.event) {
+                diagnostic.* = .{ .path = "request_transitions", .invariant = "unique from/event" };
                 return error.DuplicateTransition;
             }
         }
@@ -503,9 +608,27 @@ pub const SpecBank = extern struct {
 
 /// `PoolCommand.op`: what the BEAM asks of one pool slot through
 /// /dev/chrysopool. Later ops append; none moves the record.
+///
+/// - `commit_identity` writes the slot's identity at a new generation and
+///   restarts its request journal, only while Root holds the slot stopped.
+/// - `publish_request` publishes one request entry into the slot's request
+///   journal against the worker's `request_ack`, and notifies the worker.
+/// - `ack_completion` moves the BEAM's `completion_ack` forward, never past
+///   the worker's completion head, and notifies the worker (it may have been
+///   waiting for completion credit).
+/// - `hint` notifies the worker when a request it has not taken waits, or
+///   when its status page shows jobs it left queued (a worker returns after
+///   a bounded number of batches per wake and cannot wake itself), and does
+///   nothing otherwise. Notifications are hints, so a hint is safe to
+///   repeat; it is how the BEAM's scan tick reaches a worker that has no
+///   timer of its own.
 pub const PoolOp = enum(u16) {
     unset = 0,
     bump_round = 1,
+    commit_identity = 2,
+    publish_request = 3,
+    ack_completion = 4,
+    hint = 5,
 };
 
 /// `PoolReply.result`: beam_server's decision on a pool command, made from
@@ -518,6 +641,18 @@ pub const PoolResult = enum(u16) {
     invalid_identity = 4,
     stale = 5,
     exhausted = 6,
+    /// publish_request: no credit, the worker has not taken enough.
+    full = 7,
+    /// A position the peer wrote contradicts the journal (an ack past the
+    /// head, or more than capacity behind it). Nothing was written.
+    corrupt = 8,
+    /// publish_request: the entry breaks a request journal rule.
+    invalid_entry = 9,
+    /// commit_identity: Root's page does not show the slot stopped, or
+    /// could not be read.
+    not_stopped = 10,
+    /// hint: no request waits, so no notification was sent.
+    idle = 11,
 };
 
 pub const SpecPage = extern struct {
@@ -575,8 +710,10 @@ pub const CtlReply = extern struct {
 /// of the slot's identity page and, only when the slot exists, its identity
 /// is valid, names that slot and carries that generation, and the round is
 /// below its maximum, raises the identity's `round` by one and notifies the
-/// worker. `body` carries a journal entry for the ops that publish one and
-/// is zero for BUMP_ROUND.
+/// worker. `body` is the op's own record: `PoolEmptyBody` for BUMP_ROUND and
+/// HINT, `PoolCommitBody`, `JournalEntry` (with `generation` and `sequence`
+/// zero, which the journal fills) for PUBLISH_REQUEST, and `PoolAckBody`.
+/// Each has its own generated checker, chosen by `op`.
 pub const PoolCommand = extern struct {
     magic: u64,
     version: u16,
@@ -591,7 +728,12 @@ pub const PoolCommand = extern struct {
 /// The answer to one PoolCommand, read back from /dev/chrysopool. For
 /// BUMP_ROUND: the slot and generation decided on, the round now in the
 /// identity page (unchanged on a refusal), and the counter value when it
-/// was raised (zero on a refusal).
+/// was raised (zero on a refusal). `value` is the op's own answer: the
+/// sequence published (PUBLISH_REQUEST), or for a PUBLISH_REQUEST the
+/// journal refused (full, corrupt, exhausted, invalid_entry) the worker's
+/// request_ack it was judged against, since the worker may move it right
+/// after; the ack now stored (ACK_COMPLETION); the request head (HINT); zero
+/// otherwise.
 pub const PoolReply = extern struct {
     magic: u64,
     version: u16,
@@ -601,7 +743,27 @@ pub const PoolReply = extern struct {
     generation: u64,
     round: u64,
     ticks: u64,
-    reserved: [24]u8 = [_]u8{0} ** 24,
+    value: u64,
+    reserved: [16]u8 = [_]u8{0} ** 16,
+};
+
+/// `PoolCommand.body` for BUMP_ROUND and HINT: nothing.
+pub const PoolEmptyBody = extern struct {
+    reserved: [256]u8 = [_]u8{0} ** 256,
+};
+
+/// `PoolCommand.body` for COMMIT_IDENTITY: the workload the new generation
+/// runs. Slot and class come from the command and the pool's layout.
+pub const PoolCommitBody = extern struct {
+    workload_ref: u64,
+    reserved: [248]u8 = [_]u8{0} ** 248,
+};
+
+/// `PoolCommand.body` for ACK_COMPLETION: the new `completion_ack`, which
+/// must move forward.
+pub const PoolAckBody = extern struct {
+    ack: u64,
+    reserved: [248]u8 = [_]u8{0} ** 248,
 };
 
 /// beam_server's arena counters, one record per open of /dev/chrysomem. Written
@@ -810,7 +972,7 @@ comptime {
         CtlReply,         WorkerIdentityHeader, WorkerIdentity, WorkerStatusHeader,
         WorkerStatus,     JournalHeader,        JournalEntry,   JournalPage,
         ArenaStatus,      ErtsArg,              ErtsArgs,       PoolCommand,
-        PoolReply,
+        PoolReply,        PoolEmptyBody,        PoolCommitBody, PoolAckBody,
     }) |T| assertNoImplicitPadding(T);
 }
 
@@ -822,7 +984,7 @@ pub fn validate(diagnostic: *Diagnostic) !void {
         CtlReply,         WorkerIdentityHeader, WorkerIdentity, WorkerStatusHeader,
         WorkerStatus,     JournalHeader,        JournalEntry,   JournalPage,
         ArenaStatus,      ErtsArg,              ErtsArgs,       PoolCommand,
-        PoolReply,
+        PoolReply,        PoolEmptyBody,        PoolCommitBody, PoolAckBody,
     }) |T| try validateReservedDefaults(T, diagnostic);
     if (@sizeOf(RootStatusPage) != 16384 or @offsetOf(RootStatusPage, "events") != 5048) {
         diagnostic.* = .{ .path = "RootStatusPage", .invariant = "size and event offset" };
@@ -853,6 +1015,7 @@ pub fn validate(diagnostic: *Diagnostic) !void {
         return error.InvalidAtomicAlignment;
     }
     try validateTransitions(&raw_transitions, diagnostic);
+    try validateRequestTransitions(&raw_request_transitions, diagnostic);
 }
 
 test "wire records have pinned sizes and offsets" {
@@ -874,6 +1037,11 @@ test "wire records have pinned sizes and offsets" {
     try std.testing.expectEqual(@as(usize, 320), @sizeOf(PoolCommand));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(PoolCommand, "body"));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(PoolReply));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(PoolReply, "value"));
+    try std.testing.expectEqual(@as(usize, 256), @sizeOf(PoolEmptyBody));
+    try std.testing.expectEqual(@as(usize, 256), @sizeOf(PoolCommitBody));
+    try std.testing.expectEqual(@as(usize, 256), @sizeOf(PoolAckBody));
+    try std.testing.expectEqual(@sizeOf(JournalEntry), @sizeOf(PoolCommitBody));
     try std.testing.expectEqual(@as(usize, 256), @sizeOf(ArenaStatus));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(ErtsArg));
     try std.testing.expectEqual(@as(usize, 128), @sizeOf(ErtsArgs));
@@ -940,6 +1108,24 @@ test "transition validation rejects undeclared and duplicate edges" {
     bad[1].event = bad[0].event;
     try std.testing.expectError(error.DuplicateTransition, validateTransitions(&bad, &diagnostic));
     try std.testing.expectEqualStrings("unique from/event", diagnostic.invariant);
+}
+
+test "request transition validation rejects undeclared, duplicate and terminal edges" {
+    var diagnostic: Diagnostic = .{};
+    var bad = raw_request_transitions;
+    bad[0].to = 99;
+    try std.testing.expectError(error.InvalidTransitionPhase, validateRequestTransitions(&bad, &diagnostic));
+    try std.testing.expectEqualStrings("declared nonzero state", diagnostic.invariant);
+
+    bad = raw_request_transitions;
+    bad[1].event = bad[0].event;
+    try std.testing.expectError(error.DuplicateTransition, validateRequestTransitions(&bad, &diagnostic));
+    try std.testing.expectEqualStrings("unique from/event", diagnostic.invariant);
+
+    bad = raw_request_transitions;
+    bad[0].from = @intFromEnum(RequestState.completed);
+    try std.testing.expectError(error.TerminalTransition, validateRequestTransitions(&bad, &diagnostic));
+    try std.testing.expectEqualStrings("terminal states absorb", diagnostic.invariant);
 }
 
 test "reserved fields default to zero" {

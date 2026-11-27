@@ -36,6 +36,14 @@
  *   use them (the reserve dropped)
  * - a page of another generation is stale and changes nothing (the
  *   generation check skipped)
+ * - across restarts, published = taken + in_flight + dropped, where a
+ *   restart drops what the consumer had not taken; after journal_reset to
+ *   g', a consumer still on g != g' with its old ack never takes an entry
+ *   (corrupt past the new head, else empty or stale), a producer with an
+ *   ack past the new head reads corrupt, and the page is unchanged (the
+ *   reset leaving the head, or leaving the old generation). A reset that
+ *   leaves the old entries is an equivalent mutant: take never reads past
+ *   the head, and every entry up to it is written after the reset
  * - the page checker holds exactly when the header checker and every
  *   window entry's checker hold, and otherwise names the first failure of
  *   the two by precedence (an entry rule missing from the split) */

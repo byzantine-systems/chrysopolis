@@ -38,6 +38,18 @@ uint8_t abi_shim_check(const char *name, size_t name_len, const uint8_t *bytes,
   if (name_is(name, name_len, "pool_reply")) {
     return chryso_check_pool_reply(bytes, len);
   }
+  if (name_is(name, name_len, "pool_empty_body")) {
+    return chryso_check_pool_empty_body(bytes, len);
+  }
+  if (name_is(name, name_len, "pool_commit_body")) {
+    return chryso_check_pool_commit_body(bytes, len);
+  }
+  if (name_is(name, name_len, "pool_ack_body")) {
+    return chryso_check_pool_ack_body(bytes, len);
+  }
+  if (name_is(name, name_len, "pool_publish_body")) {
+    return chryso_check_pool_publish_body(bytes, len);
+  }
   if (name_is(name, name_len, "arena_status")) {
     return chryso_check_arena_status(bytes, len);
   }

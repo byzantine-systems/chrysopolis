@@ -65,6 +65,8 @@ pub const Description = struct {
     records: []const Record,
     enums: []const Enum,
     transitions: []const Transition,
+    /// Request lifecycle edges (RequestState, RequestEvent).
+    request_transitions: []const Transition,
     atomic_fields: []const abi.AtomicField,
 };
 
@@ -177,6 +179,9 @@ const records = [_]Record{
     describeRecord(abi.ErtsArgs),
     describeRecord(abi.PoolCommand),
     describeRecord(abi.PoolReply),
+    describeRecord(abi.PoolEmptyBody),
+    describeRecord(abi.PoolCommitBody),
+    describeRecord(abi.PoolAckBody),
 };
 
 const enums = [_]Enum{
@@ -203,11 +208,25 @@ const enums = [_]Enum{
     describeEnum(abi.NativeWorkload, true),
     describeEnum(abi.PoolOp, true),
     describeEnum(abi.PoolResult, true),
+    describeEnum(abi.RequestState, false),
+    describeEnum(abi.RequestEvent, false),
 };
 
 const transitions = blk: {
     var result: [abi.slot_transitions.len]Transition = undefined;
     for (abi.slot_transitions, 0..) |transition, i| {
+        result[i] = .{
+            .from = @tagName(transition.from),
+            .to = @tagName(transition.to),
+            .event = @tagName(transition.event),
+        };
+    }
+    break :blk result;
+};
+
+const request_transitions = blk: {
+    var result: [abi.request_transitions.len]Transition = undefined;
+    for (abi.request_transitions, 0..) |transition, i| {
         result[i] = .{
             .from = @tagName(transition.from),
             .to = @tagName(transition.to),
@@ -233,6 +252,7 @@ pub const description: Description = .{
     .records = &records,
     .enums = &enums,
     .transitions = &transitions,
+    .request_transitions = &request_transitions,
     .atomic_fields = &abi.atomic_fields,
 };
 
@@ -288,6 +308,12 @@ pub fn layoutDigest(value: Description) u32 {
     }
     digest.number(value.transitions.len);
     for (value.transitions) |transition| {
+        digest.text(transition.from);
+        digest.text(transition.to);
+        digest.text(transition.event);
+    }
+    digest.number(value.request_transitions.len);
+    for (value.request_transitions) |transition| {
         digest.text(transition.from);
         digest.text(transition.to);
         digest.text(transition.event);
@@ -386,7 +412,8 @@ pub fn validateDescription(value: Description, diagnostic: *abi.Diagnostic) !voi
     }
     // The registries in this file are the authority for what is complete.
     if (value.records.len != records.len or value.enums.len != enums.len or
-        value.magics.len != magics.len or value.transitions.len != abi.slot_transitions.len)
+        value.magics.len != magics.len or value.transitions.len != abi.slot_transitions.len or
+        value.request_transitions.len != abi.request_transitions.len)
     {
         diagnostic.* = .{ .path = "description", .invariant = "complete wire metadata" };
         return error.IncompleteModel;
@@ -433,11 +460,12 @@ pub fn validate(diagnostic: *abi.Diagnostic) !void {
 
 test "reflection describes pinned bank and journal geometry" {
     try std.testing.expectEqual(@as(usize, 12), description.magics.len);
-    try std.testing.expectEqual(@as(usize, 21), description.records.len);
+    try std.testing.expectEqual(@as(usize, 24), description.records.len);
     try std.testing.expectEqual(@as(usize, 2016), description.records[5].size);
     try std.testing.expectEqual(@as(usize, 20), description.records[5].fields[4].offset);
     try std.testing.expectEqual(@as(usize, 4096), description.records[15].size);
     try std.testing.expectEqual(@as(usize, 17), description.transitions.len);
+    try std.testing.expectEqual(@as(usize, 11), description.request_transitions.len);
     try std.testing.expect(!description.enums[13].wire);
     const children = description.records[3].fields[1];
     try std.testing.expectEqualStrings("children", children.name);

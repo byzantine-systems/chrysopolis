@@ -72,8 +72,8 @@ pub const headers = [_]Header{
         .name = "pool_control.h",
         .guard = "CHRYSOPOLIS_POOL_CONTROL_H",
         .summary = "Pool commands and replies, written and read by BEAM through\n * /dev/chrysopool and decided inside beam_server.",
-        .records = &.{ "PoolCommand", "PoolReply" },
-        .checkers = &.{ "pool_command", "pool_reply" },
+        .records = &.{ "PoolCommand", "PoolReply", "PoolEmptyBody", "PoolCommitBody", "PoolAckBody" },
+        .checkers = &.{ "pool_command", "pool_reply", "pool_empty_body", "pool_commit_body", "pool_ack_body", "pool_publish_body" },
     },
 };
 
@@ -175,7 +175,9 @@ fn writeCommon(w: *Writer) Writer.Error!void {
 
     for (d.enums) |enumeration| {
         if (!enumeration.wire and !std.mem.eql(u8, enumeration.name, "AbiReject") and
-            !std.mem.eql(u8, enumeration.name, "SlotEvent")) continue;
+            !std.mem.eql(u8, enumeration.name, "SlotEvent") and
+            !std.mem.eql(u8, enumeration.name, "RequestState") and
+            !std.mem.eql(u8, enumeration.name, "RequestEvent")) continue;
         if (std.mem.eql(u8, enumeration.name, "AbiReject"))
             try w.writeAll("/* A decoder verdict, never a byte in a wire record. */\n")
         else if (!enumeration.wire)
@@ -223,6 +225,23 @@ fn writeCommon(w: *Writer) Writer.Error!void {
     , .{d.transitions.len});
     for (d.transitions) |transition| {
         try w.print("    {{.from = chryso_slot_phase_{s}, .to = chryso_slot_phase_{s}, .event = chryso_slot_event_{s}}},\n", .{ transition.from, transition.to, transition.event });
+    }
+    try w.print(
+        \\}};
+        \\
+        \\typedef struct chryso_request_transition {{
+        \\  chryso_request_state from;
+        \\  chryso_request_state to;
+        \\  chryso_request_event event;
+        \\}} chryso_request_transition;
+        \\
+        \\/* Every legal request edge; (from, event) is unique and no row leaves a
+        \\ * terminal state (completed, cancelled, expired, unknown). */
+        \\static const chryso_request_transition chryso_request_transitions[{d}] = {{
+        \\
+    , .{d.request_transitions.len});
+    for (d.request_transitions) |transition| {
+        try w.print("    {{.from = chryso_request_state_{s}, .to = chryso_request_state_{s}, .event = chryso_request_event_{s}}},\n", .{ transition.from, transition.to, transition.event });
     }
     try w.writeAll(
         \\};
@@ -740,6 +759,7 @@ test "rendering is deterministic and carries the pinned layout" {
             "typedef enum chryso_pp_opcode : uint16_t {\n  chryso_pp_opcode_unset = 0u,",
             "typedef enum chryso_completion_kind : uint32_t {\n  chryso_completion_kind_work = 0x8001u,",
             "static const chryso_slot_transition chryso_slot_transitions[17]",
+            "static const chryso_request_transition chryso_request_transitions[11]",
         } },
         .{ .header = 1, .snippets = &.{
             "  _Atomic(uint64_t) seq;",

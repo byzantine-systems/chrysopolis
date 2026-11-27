@@ -58,7 +58,35 @@ pub fn poolCommand() abi.PoolCommand {
 }
 
 pub fn poolReply() abi.PoolReply {
-    return .{ .magic = abi.magic.pool_reply, .version = abi.abi_version, .result = @intFromEnum(abi.PoolResult.ok), .slot = 3, .generation = 7, .round = 12, .ticks = 0x1234_5678 };
+    return .{ .magic = abi.magic.pool_reply, .version = abi.abi_version, .result = @intFromEnum(abi.PoolResult.ok), .slot = 3, .generation = 7, .round = 12, .ticks = 0x1234_5678, .value = 5 };
+}
+
+pub fn poolEmptyBody() abi.PoolEmptyBody {
+    return .{};
+}
+
+pub fn poolCommitBody() abi.PoolCommitBody {
+    return .{ .workload_ref = 0x0123_4567_89ab_cdef };
+}
+
+pub fn poolAckBody() abi.PoolAckBody {
+    return .{ .ack = 3 };
+}
+
+/// A WORK request as the BEAM hands it to beam_server: no generation or
+/// sequence yet, four payload bytes.
+pub fn poolPublishBody() abi.JournalEntry {
+    var entry = std.mem.zeroes(abi.JournalEntry);
+    entry.request_id = 9;
+    entry.workload_id = @intFromEnum(abi.NativeWorkload.echo);
+    entry.deadline_ticks = 1000;
+    entry.kind = @intFromEnum(abi.RequestKind.work);
+    entry.payload_length = 4;
+    entry.payload[0] = 1;
+    entry.payload[1] = 2;
+    entry.payload[2] = 3;
+    entry.payload[3] = 4;
+    return entry;
 }
 
 /// One flag, the rest unused: the canonical form of the map {mm_mcs => 0}.
@@ -135,6 +163,10 @@ pub fn image(allocator: std.mem.Allocator, checker: []const u8) error{ OutOfMemo
     if (eql(u8, checker, "erts_args")) return allocator.dupe(u8, std.mem.asBytes(&ertsArgs()));
     if (eql(u8, checker, "pool_command")) return allocator.dupe(u8, std.mem.asBytes(&poolCommand()));
     if (eql(u8, checker, "pool_reply")) return allocator.dupe(u8, std.mem.asBytes(&poolReply()));
+    if (eql(u8, checker, "pool_empty_body")) return allocator.dupe(u8, std.mem.asBytes(&poolEmptyBody()));
+    if (eql(u8, checker, "pool_commit_body")) return allocator.dupe(u8, std.mem.asBytes(&poolCommitBody()));
+    if (eql(u8, checker, "pool_ack_body")) return allocator.dupe(u8, std.mem.asBytes(&poolAckBody()));
+    if (eql(u8, checker, "pool_publish_body")) return allocator.dupe(u8, std.mem.asBytes(&poolPublishBody()));
     if (eql(u8, checker, "worker_identity")) return allocator.dupe(u8, std.mem.asBytes(&workerIdentity()));
     if (eql(u8, checker, "worker_status")) return allocator.dupe(u8, std.mem.asBytes(&workerStatus()));
     if (eql(u8, checker, "request_journal")) return allocator.dupe(u8, std.mem.asBytes(&journal(false)));

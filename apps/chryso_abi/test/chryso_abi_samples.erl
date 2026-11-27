@@ -18,6 +18,10 @@ checkers() ->
         erts_args,
         pool_command,
         pool_reply,
+        pool_empty_body,
+        pool_commit_body,
+        pool_ack_body,
+        pool_publish_body,
         worker_identity,
         worker_status,
         request_journal,
@@ -112,7 +116,29 @@ page(pool_reply) ->
         slot => 3,
         generation => 7,
         round => 12,
-        ticks => 16#1234_5678
+        ticks => 16#1234_5678,
+        value => 5
+    });
+page(pool_empty_body) ->
+    chryso_abi_codec:pool_empty_body_to_binary(#{});
+page(pool_commit_body) ->
+    chryso_abi_codec:pool_commit_body_to_binary(#{workload_ref => 16#0123_4567_89ab_cdef});
+page(pool_ack_body) ->
+    chryso_abi_codec:pool_ack_body_to_binary(#{ack => 3});
+%% A WORK request as the BEAM hands it to beam_server: no generation or
+%% sequence yet, four payload bytes.
+page(pool_publish_body) ->
+    chryso_abi_codec:journal_entry_to_binary(#{
+        generation => 0,
+        sequence => 0,
+        request_id => 9,
+        workload_id => ?CHRYSO_NATIVE_WORKLOAD_ECHO,
+        deadline_ticks => 1000,
+        kind => ?CHRYSO_REQUEST_KIND_WORK,
+        status => 0,
+        payload_length => 4,
+        flags => 0,
+        payload => <<1, 2, 3, 4, 0:(188 * 8)>>
     });
 page(arena_status) ->
     chryso_abi_codec:arena_status_to_binary(#{

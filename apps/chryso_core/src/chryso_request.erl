@@ -10,18 +10,30 @@ A request moves through
 
 ```
 queued -> published -> active -> {completed, Status, Result}
-   |          |           |  \-> cancelled  (the worker answered cancelled)
-   |          \-----------+----> unknown    (the slot was lost)
-   \-> cancelled  (cancelled before the worker could see it)
+   |  \       |           |  \-> cancelled  (the worker answered cancelled)
+   |   \      \-----------+----> unknown    (the slot was lost)
+   |    \-> cancelled  (cancelled before the worker could see it)
+   \-> expired  (its deadline passed before it was published)
 ```
 
-`completed`, `cancelled` and `unknown` are terminal. `cancelled` means the
+`completed`, `cancelled`, `expired` and `unknown` are terminal. The edges
+are exactly the rows of `RequestTransition` in `orchestrator_abi.zig`,
+which `transitions/0` restates and a test in `chryso_orchestrator` holds to
+the generated `chryso_abi_codec:request_transitions/0`; the worker's side is
+held to the same table in `suite_exec`. `cancelled` means the
 request never ran, and only a cancel can produce it: a cancel of a queued
 request settles at once, and a cancel of a published one asks the port to
 publish a CANCEL entry, after which the worker's answer decides. A worker
 that answers `cancelled` unasked breaks the protocol, so that completion is
 counted as spurious and the request waits for its real answer or the loss
 of the slot.
+
+Deadlines are the caller's clock: the OTP owner calls `expire/2` when a
+request's deadline passes. A queued request then settles `expired`; one in
+flight is treated as a cancel (a CANCEL entry is asked for once), because
+the worker may already be running it. A completion other than `cancelled`
+still settles it as completed, so a completion and an expiry on the same
+tick resolve as the completion (a resolution order, not a temporal one).
 
 Ids are the caller's and only grow: a fresh id must exceed every id seen,
 so an id the ledger has forgotten reads `stale` and can never name a second
@@ -44,11 +56,17 @@ Terminal states absorb, and `view/1` is the one observation. Laws
 - losing the slot turns every in-flight request `unknown` and leaves the
   queued ones queued (a published request not yet acked left in flight)
 - an id names one request for good (a forgotten id taken as fresh)
-- an identical retry answers the stored state and changes nothing (a
-  retry counted as a second submission)
-- `submitted = completed + cancelled + unknown + pending` after every
-  event, and the ledger holds at most `max_pending + keep` requests (a loss
-  not counted)
+- an identical retry answers `{already_done, State}` and changes nothing
+  (a retry counted as a second submission)
+- `submitted = completed + cancelled + expired + unknown + pending` after
+  every event, and the ledger holds at most `max_pending + keep` requests
+  (a loss not counted, an expiry not counted)
+- `buckets/1` is a homomorphism onto the WBS buckets: `admitted =
+  completed + failed + expired + in_flight` after every event (a late
+  completion counted as completed). It is not injective: `failed` merges
+  failing completions, cancellations and losses
+- every state change is a row of `transitions/0` under the event that
+  caused it (an expiry of an in-flight request settled as expired)
 - `busy` changes nothing, and comes only at `max_pending` (the bound off
   by one)
 - a request in flight is `active` exactly when its sequence is at or
@@ -65,6 +83,9 @@ Terminal states absorb, and `view/1` is the one observation. Laws
 -export([
     new/2,
     submit/3,
+    expire/2,
+    transitions/0,
+    buckets/1,
     next/1,
     published/3,
     acked/2,
@@ -86,7 +107,11 @@ Terminal states absorb, and `view/1` is the one observation. Laws
     config/0,
     counts/0,
     submit_reply/0,
-    cancel_reply/0
+    cancel_reply/0,
+    expire_reply/0,
+    buckets/0,
+    event/0,
+    state_kind/0
 ]).
 
 -define(U64, 16#FFFFFFFFFFFFFFFF).
@@ -130,7 +155,15 @@ integer of a value `CompletionStatus` does not declare.
     | active
     | {completed, status(), binary()}
     | cancelled
+    | expired
     | unknown.
+
+-doc "A state without its payload, as `RequestState` names it.".
+-type state_kind() :: queued | published | active | completed | cancelled | expired | unknown.
+
+-doc "What moves a request, as `RequestEvent` names it.".
+-type event() ::
+    publish | publish_taken | ack | complete | complete_cancelled | cancel | expire | lose.
 
 -doc "The ledger's bounds.".
 -type config() :: #{max_pending := pos_integer(), keep := non_neg_integer()}.
@@ -140,15 +173,39 @@ integer of a value `CompletionStatus` does not declare.
     submitted := non_neg_integer(),
     completed := non_neg_integer(),
     cancelled := non_neg_integer(),
+    expired := non_neg_integer(),
     unknown := non_neg_integer(),
     pending := non_neg_integer(),
+    late := non_neg_integer(),
+    faulted := non_neg_integer(),
     spurious := non_neg_integer(),
     stale := non_neg_integer(),
     invalid := non_neg_integer()
 }.
 
 -doc "What a submit answers.".
--type submit_reply() :: queued | busy | stale | conflict | {exists, state()}.
+-type submit_reply() :: queued | busy | stale | conflict | {already_done, state()}.
+
+-doc """
+The WBS's four buckets over the tallies. `completed` counts completions
+with status `ok`; `expired` counts requests that expired while queued and
+completions with status `deadline_expired`; `failed` counts every other
+completion, cancellations and losses; `in_flight` the requests not yet
+terminal.
+""".
+-type buckets() :: #{
+    admitted := non_neg_integer(),
+    completed := non_neg_integer(),
+    failed := non_neg_integer(),
+    expired := non_neg_integer(),
+    in_flight := non_neg_integer()
+}.
+
+-doc """
+What an expiry answers: `expired` settled a queued request, and the rest
+are `cancel/2`'s answers for a request the worker may already hold.
+""".
+-type expire_reply() :: expired | publish_cancel | requested | {final, state()} | absent.
 
 -doc """
 What a cancel answers: `cancelled` settled it, `publish_cancel` asks the
@@ -203,8 +260,11 @@ new(Generation, #{max_pending := Max, keep := Keep}) when
             submitted => 0,
             completed => 0,
             cancelled => 0,
+            expired => 0,
             unknown => 0,
             pending => 0,
+            late => 0,
+            faulted => 0,
             spurious => 0,
             stale => 0,
             invalid => 0
@@ -212,8 +272,8 @@ new(Generation, #{max_pending := Max, keep := Keep}) when
     }.
 
 -doc """
-Submits `Request` under `Id`. A held id answers its state if the request
-is identical and `conflict` otherwise. A forgotten id, or any id not above
+Submits `Request` under `Id`. A held id answers `{already_done, State}` if
+the request is identical and `conflict` otherwise. A forgotten id, or any id not above
 every id seen, is `stale`. With `max_pending` requests outstanding the
 answer is `busy`. Only `queued` changes the ledger.
 """.
@@ -221,7 +281,7 @@ answer is `busy`. Only `queued` changes the ledger.
 submit(Id, Request, #{entries := Entries} = L) when ?IS_ID(Id) ->
     case Entries of
         #{Id := #{request := Request, state := S}} ->
-            {{exists, S}, L};
+            {{already_done, S}, L};
         #{Id := _} ->
             {conflict, L};
         #{} ->
@@ -321,7 +381,9 @@ complete(_Generation, Id, Status, Result, #{entries := Entries, counts := Counts
         {#{Id := #{state := S} = E}, _} when ?IN_FLIGHT(S) ->
             %% Held past this call, so a slice of the page read must not
             %% keep the whole read alive.
-            settle(Id, E#{state := {completed, Status, binary:copy(Result)}}, [completed], L);
+            settle(
+                Id, E#{state := {completed, Status, binary:copy(Result)}}, completed(Status), L
+            );
         _ ->
             {spurious, L#{counts := bump([spurious], Counts)}}
     end.
@@ -345,6 +407,61 @@ cancel(Id, #{entries := Entries} = L) when ?IS_ID(Id) ->
         #{} ->
             {absent, L}
     end.
+
+-doc """
+The deadline of `Id` passed. A queued request settles `expired`. One in
+flight may already be running, so it is cancelled as `cancel/2` would: a
+CANCEL entry is asked for once, and the worker's answer settles it.
+""".
+-spec expire(id(), ledger()) -> {expire_reply(), ledger()}.
+expire(Id, #{entries := Entries} = L) when ?IS_ID(Id) ->
+    case Entries of
+        #{Id := #{state := queued} = E} ->
+            settle(Id, E#{state := expired}, [expired], L, expired);
+        #{} ->
+            cancel(Id, L)
+    end.
+
+-doc """
+Every legal edge as `{From, Event, To}`, the rows of `RequestTransition`.
+""".
+-spec transitions() -> [{state_kind(), event(), state_kind()}].
+transitions() ->
+    [
+        {queued, publish, published},
+        {queued, publish_taken, active},
+        {queued, cancel, cancelled},
+        {queued, expire, expired},
+        {published, ack, active},
+        {published, complete, completed},
+        {published, complete_cancelled, cancelled},
+        {published, lose, unknown},
+        {active, complete, completed},
+        {active, complete_cancelled, cancelled},
+        {active, lose, unknown}
+    ].
+
+-doc "The tallies projected onto the WBS's four buckets.".
+-spec buckets(ledger() | counts()) -> buckets().
+buckets(#{counts := Counts}) ->
+    buckets(Counts);
+buckets(#{
+    submitted := Sub,
+    completed := Done,
+    cancelled := Can,
+    expired := Exp,
+    unknown := Unk,
+    pending := P,
+    late := Late,
+    faulted := Faulted
+}) ->
+    #{
+        admitted => Sub,
+        completed => Done - Late - Faulted,
+        failed => Faulted + Can + Unk,
+        expired => Exp + Late,
+        in_flight => P
+    }.
 
 -doc """
 The slot was lost (stopped, faulted or restarted) and now stands at
@@ -394,6 +511,12 @@ counts(#{counts := Counts}) -> Counts.
 generation(#{generation := G}) -> G.
 
 %% --- internal -------------------------------------------------------------
+
+%% The tallies a completion moves: every one counts as completed, and the
+%% ones that did not succeed also count as late or faulted for `buckets/1`.
+completed(ok) -> [completed];
+completed(deadline_expired) -> [completed, late];
+completed(_) -> [completed, faulted].
 
 settle(Id, Entry, Tallies, L) ->
     settle(Id, Entry, Tallies, L, ok).

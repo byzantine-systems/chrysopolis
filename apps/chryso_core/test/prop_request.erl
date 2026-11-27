@@ -26,9 +26,14 @@ near 2^64.
 | the oldest kept instead of the newest | prop_keeps_the_newest_settled |
 | the status check dropped | prop_untrusted_completion_is_invalid |
 | the result length check dropped | prop_untrusted_completion_is_invalid |
+| an expiry not counted | prop_tallies_add_up |
+| a late completion counted as completed in `buckets/1` | prop_buckets_are_a_homomorphism |
+| an expiry of an in-flight request settled as expired | prop_moves_follow_the_table |
+| a cancel of an in-flight request settled at once | prop_moves_follow_the_table |
 
 `prop_every_state_and_reply_is_reached` is the reachability claim behind
-the safety laws: each state and reply occurs in the generated histories.
+the safety laws: each state, reply and table row occurs in the generated
+histories.
 
 An undeclared status reaches the ledger as its wire integer, so replacing
 the status check with `not is_atom(Status)` is an equivalent mutant over
@@ -50,6 +55,8 @@ the declared domain and is not in the table.
     prop_active_follows_the_ack/0,
     prop_keeps_the_newest_settled/0,
     prop_untrusted_completion_is_invalid/0,
+    prop_buckets_are_a_homomorphism/0,
+    prop_moves_follow_the_table/0,
     prop_every_state_and_reply_is_reached/0
 ]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
@@ -255,7 +262,7 @@ prop_identical_retry_answers_state() ->
                     Want =
                         case chryso_request:state(Id, L) of
                             forgotten -> stale;
-                            S -> {exists, S}
+                            S -> {already_done, S}
                         end,
                     aggregate(
                         [kind(Reply)],
@@ -265,8 +272,8 @@ prop_identical_retry_answers_state() ->
         end
     ).
 
-%% After every event, submitted = completed + cancelled + unknown +
-%% pending, pending counts the requests not settled and stays within
+%% After every event, submitted = completed + cancelled + expired +
+%% unknown + pending, pending counts the requests not settled and stays within
 %% `max_pending`, and the ledger holds at most `max_pending + keep`.
 prop_tallies_add_up() ->
     ?FORALL(
@@ -421,10 +428,12 @@ prop_every_state_and_reply_is_reached() ->
     Want =
         [
             {state, S}
-         || S <- [queued, published, active, completed, cancelled, unknown]
+         || S <- [queued, published, active, completed, cancelled, expired, unknown]
         ] ++
-            [{submit, R} || R <- [queued, busy, stale, conflict, exists]] ++
+            [{submit, R} || R <- [queued, busy, stale, conflict, already_done]] ++
             [{cancel, R} || R <- [cancelled, publish_cancel, requested, final, absent]] ++
+            [{expire, R} || R <- [expired, publish_cancel, requested, final, absent]] ++
+            [{row, Row} || Row <- chryso_request:transitions()] ++
             [{complete, R} || R <- [ok, stale, spurious]] ++
             [{published, R} || R <- [ok, not_next, out_of_order]] ++
             [{lose, R} || R <- [ok, stale]] ++
@@ -444,6 +453,7 @@ reached(Trace) ->
         fun(#{event := E, reply := R, before := #{requests := B}, 'after' := #{requests := A}}) ->
             [{state, kind(S)} || _ := S <- A] ++
                 [{element(1, E), kind(R)} || element(1, E) =/= acked] ++
+                [{row, Row} || Row <- moves(E, B, A)] ++
                 [
                     worker_cancelled
                  || {complete, _, Id, cancelled, _} <- [E],
@@ -457,6 +467,95 @@ reached(Trace) ->
         end,
         Trace
     ).
+
+%% The buckets are a function of the tallies alone, and after every event
+%% admitted = completed + failed + expired + in_flight. A completion counts
+%% in `completed` only with status `ok`, in `expired` with
+%% `deadline_expired`, and in `failed` otherwise.
+prop_buckets_are_a_homomorphism() ->
+    ?FORALL(
+        Case,
+        history(),
+        begin
+            Trace = run(Case),
+            Wrong =
+                [
+                    {E, B}
+                 || #{event := E, 'after' := #{counts := C}} <- Trace,
+                    B <- [chryso_request:buckets(C)],
+                    not bucketed(B, C)
+                ] ++
+                    [
+                        {E, R}
+                     || #{event := E, reply := ok, before := V0, 'after' := V1} <- Trace,
+                        R <- [moved_bucket(E, V0, V1)],
+                        R =/= fine
+                    ],
+            verdict(Wrong, Trace)
+        end
+    ).
+
+bucketed(#{admitted := A, completed := Ok, failed := F, expired := X, in_flight := P}, C) ->
+    A =:= Ok + F + X + P andalso A =:= maps:get(submitted, C) andalso Ok >= 0 andalso
+        P =:= maps:get(pending, C).
+
+%% An accepted completion moves exactly the bucket its status names.
+moved_bucket({complete, _, _, Status, _}, #{counts := C0}, #{counts := C1}) ->
+    B0 = chryso_request:buckets(C0),
+    B1 = chryso_request:buckets(C1),
+    Grew = [K || K <- [completed, failed, expired], maps:get(K, B1) =:= maps:get(K, B0) + 1],
+    Want =
+        case Status of
+            ok -> [completed];
+            deadline_expired -> [expired];
+            _ -> [failed]
+        end,
+    case Grew of
+        Want -> fine;
+        _ -> {status, Status, grew, Grew}
+    end;
+moved_bucket(_, _, _) ->
+    fine.
+
+%% Every change of a held request's state is a row of `transitions/0`
+%% under the event that caused it, and a request appears only as queued.
+prop_moves_follow_the_table() ->
+    ?FORALL(
+        Case,
+        history(),
+        begin
+            Trace = run(Case),
+            Rows = chryso_request:transitions(),
+            Wrong = [
+                {E, Move}
+             || #{event := E, before := #{requests := B}, 'after' := #{requests := A}} <- Trace,
+                Move <- moves(E, B, A) ++ appeared(B, A),
+                not lists:member(Move, Rows)
+            ],
+            verdict(Wrong, Trace)
+        end
+    ).
+
+%% The moves of one step as {From, Event, To}, for ids held on both sides.
+moves(E, Before, After) ->
+    [
+        {kind(S0), event_of(E, kind(S0), kind(S1)), kind(S1)}
+     || Id := S0 <- Before,
+        S1 <- [maps:get(Id, After, forgotten)],
+        S1 =/= forgotten,
+        kind(S1) =/= kind(S0)
+    ].
+
+%% A request the step added must enter as queued.
+appeared(Before, After) ->
+    [{absent, submit, kind(S)} || Id := S <- After, not is_map_key(Id, Before), S =/= queued].
+
+event_of({published, _, _}, queued, active) -> publish_taken;
+event_of({published, _, _}, _, _) -> publish;
+event_of({acked, _}, _, _) -> ack;
+event_of({complete, _, _, cancelled, _}, _, _) -> complete_cancelled;
+event_of({complete, _, _, _, _}, _, _) -> complete;
+event_of({K, _}, _, _) -> K.
 
 %% --- running histories ----------------------------------------------------
 
@@ -501,6 +600,7 @@ apply_event({published, Id, Seq}, L) -> chryso_request:published(Id, Seq, L);
 apply_event({acked, Ack}, L) -> {ok, chryso_request:acked(Ack, L)};
 apply_event({complete, G, Id, St, R}, L) -> chryso_request:complete(G, Id, St, R, L);
 apply_event({cancel, Id}, L) -> chryso_request:cancel(Id, L);
+apply_event({expire, Id}, L) -> chryso_request:expire(Id, L);
 apply_event({lose, G}, L) -> chryso_request:lose(G, L).
 
 %% A plan names an event relative to the ledger it meets.
@@ -525,12 +625,24 @@ resolve({ack_ahead, Ahead}, L) ->
     {acked, last_seq(L) + Ahead};
 resolve({complete, Gen, {in_flight, N}, St, R}, L) ->
     {complete, gen(Gen, L), pick(in_flight(L) ++ held(L) ++ [fresh_id(L)], N), St, R};
+resolve({complete, Gen, {active, N}, St, R}, L) ->
+    {complete, gen(Gen, L), pick(active(L) ++ held(L) ++ [fresh_id(L)], N), St, R};
+resolve({complete, Gen, {published, N}, St, R}, L) ->
+    {complete, gen(Gen, L), pick(published(L) ++ held(L) ++ [fresh_id(L)], N), St, R};
 resolve({complete, Gen, {any, N}, St, R}, L) ->
     {complete, gen(Gen, L), pick(held(L) ++ [fresh_id(L)], N), St, R};
+resolve({cancel, {active, N}}, L) ->
+    {cancel, pick(active(L) ++ held(L) ++ [fresh_id(L)], N)};
+resolve({cancel, {published, N}}, L) ->
+    {cancel, pick(published(L) ++ held(L) ++ [fresh_id(L)], N)};
 resolve({cancel, {in_flight, N}}, L) ->
     {cancel, pick(in_flight(L) ++ held(L) ++ [fresh_id(L)], N)};
 resolve({cancel, N}, L) ->
     {cancel, pick(held(L) ++ [fresh_id(L)], N)};
+resolve({expire, {in_flight, N}}, L) ->
+    {expire, pick(in_flight(L) ++ held(L) ++ [fresh_id(L)], N)};
+resolve({expire, N}, L) ->
+    {expire, pick(held(L) ++ [fresh_id(L)], N)};
 resolve({lose, Gen}, L) ->
     {lose, gen(Gen, L)}.
 
@@ -541,6 +653,14 @@ in_flight(L) ->
         Id
      || Id := S <- maps:get(requests, chryso_request:view(L)), S =:= published orelse S =:= active
     ]).
+
+%% Requests published but not yet taken by the worker's ack.
+published(L) ->
+    lists:sort([Id || Id := published <- maps:get(requests, chryso_request:view(L))]).
+
+%% Requests the worker's ack has taken.
+active(L) ->
+    lists:sort([Id || Id := active <- maps:get(requests, chryso_request:view(L))]).
 
 %% The id one past the highest the ledger has seen, found from its
 %% observation alone.
@@ -577,6 +697,7 @@ gen(next, L) -> min(?U64, chryso_request:generation(L) + 1).
 
 terminal({completed, _, _}) -> true;
 terminal(cancelled) -> true;
+terminal(expired) -> true;
 terminal(unknown) -> true;
 terminal(_) -> false.
 
@@ -594,23 +715,25 @@ lost_as(queued) -> [queued];
 %% unknown ones join the settled.
 lost_as(S) -> [S, forgotten].
 
+%% An expiry of a request in flight issues a cancel too.
 issued_cancels(Trace) ->
-    [{Id, N} || #{n := N, event := {cancel, Id}} <- Trace].
+    [{Id, N} || #{n := N, event := {K, Id}} <- Trace, K =:= cancel orelse K =:= expire].
 
 balanced(C, Rs, Max, Keep) ->
     #{
         submitted := Sub,
         completed := Done,
         cancelled := Can,
+        expired := Exp,
         unknown := Unk,
         pending := P
     } = C,
     Open = length([S || _ := S <- Rs, not terminal(S)]),
-    Sub =:= Done + Can + Unk + P andalso P =:= Open andalso P =< Max andalso
+    Sub =:= Done + Can + Exp + Unk + P andalso P =:= Open andalso P =< Max andalso
         map_size(Rs) =< Max + Keep.
 
 kind({completed, _, _}) -> completed;
-kind({exists, _}) -> exists;
+kind({already_done, _}) -> already_done;
 kind({final, _}) -> final;
 kind(K) -> K.
 
@@ -629,7 +752,17 @@ history() ->
     ?LET(
         {Config, G, Plans},
         {config(), generation(), list(plan())},
-        #{config => Config, generation => G, plans => Plans}
+        #{config => Config, generation => G, plans => expand(Plans)}
+    ).
+
+%% A pair is two plans run one after the other.
+expand(Plans) ->
+    lists:flatmap(
+        fun
+            ({pair, A, B}) -> [A, B];
+            (P) -> [P]
+        end,
+        Plans
     ).
 
 %% A history long enough to pass every bound, for the reachability claim.
@@ -637,7 +770,7 @@ long_history() ->
     ?LET(
         {Config, G, Plans},
         {config(), generation(), ?LET(N, integer(20, 80), vector(N, plan()))},
-        #{config => Config, generation => G, plans => Plans}
+        #{config => Config, generation => G, plans => expand(Plans)}
     ).
 
 config() ->
@@ -664,6 +797,17 @@ plan() ->
         {1, {complete, current, {any, non_neg_integer()}, status(), result()}},
         {2, {cancel, non_neg_integer()}},
         {2, {cancel, {in_flight, oneof([0, 0, 1])}}},
+        {1, {expire, non_neg_integer()}},
+        %% A cancel and the worker's cancelled answer to it, back to back, on a
+        %% request still published or already taken: the two table rows that
+        %% need both events aimed at one request.
+        {2,
+            ?LET(
+                {Which, N},
+                {oneof([published, active]), oneof([0, 0, 1])},
+                {pair, {cancel, {Which, N}}, {complete, current, {Which, N}, cancelled, <<>>}}
+            )},
+        {1, {expire, {in_flight, oneof([0, 0, 1])}}},
         {1, {lose, frequency([{4, next}, {1, current}, {1, previous}])}}
     ]).
 

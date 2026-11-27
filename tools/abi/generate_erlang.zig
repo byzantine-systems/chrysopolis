@@ -400,6 +400,89 @@ fn writeChecker(w: *Writer, checker: checks.Checker) RenderError!void {
     } else {
         try w.print("check_{s}(_Bin) ->\n    {{error, size}}.\n\n", .{name});
     }
+    if (journalWindow(checker)) |window| try writeJournalParts(w, checker, window);
+}
+
+/// The journal window a checker walks, or null for any other checker.
+fn journalWindow(checker: checks.Checker) ?checks.Window {
+    for (checker.rules) |rule| switch (rule.scope) {
+        .window => |window| if (window.mode == .journal) return window,
+        else => {},
+    };
+    return null;
+}
+
+/// A journal checker split in two, from the same rules, as the C projection
+/// splits it: the header alone, and one entry by sequence. A consumer checks
+/// the header and exactly the entries it takes, never the older live slots a
+/// producer may legally be overwriting once they are acknowledged.
+fn writeJournalParts(w: *Writer, checker: checks.Checker, window: checks.Window) RenderError!void {
+    const name = checker.name;
+    try w.print(
+        \\-doc "The whole-page rules of `check_{s}/1`, without its window.".
+        \\-doc #{{group => ~"Checkers"}}.
+        \\-spec check_{s}_header(term()) -> ok | {{error, reject()}}.
+        \\check_{s}_header(Bin) when is_binary(Bin), byte_size(Bin) =:= {d} ->
+        \\    maybe
+        \\
+    , .{ name, name, name, checker.size });
+    var first = true;
+    var start: usize = 0;
+    while (start < checker.rules.len) {
+        var end = start + 1;
+        while (end < checker.rules.len and checker.rules[end].class == checker.rules[start].class and
+            std.meta.eql(checker.rules[end].scope, checker.rules[start].scope)) end += 1;
+        if (checker.rules[start].scope == .whole) {
+            if (!first) try w.writeAll(",\n");
+            first = false;
+            try writeGroup(w, checker.rules[start..end]);
+        }
+        start = end;
+    }
+    try w.print(
+        \\
+        \\    end;
+        \\check_{s}_header(_Bin) ->
+        \\    {{error, size}}.
+        \\
+        \\-doc """
+        \\The window rules of `check_{s}/1` for the entry of sequence `Seq`, in their
+        \\precedence order, against the header's generation. Sequence 0 is `torn`.
+        \\""".
+        \\-doc #{{group => ~"Checkers"}}.
+        \\-spec check_{s}_entry(term(), term()) -> ok | {{error, reject()}}.
+        \\check_{s}_entry(Bin, 0) when is_binary(Bin), byte_size(Bin) =:= {d} ->
+        \\    {{error, torn}};
+        \\check_{s}_entry(Bin, Seq) when
+        \\    is_binary(Bin), byte_size(Bin) =:= {d}, is_integer(Seq), Seq > 0, Seq =< 16#FFFFFFFFFFFFFFFF
+        \\->
+        \\    At = {d} + ((Seq - 1) rem {d}) * {d},
+        \\    maybe
+        \\
+    , .{ name, name, name, name, checker.size, name, checker.size, window.base, window.capacity, window.stride });
+    first = true;
+    start = 0;
+    while (start < checker.rules.len) {
+        var end = start + 1;
+        while (end < checker.rules.len and checker.rules[end].class == checker.rules[start].class and
+            std.meta.eql(checker.rules[end].scope, checker.rules[start].scope)) end += 1;
+        if (checker.rules[start].scope == .window) {
+            if (!first) try w.writeAll(",\n");
+            first = false;
+            try w.writeAll("        ok ?= expect(");
+            try writeConditions(w, checker.rules[start..end], "At");
+            try w.print(", {s})", .{@tagName(checker.rules[start].class)});
+        }
+        start = end;
+    }
+    try w.print(
+        \\
+        \\    end;
+        \\check_{s}_entry(_Bin, _Seq) ->
+        \\    {{error, size}}.
+        \\
+        \\
+    , .{name});
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -742,6 +825,7 @@ fn writeExports(w: *Writer) RenderError!void {
     try w.writeAll("-export([layout_digest/0, abi_version/0");
     for (checks.checkers) |checker| {
         try w.print(", check_{s}/{d}", .{ checker.name, @as(u8, if (checker.selector != null) 2 else 1) });
+        if (journalWindow(checker) != null) try w.print(", check_{s}_header/1, check_{s}_entry/2", .{ checker.name, checker.name });
         if (checker.selector != null) continue;
         if (hasSelectorSibling(checker)) {
             try w.print(", decode_{f}/1", .{snake(checker.record)});
@@ -756,7 +840,28 @@ fn writeExports(w: *Writer) RenderError!void {
     }
     for (model.description.records) |record| try w.print(", {f}_from_binary/1, {f}_to_binary/1", .{ snake(record.name), snake(record.name) });
     for (model.description.enums) |enumeration| try w.print(", {f}_to_atom/1, {f}_value/1", .{ snake(enumeration.name), snake(enumeration.name) });
-    try w.writeAll("]).\n\n");
+    try w.writeAll(", request_transitions/0]).\n\n");
+}
+
+/// The request lifecycle table as `{From, Event, To}` triples, the shape of
+/// the `transitions/0` tables in `chryso_core`, so a test can hold
+/// `chryso_request:transitions/0` to it.
+fn writeRequestTransitions(w: *Writer) Writer.Error!void {
+    try w.writeAll(
+        \\-doc """
+        \\Every legal request edge as `{From, Event, To}`: `(From, Event)` is
+        \\unique and no row leaves `completed`, `cancelled`, `expired` or
+        \\`unknown`, so an id reaches at most one terminal state.
+        \\""".
+        \\-spec request_transitions() -> [{request_state(), request_event(), request_state()}].
+        \\request_transitions() ->
+        \\    [
+        \\
+    );
+    for (model.description.request_transitions, 0..) |t, i| {
+        try w.print("        {{{s}, {s}, {s}}}{s}\n", .{ t.from, t.event, t.to, if (i + 1 == model.description.request_transitions.len) "" else "," });
+    }
+    try w.writeAll("    ].\n\n");
 }
 
 fn writeCodec(w: *Writer) RenderError!void {
@@ -800,6 +905,7 @@ fn writeCodec(w: *Writer) RenderError!void {
         try writeToBinary(w, record);
     }
     for (model.description.enums) |enumeration| try writeEnum(w, enumeration);
+    try writeRequestTransitions(w);
     try w.writeAll(helpers);
 }
 

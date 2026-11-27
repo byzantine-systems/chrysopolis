@@ -33,8 +33,22 @@ typedef struct {
 } published;
 
 static uint32_t counts[journal_invalid + 1];
+/* What a consumer still on the old generation met after a restart. */
+static uint32_t after_restart[journal_invalid + 1];
+static uint32_t restarts_with_work_in_flight;
 
 static void note(journal_result r) { counts[r]++; }
+
+/* A generation other than current, from a menu around the boundaries. */
+static uint64_t other_generation(prop_rng *rng, uint64_t current) {
+  const uint64_t menu[] = {1, 2, 3, UINT64_MAX - 1, UINT64_MAX};
+  for (;;) {
+    const uint64_t g = menu[prop_below(rng, sizeof menu / sizeof menu[0])];
+    if (g != current) {
+      return g;
+    }
+  }
+}
 
 static uint16_t draw_length(prop_rng *rng) {
   const uint16_t menu[] = {0, 1, 2, 191, 192};
@@ -64,7 +78,19 @@ static journal_item item_for(journal_kind kind, uint64_t id, uint16_t length,
   return item;
 }
 
-/* Random schedules against the list model. */
+/* Random producer, consumer and restart schedules against the list model.
+ *
+ * Conservation (J1): across every restart of a run,
+ *   published = taken + in_flight + dropped
+ * where in_flight is head - acked of the live generation and dropped counts
+ * the entries a restart left untaken. Checked after every step.
+ *
+ * Restart (J2): after journal_reset to g', a consumer still holding the old
+ * generation g and its old ack never takes an entry: it reads corrupt (its
+ * ack is past the new head, or too far behind it), empty, or stale, by the
+ * journal's precedence, and the page is unchanged. A producer publishing
+ * against an old ack past the new head reads corrupt and changes nothing.
+ * Nothing published before the reset is ever taken after it. */
 static void test_model(void) {
   prop_rng rng = prop_seed(11);
   static published log[4096];
@@ -77,10 +103,19 @@ static void test_model(void) {
     journal_reset(&page, kind, 3, generation);
     uint64_t acked = 0;
     uint64_t head = 0;
-    size_t taken = 0;
     uint64_t next_id = 1;
+    /* Totals across restarts, for conservation. */
+    uint64_t published_total = 0;
+    uint64_t taken_total = 0;
+    uint64_t dropped_total = 0;
+    /* The consumer left behind by the last restart, if any. */
+    bool restarted = false;
+    uint64_t old_generation = 0;
+    uint64_t old_acked = 0;
+    /* Ids at or below this were published before the last restart. */
+    uint64_t last_old_id = 0;
     for (size_t step = 0; step < steps_per_run; step++) {
-      const unsigned int what = (unsigned int)prop_below(&rng, 10);
+      const unsigned int what = (unsigned int)prop_below(&rng, 12);
       if (what < 5) {
         const bool control = prop_chance(&rng, 25);
         const uint16_t length = draw_length(&rng);
@@ -98,8 +133,9 @@ static void test_model(void) {
           log[head % 4096] = (published){next_id, item.kind, length, first};
           head++;
           next_id++;
+          published_total++;
         }
-      } else if (what < 9) {
+      } else if (what < 8) {
         chryso_journal_entry out;
         const journal_result r =
             journal_take(&page, kind, generation, acked, &scratch, &out);
@@ -116,10 +152,12 @@ static void test_model(void) {
           if (want.length > 0) {
             CHECK_EQ_U64(out.payload[0], want.first);
           }
+          /* Nothing from before the last restart comes back. */
+          CHECK(out.request_id > last_old_id);
           acked++;
-          taken++;
+          taken_total++;
         }
-      } else {
+      } else if (what == 8) {
         /* A consumer of another generation changes nothing. */
         chryso_journal_entry out = {.request_id = 99};
         memcpy(&before, &page, sizeof page);
@@ -129,7 +167,50 @@ static void test_model(void) {
         CHECK_EQ_U64(r, head == acked ? journal_empty : journal_stale);
         CHECK_EQ_U64(out.request_id, 99);
         CHECK(memcmp(&page, &before, sizeof page) == 0);
+      } else if (what == 9) {
+        /* The producer restarts on a new generation; whatever the consumer
+         * had not taken is dropped, and both sides start from zero. */
+        if (head != acked) {
+          restarts_with_work_in_flight++;
+        }
+        restarted = true;
+        old_generation = generation;
+        old_acked = acked;
+        last_old_id = next_id - 1;
+        dropped_total += head - acked;
+        generation = other_generation(&rng, generation);
+        journal_reset(&page, kind, 3, generation);
+        CHECK_EQ_U64(journal_head(&page), 0);
+        head = 0;
+        acked = 0;
+      } else if (restarted) {
+        /* The consumer and producer left on the old generation. */
+        chryso_journal_entry out = {.request_id = 88};
+        memcpy(&before, &page, sizeof page);
+        const journal_result r = journal_take(&page, kind, old_generation,
+                                              old_acked, &scratch, &out);
+        note(r);
+        after_restart[r]++;
+        const journal_result want =
+            old_acked > head || head - old_acked > capacity ? journal_corrupt
+            : head == old_acked                             ? journal_empty
+                                                            : journal_stale;
+        CHECK_EQ_U64(r, want);
+        CHECK_EQ_U64(out.request_id, 88);
+        CHECK(memcmp(&page, &before, sizeof page) == 0);
+        if (old_acked > head) {
+          const bool control = prop_chance(&rng, 50);
+          const journal_item item =
+              item_for(kind, next_id, 1, 0, control, payload);
+          const journal_result put = journal_publish(
+              &page, old_acked, &item, control ? 0 : journal_work_reserve);
+          note(put);
+          CHECK_EQ_U64(put, journal_corrupt);
+          CHECK(memcmp(&page, &before, sizeof page) == 0);
+        }
       }
+      CHECK_EQ_U64(published_total,
+                   taken_total + (head - acked) + dropped_total);
     }
     /* Whatever the interleaving, everything published is taken in
      * order once the consumer catches up. */
@@ -138,10 +219,10 @@ static void test_model(void) {
            journal_ok) {
       CHECK_EQ_U64(out.request_id, log[acked % 4096].request_id);
       acked++;
-      taken++;
+      taken_total++;
     }
     CHECK_EQ_U64(acked, head);
-    CHECK_EQ_U64(taken, head);
+    CHECK_EQ_U64(published_total, taken_total + dropped_total);
   }
 }
 
@@ -308,6 +389,12 @@ static void test_reach(void) {
   for (journal_result r = journal_ok; r <= journal_invalid; r++) {
     CHECK(counts[r] > 0);
   }
+  /* The restart law met each of its three outcomes, and restarts dropped
+   * work that was still in flight. */
+  CHECK(after_restart[journal_corrupt] > 0);
+  CHECK(after_restart[journal_empty] > 0);
+  CHECK(after_restart[journal_stale] > 0);
+  CHECK(restarts_with_work_in_flight > 0);
 }
 
 /* --- differential traces ------------------------------------------------- */
@@ -341,7 +428,7 @@ static void emit_trace(FILE *out, uint64_t seed) {
   const journal_kind kind =
       prop_chance(&rng, 50) ? journal_requests : journal_completions;
   const uint64_t generations[] = {1, 2, UINT64_MAX};
-  const uint64_t generation = generations[prop_below(&rng, 3)];
+  uint64_t generation = generations[prop_below(&rng, 3)];
   journal_reset(&page, kind, 3, generation);
   fprintf(out, "init kind=%s generation=%llu capacity=%llu reserve=%u\n",
           kind == journal_requests ? "requests" : "completions",
@@ -349,8 +436,13 @@ static void emit_trace(FILE *out, uint64_t seed) {
           journal_work_reserve);
   uint64_t acked = 0;
   uint64_t next_id = 1;
+  /* The consumer left behind by the last restart: it keeps taking with its
+   * old generation and ack, which the model must answer the same way. */
+  bool restarted = false;
+  uint64_t old_generation = 0;
+  uint64_t old_acked = 0;
   for (size_t step = 0; step < steps_per_run; step++) {
-    const unsigned int what = (unsigned int)prop_below(&rng, 12);
+    const unsigned int what = (unsigned int)prop_below(&rng, 14);
     if (what < 6) {
       const bool control = prop_chance(&rng, 25);
       const uint16_t length = draw_length(&rng);
@@ -390,6 +482,25 @@ static void emit_trace(FILE *out, uint64_t seed) {
       fprintf(out, "take generation=%llu acked=%llu %s\n",
               (unsigned long long)(generation + 1), (unsigned long long)acked,
               result_name(r));
+    } else if (what == 12) {
+      old_generation = generation;
+      old_acked = acked;
+      restarted = true;
+      generation = other_generation(&rng, generation);
+      journal_reset(&page, kind, 3, generation);
+      acked = 0;
+      fprintf(out, "restart generation=%llu capacity=%llu reserve=%u\n",
+              (unsigned long long)generation, (unsigned long long)capacity,
+              journal_work_reserve);
+    } else if (what == 13) {
+      if (restarted) {
+        chryso_journal_entry got = {};
+        const journal_result r = journal_take(&page, kind, old_generation,
+                                              old_acked, &scratch, &got);
+        fprintf(out, "take generation=%llu acked=%llu %s\n",
+                (unsigned long long)old_generation,
+                (unsigned long long)old_acked, result_name(r));
+      }
     } else {
       /* An ack the consumer never earned: ahead of the head. */
       const uint64_t wild = journal_head(&page) + 1 + prop_below(&rng, 3);
@@ -429,7 +540,7 @@ static bool emit_traces(const char *dir) {
   if (manifest == nullptr) {
     return false;
   }
-  fprintf(manifest, "journal-traces 1\ncount %u\n", trace_count);
+  fprintf(manifest, "journal-traces 2\ncount %u\n", trace_count);
   return fclose(manifest) == 0;
 }
 

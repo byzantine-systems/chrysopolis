@@ -3,7 +3,10 @@
 Differential law: for every run traced from the C journal
 (`tests/host/lib/journal/suite_journal.c --traces`, packaged as
 `.#journal-traces`), `chryso_journal` gives the same result to every
-publish and take, takes the same entries, and ends at the same head.
+publish and take, takes the same entries, and ends at the same head. A
+trace restarts the journal on a new generation (`restart`) and keeps taking
+with the consumer left on the old one, so the two also agree on the restart
+law's corrupt, empty and stale answers.
 `CHRYSO_JOURNAL_TRACES` names the corpus.
 
 The corpus is finite, so one case replays all of it and reports every
@@ -41,7 +44,7 @@ corpus_dir() ->
 %% The traces the manifest promises, all of them, or an error.
 corpus(Dir) ->
     {ok, Manifest} = file:read_file(filename:join(Dir, "manifest.txt")),
-    [<<"journal-traces 1">>, <<"count ", N/binary>> | _] = binary:split(Manifest, <<"\n">>, [global]),
+    [<<"journal-traces 2">>, <<"count ", N/binary>> | _] = binary:split(Manifest, <<"\n">>, [global]),
     Files = lists:sort(filelib:wildcard(filename:join(Dir, "trace_*.txt"))),
     Count = binary_to_integer(N),
     Count = length(Files),
@@ -74,6 +77,11 @@ apply_line(<<"publish">>, F, J) ->
     agree(result(F), Got, J1);
 apply_line(<<"take">>, F, J) ->
     agree(want_take(F), got_take(chryso_journal:take(int(generation, F), int(acked, F), J)), J);
+apply_line(<<"restart">>, F, _J) ->
+    %% The producer starts a new generation's journal from nothing; the
+    %% consumer left on the old one keeps its own generation and ack, which
+    %% later take lines carry.
+    {ok, chryso_journal:new(int(generation, F), int(capacity, F), int(reserve, F))};
 apply_line(<<"end">>, F, J) ->
     agree(int(head, F), chryso_journal:head(J), J);
 apply_line(Op, _F, _J) ->

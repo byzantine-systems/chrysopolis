@@ -13,6 +13,9 @@ Generations, acks and fill levels come from menus around their bounds.
 | the generation check skipped | prop_other_generation_is_stale |
 | the lookup made partial (a crash, not lost) | prop_unheld_entries_are_lost |
 | the payload length check dropped | prop_oversized_payload_is_invalid |
+| publish answering ok without moving the head | prop_conservation_across_restarts |
+| the generation check skipped | prop_restart_is_stale_identity |
+| the ack bound dropped on publish | prop_restart_is_stale_identity |
 """.
 -include_lib("proper/include/proper.hrl").
 -include_lib("kernel/include/logger.hrl").
@@ -25,7 +28,9 @@ Generations, acks and fill levels come from menus around their bounds.
     prop_work_keeps_the_reserve/0,
     prop_other_generation_is_stale/0,
     prop_unheld_entries_are_lost/0,
-    prop_oversized_payload_is_invalid/0
+    prop_oversized_payload_is_invalid/0,
+    prop_conservation_across_restarts/0,
+    prop_restart_is_stale_identity/0
 ]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
@@ -189,6 +194,95 @@ prop_oversized_payload_is_invalid() ->
         end
     ).
 
+%% Over any schedule of publishes, takes and restarts, after every step
+%% published = taken + in_flight + dropped, where a restart drops what the
+%% consumer had not taken, and nothing published before a restart is taken
+%% after it.
+prop_conservation_across_restarts() ->
+    ?FORALL(
+        {G, Ops},
+        {generation(), list(restart_op())},
+        begin
+            {Ok, Restarts, Dropped} = conserve(G, Ops),
+            aggregate([{restarts, min(Restarts, 3)}, {dropped, Dropped > 0}], Ok)
+        end
+    ).
+
+%% After a restart to G2, a consumer still on G with its old ack never
+%% takes an entry: corrupt when its ack is past the new head or too far
+%% behind it, else empty or stale. A producer publishing against an ack
+%% past the new head reads corrupt and leaves the journal as it was.
+prop_restart_is_stale_identity() ->
+    ?FORALL(
+        {G, Before, G2, After},
+        ?LET(
+            G0,
+            generation(),
+            {G0, integer(0, 2 * ?CAP), ?SUCHTHAT(X, generation(), X =/= G0), integer(0, 2 * ?CAP)}
+        ),
+        begin
+            OldAcked = Before,
+            J = advance(G2, After),
+            Head = chryso_journal:head(J),
+            Want =
+                if
+                    OldAcked > Head; Head - OldAcked > ?CAP -> corrupt;
+                    Head =:= OldAcked -> empty;
+                    true -> stale
+                end,
+            Took = chryso_journal:take(G, OldAcked, J),
+            Put =
+                case OldAcked > Head of
+                    true -> chryso_journal:publish(item(1), OldAcked, true, J);
+                    false -> {corrupt, J}
+                end,
+            aggregate([Want], equal({Want, {corrupt, J}}, {Took, Put}))
+        end
+    ).
+
+conserve(G, Ops) ->
+    conserve(Ops, chryso_journal:new(G, ?CAP, ?RESERVE), 0, 1, 0, #{p => 0, t => 0, d => 0, r => 0}).
+
+conserve([], _J, _Acked, _Next, _OldMax, #{r := R, d := D}) ->
+    {true, R, D};
+conserve([Op | Ops], J, Acked, Next, OldMax, C) ->
+    {J1, Acked1, Next1, OldMax1, C1, Fine} = conserve_step(Op, J, Acked, Next, OldMax, C),
+    InFlight = chryso_journal:head(J1) - Acked1,
+    case Fine andalso balanced(C1, InFlight) of
+        true -> conserve(Ops, J1, Acked1, Next1, OldMax1, C1);
+        false -> {false, maps:get(r, C1), maps:get(d, C1)}
+    end.
+
+conserve_step({publish, Control}, J, Acked, Next, OldMax, #{p := P} = C) ->
+    Item = (item(Next))#{control := Control},
+    case chryso_journal:publish(Item, Acked, Control, J) of
+        {ok, J1} -> {J1, Acked, Next + 1, OldMax, C#{p := P + 1}, true};
+        {_, J1} -> {J1, Acked, Next, OldMax, C, true}
+    end;
+conserve_step(take, J, Acked, Next, OldMax, #{t := T} = C) ->
+    case chryso_journal:take(chryso_journal:generation(J), Acked, J) of
+        {ok, _Seq, #{id := Id}} -> {J, Acked + 1, Next, OldMax, C#{t := T + 1}, Id > OldMax};
+        _ -> {J, Acked, Next, OldMax, C, true}
+    end;
+conserve_step({restart, G2}, J, Acked, Next, _OldMax, #{d := D, r := R} = C) ->
+    G = chryso_journal:generation(J),
+    New =
+        case G2 of
+            G -> (G rem ?U64) + 1;
+            _ -> G2
+        end,
+    Lost = chryso_journal:head(J) - Acked,
+    {
+        chryso_journal:new(New, ?CAP, ?RESERVE),
+        0,
+        Next,
+        Next - 1,
+        C#{d := D + Lost, r := R + 1},
+        true
+    }.
+
+balanced(#{p := P, t := T, d := D}, InFlight) -> P =:= T + InFlight + D.
+
 %% --- helpers --------------------------------------------------------------
 
 equal(Want, Got) ->
@@ -263,3 +357,5 @@ fill(G, Control) ->
 generation() -> oneof([1, 2, ?U64 - 1, ?U64, integer(1, ?U64)]).
 
 op() -> frequency([{5, {publish, boolean()}}, {4, take}]).
+
+restart_op() -> frequency([{5, {publish, boolean()}}, {4, take}, {1, {restart, generation()}}]).
