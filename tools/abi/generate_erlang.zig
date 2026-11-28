@@ -584,7 +584,8 @@ fn writeSeal(w: *Writer, checker: checks.Checker) RenderError!void {
         const bank = try sealedRecord(checker, rule.scope);
         const name = snake(bank.name);
         // Pieces between the stored CRC and the zeroed spans, in offset order.
-        const Piece = struct { offset: usize, len: usize, kind: enum { keep, crc, zeroed } };
+        // `tail` is the record past the CRC's span: kept, never covered.
+        const Piece = struct { offset: usize, len: usize, kind: enum { keep, crc, zeroed, tail } };
         var pieces: [8]Piece = undefined;
         var count: usize = 0;
         var cursor: usize = crc.span.offset;
@@ -608,7 +609,7 @@ fn writeSeal(w: *Writer, checker: checks.Checker) RenderError!void {
         // Bytes after the span are kept as they are, so the function takes the
         // whole record even when the CRC covers only its prefix.
         if (bank.size > end) {
-            pieces[count] = .{ .offset = end, .len = bank.size - end, .kind = .keep };
+            pieces[count] = .{ .offset = end, .len = bank.size - end, .kind = .tail };
             count += 1;
         }
         try w.print("-doc \"Stores the CRC-32 of a `{s}`, computed with the CRC and zeroed fields read as zero.\".\n", .{bank.name});
@@ -618,15 +619,19 @@ fn writeSeal(w: *Writer, checker: checks.Checker) RenderError!void {
             if (i != 0) try w.writeAll(", ");
             switch (piece.kind) {
                 .crc => try w.print("_:{d}", .{piece.len * 8}),
-                .keep, .zeroed => try w.print("P{d}:{d}/binary", .{ i, piece.len }),
+                .keep, .zeroed, .tail => try w.print("P{d}:{d}/binary", .{ i, piece.len }),
             }
         }
         try w.writeAll(">>) ->\n    Crc = erlang:crc32([");
+        var listed = false;
         for (pieces[0..count], 0..) |piece, i| {
-            if (i != 0) try w.writeAll(", ");
+            if (piece.kind == .tail) continue;
+            if (listed) try w.writeAll(", ");
+            listed = true;
             switch (piece.kind) {
                 .keep => try w.print("P{d}", .{i}),
                 .crc, .zeroed => try w.print("<<0:{d}>>", .{piece.len * 8}),
+                .tail => unreachable,
             }
         }
         try w.writeAll("]),\n    <<");
@@ -634,7 +639,7 @@ fn writeSeal(w: *Writer, checker: checks.Checker) RenderError!void {
             if (i != 0) try w.writeAll(", ");
             switch (piece.kind) {
                 .crc => try w.print("Crc:{d}/little", .{piece.len * 8}),
-                .keep, .zeroed => try w.print("P{d}/binary", .{i}),
+                .keep, .zeroed, .tail => try w.print("P{d}/binary", .{i}),
             }
         }
         try w.writeAll(">>.\n\n");
@@ -840,7 +845,7 @@ fn writeExports(w: *Writer) RenderError!void {
     }
     for (model.description.records) |record| try w.print(", {f}_from_binary/1, {f}_to_binary/1", .{ snake(record.name), snake(record.name) });
     for (model.description.enums) |enumeration| try w.print(", {f}_to_atom/1, {f}_value/1", .{ snake(enumeration.name), snake(enumeration.name) });
-    try w.writeAll(", request_transitions/0]).\n\n");
+    try w.writeAll(", request_transitions/0, slot_transitions/0]).\n\n");
 }
 
 /// The request lifecycle table as `{From, Event, To}` triples, the shape of
@@ -860,6 +865,25 @@ fn writeRequestTransitions(w: *Writer) Writer.Error!void {
     );
     for (model.description.request_transitions, 0..) |t, i| {
         try w.print("        {{{s}, {s}, {s}}}{s}\n", .{ t.from, t.event, t.to, if (i + 1 == model.description.request_transitions.len) "" else "," });
+    }
+    try w.writeAll("    ].\n\n");
+}
+
+/// The slot lifecycle table as `{From, Event, To}` triples, so a test can
+/// hold `chryso_slot_life:transitions/0` to it.
+fn writeSlotTransitions(w: *Writer) Writer.Error!void {
+    try w.writeAll(
+        \\-doc """
+        \\Every legal slot edge as `{From, Event, To}`: `(From, Event)` is unique,
+        \\and no row leaves `gone`.
+        \\""".
+        \\-spec slot_transitions() -> [{slot_phase(), slot_event(), slot_phase()}].
+        \\slot_transitions() ->
+        \\    [
+        \\
+    );
+    for (model.description.transitions, 0..) |t, i| {
+        try w.print("        {{{s}, {s}, {s}}}{s}\n", .{ t.from, t.event, t.to, if (i + 1 == model.description.transitions.len) "" else "," });
     }
     try w.writeAll("    ].\n\n");
 }
@@ -906,6 +930,7 @@ fn writeCodec(w: *Writer) RenderError!void {
     }
     for (model.description.enums) |enumeration| try writeEnum(w, enumeration);
     try writeRequestTransitions(w);
+    try writeSlotTransitions(w);
     try w.writeAll(helpers);
 }
 
