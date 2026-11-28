@@ -36,6 +36,27 @@
  * inside the pool left the slot bound untested behind the null guard, so pages
  * past the pool are passed too.
  *
+ * The request ops, each as drawn cases against its own model:
+ *
+ * - commit: ok only while Root's row is readable and stopped and the new
+ *   generation exceeds both the page's and Root's (so a slot's generation
+ *   only grows); on ok the identity is the new generation's and the request
+ *   journal restarts empty at it.
+ * - publish (a refusal the journal makes answers the request_ack it was
+ *   judged against, so a caller can check the credit after the fact): ok
+ *   exactly when the identity is live at the command's
+ *   generation, the request journal is that generation's, the worker's ack
+ *   is a position the journal allows, the head is not exhausted and
+ *   head - ack + reserve < capacity (reserve 2 for WORK, 0 for control); ok
+ *   answers the new head and the entry sits there.
+ * - ack: ok exactly when the identity is live and stored < ack <= head.
+ * - hint: on a live identity, ok and a notification exactly when a request
+ *   waits (head > ack) or the worker reports queued jobs (queue_depth > 0),
+ *   idle otherwise.
+ * - no-write: every refusal leaves the identity and request pages
+ *   byte-identical, and a refusal never notifies.
+ * - request reach: every result each op can give occurred.
+ *
  * Planted defects, each killed by the law named:
  *   slot <= slots accepted                      channel
  *   generation comparison dropped               identity
@@ -43,6 +64,19 @@
  *   round + 1 answered on a refusal             refusal
  *   read leaves the reply in place              owner
  *   the command checker skipped                 malformed
+ *   commit without Root's stopped check         commit
+ *   commit at an equal generation               commit
+ *   no reserve for WORK                         publish
+ *   publish without the live identity check     publish
+ *   an ack past the completion head accepted    ack
+ *   hint notifying when nothing waits           hint
+ *   hint blind to the worker's queued jobs      hint
+ *   a journal refusal answering 0, not its ack  publish
+ *
+ * The request ops draw the pool (1, 2, 16 or 64 slots, the small class three
+ * quarters of it) and the channel base per case, and slots around the drawn
+ * pool's bound, rather than pinning the shipped 16 and base 6 (review, check
+ * 9: configuration pinned to defaults).
  */
 #include "check.h"
 #include "prop.h"
@@ -51,6 +85,7 @@
 #include "runtime_pool_device.h"
 
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -537,6 +572,438 @@ static void test_zeroed_owner_is_closed(void) {
   CHECK_EQ_U64(runtime_pool_close(&o, owner_fd), runtime_pool_out_of_order);
 }
 
+/* ---- the request ops (COMMIT_IDENTITY, PUBLISH_REQUEST, ACK_COMPLETION,
+ * HINT), each against its own model ---- */
+
+typedef enum : uint8_t {
+  rop_commit,
+  rop_publish,
+  rop_ack,
+  rop_hint,
+  rop_count,
+} request_op;
+
+static const char *const rop_names[rop_count] = {"commit", "publish", "ack",
+                                                 "hint"};
+static constexpr size_t rop_result_count = chryso_pool_result_idle + 1;
+static uint64_t reach_rop[rop_count][rop_result_count];
+
+/* The pool a request-op case runs against, drawn per case (draw_pool). */
+static size_t pool_slots = 16;
+static size_t pool_small = 12;
+static uint16_t rop_base = channel_base;
+static const size_t pool_menu[] = {1, 2, 16, 64};
+static constexpr unsigned int rop_runs = 20000;
+
+static const uint64_t rop_gen_menu[] = {1, 2, 3, UINT64_MAX - 1, UINT64_MAX};
+static const uint64_t rop_slot_menu[] = {0, 1, 11, 12, 15, 16, 17, 65535};
+
+static chryso_worker_identity rop_identity;
+static chryso_worker_identity rop_identity_before;
+static chryso_journal_page rop_request;
+static chryso_journal_page rop_request_before;
+
+/* How the identity page of a case was built. */
+typedef enum : uint8_t {
+  live_valid,
+  live_dormant,
+  live_flipped,
+  live_other_generation,
+  live_count,
+} live_kind;
+
+/* A pool size from the menu, its small class three quarters of it, and a
+ * channel base from the bump property's menu. */
+static void draw_pool(prop_rng *rng) {
+  pool_slots =
+      pool_menu[prop_below(rng, sizeof pool_menu / sizeof pool_menu[0])];
+  pool_small = pool_slots * 3 / 4;
+  rop_base = (uint16_t)channel_base_menu[prop_below(
+      rng, sizeof channel_base_menu / sizeof channel_base_menu[0])];
+}
+
+/* Slots around the drawn pool's bound as often as from the fixed menu. */
+static uint16_t draw_slot(prop_rng *rng) {
+  const unsigned int how = (unsigned int)prop_below(rng, 10);
+  if (how < 4) {
+    const size_t around[] = {0, pool_slots - 1, pool_slots, pool_slots + 1};
+    return (uint16_t)around[prop_below(rng, 4)];
+  }
+  if (how < 8) {
+    return (uint16_t)rop_slot_menu[prop_below(
+        rng, sizeof rop_slot_menu / sizeof rop_slot_menu[0])];
+  }
+  return (uint16_t)prop_below(rng, 65536);
+}
+
+static uint64_t draw_gen(prop_rng *rng) {
+  return pick_u64(rng, rop_gen_menu,
+                  sizeof rop_gen_menu / sizeof rop_gen_menu[0]);
+}
+
+/* Writes the identity page for slot at generation g (a pool slot only),
+ * then spoils it as kind says. */
+static void build_live(uint16_t slot, uint64_t g, live_kind kind) {
+  rop_identity = (chryso_worker_identity){};
+  if (slot >= pool_slots) {
+    return;
+  }
+  CHECK_EQ_U64(
+      identity_write(&rop_identity,
+                     (identity_assignment){
+                         .slot = slot, .generation = g, .workload_ref = 7},
+                     /* At most 64, from pool_menu. */
+                     (unsigned int)pool_slots, (unsigned int)pool_small),
+      identity_write_ok);
+  uint8_t *bytes = (uint8_t *)&rop_identity;
+  constexpr size_t body = offsetof(chryso_worker_identity_header, desired);
+  if (kind == live_dormant) {
+    memset(bytes, 0, body);
+  } else if (kind == live_flipped) {
+    bytes[11] ^= 0x5au;
+  }
+}
+
+/* The model's verdict on the four rows every live op shares. */
+static chryso_pool_result model_live(uint16_t slot, uint64_t cmd_gen,
+                                     uint64_t page_gen, live_kind kind) {
+  if (slot >= pool_slots) {
+    return chryso_pool_result_bad_slot;
+  }
+  if (kind == live_dormant) {
+    return chryso_pool_result_dormant;
+  }
+  if (kind == live_flipped) {
+    return chryso_pool_result_invalid_identity;
+  }
+  if (page_gen != cmd_gen) {
+    return chryso_pool_result_stale;
+  }
+  return chryso_pool_result_ok;
+}
+
+static runtime_pool_call request_call(uint16_t op, uint16_t slot,
+                                      uint64_t generation, const void *body,
+                                      size_t len) {
+  runtime_pool_call call = {.op = op, .slot = slot, .generation = generation};
+  memcpy(call.body, body, len);
+  return call;
+}
+
+static bool pages_unchanged(void) {
+  return memcmp(&rop_identity, &rop_identity_before, sizeof rop_identity) ==
+             0 &&
+         memcmp(&rop_request, &rop_request_before, sizeof rop_request) == 0;
+}
+
+static void snapshot_pages(void) {
+  memcpy(&rop_identity_before, &rop_identity, sizeof rop_identity);
+  memcpy(&rop_request_before, &rop_request, sizeof rop_request);
+}
+
+/* A refusal notifies nothing; ok notifies base + slot exactly when the op
+ * notifies at all. */
+static bool notify_follows(const runtime_pool_decision *d, uint16_t slot,
+                           bool notifying) {
+  if (d->result != chryso_pool_result_ok || !notifying) {
+    return !d->notify;
+  }
+  return d->notify && d->channel == rop_base + slot;
+}
+
+/* commit: ok only while Root's row is readable and stopped and the
+ * generation passes both the page's and Root's; on ok the identity is the
+ * new generation's and the request journal restarts empty at it; any
+ * refusal writes nothing. */
+static void test_commit(void) {
+  prop_rng rng = prop_seed(41);
+  const uint8_t states[] = {chryso_root_child_wire_state_stopped,
+                            chryso_root_child_wire_state_live,
+                            chryso_root_child_wire_state_gone,
+                            chryso_root_child_wire_state_quarantined,
+                            chryso_root_child_wire_state_unset};
+  for (unsigned int run = 0; run < rop_runs; run++) {
+    draw_pool(&rng);
+    const uint16_t slot = draw_slot(&rng);
+    const bool dormant = prop_chance(&rng, 30);
+    const uint64_t page_gen = dormant ? 0 : draw_gen(&rng);
+    build_live(slot, page_gen == 0 ? 1 : page_gen,
+               dormant ? live_dormant : live_valid);
+    if (dormant) {
+      rop_identity = (chryso_worker_identity){};
+    }
+    journal_reset(&rop_request, journal_requests, slot, 5);
+    atomic_store(&rop_request.header.published_seq, 9);
+    const runtime_pool_root_row root = {
+        .readable = prop_chance(&rng, 85),
+        .state =
+            prop_chance(&rng, 60) ? states[0] : states[prop_below(&rng, 5)],
+        .slot_generation = prop_chance(&rng, 50) ? 0 : draw_gen(&rng),
+    };
+    const uint64_t gen = draw_gen(&rng);
+    const chryso_pool_commit_body body = {.workload_ref = prop_next(&rng)};
+    const runtime_pool_call call = request_call(chryso_pool_op_commit_identity,
+                                                slot, gen, &body, sizeof body);
+    uint8_t copy[sizeof(chryso_worker_identity)];
+    memcpy(copy, &rop_identity, sizeof copy);
+    snapshot_pages();
+    const runtime_pool_decision d =
+        runtime_pool_commit(&call, pool_slots, pool_small, &root, copy,
+                            &rop_identity, &rop_request);
+    chryso_pool_result want = chryso_pool_result_ok;
+    if (slot >= pool_slots) {
+      want = chryso_pool_result_bad_slot;
+    } else if (!root.readable ||
+               root.state != chryso_root_child_wire_state_stopped) {
+      want = chryso_pool_result_not_stopped;
+    } else if (gen <= page_gen || gen <= root.slot_generation) {
+      want = chryso_pool_result_stale;
+    }
+    reach_rop[rop_commit][d.result]++;
+    CHECK_EQ_U64(d.result, want);
+    CHECK(!d.notify);
+    if (d.result != chryso_pool_result_ok) {
+      CHECK(pages_unchanged());
+      continue;
+    }
+    CHECK_EQ_U64(chryso_check_worker_identity((const uint8_t *)&rop_identity,
+                                              sizeof rop_identity),
+                 chryso_abi_reject_ok);
+    CHECK_EQ_U64(rop_identity.header.generation, gen);
+    CHECK_EQ_U64(rop_identity.header.slot, slot);
+    CHECK_EQ_U64(rop_identity.header.workload_ref, body.workload_ref);
+    CHECK(gen > page_gen);
+    CHECK_EQ_U64(rop_request.header.generation, gen);
+    CHECK_EQ_U64(journal_head(&rop_request), 0);
+  }
+}
+
+/* publish: ok exactly when the slot's identity is live at the command's
+ * generation, the request journal is that generation's, the worker's ack is
+ * a position the journal allows, the head is not exhausted and
+ * head - ack + reserve < capacity (reserve 2 for WORK, 0 for control); ok
+ * answers the new head and puts the entry there; a refusal writes
+ * nothing. */
+static void test_publish(void) {
+  prop_rng rng = prop_seed(43);
+  const uint64_t heads[] = {0, 1, 5, 15, 30, UINT64_MAX - 1, UINT64_MAX};
+  const uint32_t kinds[] = {chryso_request_kind_work,
+                            chryso_request_kind_cancel,
+                            chryso_request_kind_drain};
+  for (unsigned int run = 0; run < rop_runs; run++) {
+    draw_pool(&rng);
+    const uint16_t slot = draw_slot(&rng);
+    const uint64_t page_gen = draw_gen(&rng);
+    const live_kind kind =
+        (live_kind)(prop_chance(&rng, 70) ? live_valid
+                                          : prop_below(&rng, live_count));
+    build_live(slot, page_gen, kind);
+    const uint64_t cmd_gen = kind == live_other_generation
+                                 ? (page_gen == 1 ? 2 : page_gen - 1)
+                                 : page_gen;
+    const uint64_t journal_gen =
+        prop_chance(&rng, 90) ? page_gen : page_gen ^ 4;
+    journal_reset(&rop_request, journal_requests, slot,
+                  journal_gen == 0 ? 1 : journal_gen);
+    const uint64_t head = pick_u64(&rng, heads, sizeof heads / sizeof heads[0]);
+    atomic_store(&rop_request.header.published_seq, head);
+    const uint64_t behind[] = {0, 1, 11, 12, 13, 14, 15, 16};
+    uint64_t ack = 0;
+    if (prop_chance(&rng, 10)) {
+      ack = head == UINT64_MAX ? head : head + 1;
+    } else {
+      const uint64_t b =
+          behind[prop_below(&rng, sizeof behind / sizeof behind[0])];
+      ack = head > b ? head - b : 0;
+    }
+    chryso_journal_entry entry = {};
+    entry.request_id = prop_next(&rng) | 1u;
+    entry.kind = kinds[prop_below(&rng, 3)];
+    entry.payload_length = (uint16_t)prop_below(&rng, 193);
+    for (uint16_t i = 0; i < entry.payload_length; i++) {
+      entry.payload[i] = (uint8_t)(i * 7u + 1u);
+    }
+    const runtime_pool_call call = request_call(
+        chryso_pool_op_publish_request, slot, cmd_gen, &entry, sizeof entry);
+    uint8_t copy[sizeof(chryso_worker_identity)];
+    memcpy(copy, &rop_identity, sizeof copy);
+    snapshot_pages();
+    const runtime_pool_decision d = runtime_pool_publish(
+        &call, pool_slots, rop_base, copy, ack, &rop_request);
+    const unsigned int reserve =
+        entry.kind == chryso_request_kind_work ? journal_work_reserve : 0;
+    const uint64_t cap = chryso_journal_capacity;
+    chryso_pool_result want = model_live(slot, cmd_gen, page_gen, kind);
+    if (want == chryso_pool_result_ok) {
+      if (journal_gen != cmd_gen || ack > head || head - ack > cap) {
+        want = chryso_pool_result_corrupt;
+      } else if (head == UINT64_MAX) {
+        want = chryso_pool_result_exhausted;
+      } else if (head - ack + reserve >= cap) {
+        want = chryso_pool_result_full;
+      }
+    }
+    reach_rop[rop_publish][d.result]++;
+    CHECK_EQ_U64(d.result, want);
+    CHECK(notify_follows(&d, slot, true));
+    if (d.result != chryso_pool_result_ok) {
+      CHECK(pages_unchanged());
+      /* A refusal the journal made answers the ack it judged against. */
+      const bool by_journal =
+          model_live(slot, cmd_gen, page_gen, kind) == chryso_pool_result_ok &&
+          journal_gen == cmd_gen;
+      CHECK_EQ_U64(d.value, by_journal ? ack : 0);
+      continue;
+    }
+    CHECK_EQ_U64(d.value, head + 1);
+    CHECK_EQ_U64(journal_head(&rop_request), head + 1);
+    const chryso_journal_entry *put =
+        &rop_request.entries[(head) % chryso_journal_capacity];
+    CHECK_EQ_U64(put->sequence, head + 1);
+    CHECK_EQ_U64(put->generation, cmd_gen);
+    CHECK_EQ_U64(put->request_id, entry.request_id);
+    CHECK_EQ_U64(put->kind, entry.kind);
+    CHECK_EQ_U64(put->payload_length, entry.payload_length);
+    CHECK(memcmp(put->payload, entry.payload, entry.payload_length) == 0);
+  }
+}
+
+/* ack: ok exactly when the identity is live and stored < ack <= head; ok
+ * answers ack and notifies. */
+static void test_ack(void) {
+  prop_rng rng = prop_seed(47);
+  const uint64_t stores[] = {0, 1, 5, 14, UINT64_MAX - 1};
+  for (unsigned int run = 0; run < rop_runs; run++) {
+    draw_pool(&rng);
+    const uint16_t slot = draw_slot(&rng);
+    const uint64_t page_gen = draw_gen(&rng);
+    const live_kind kind =
+        (live_kind)(prop_chance(&rng, 70) ? live_valid
+                                          : prop_below(&rng, live_count));
+    build_live(slot, page_gen, kind);
+    const uint64_t cmd_gen = kind == live_other_generation
+                                 ? (page_gen == 1 ? 2 : page_gen - 1)
+                                 : page_gen;
+    const uint64_t stored =
+        pick_u64(&rng, stores, sizeof stores / sizeof stores[0]);
+    const uint64_t ahead[] = {0, 1, 2, 15};
+    const uint64_t head = stored + ahead[prop_below(&rng, 4)] > stored
+                              ? stored + ahead[prop_below(&rng, 4)]
+                              : stored;
+    const uint64_t candidates[] = {stored, stored + 1, head, head + 1,
+                                   stored == 0 ? 1 : stored - 1};
+    uint64_t ack = candidates[prop_below(&rng, 5)];
+    if (ack == 0) {
+      ack = 1;
+    }
+    const chryso_pool_ack_body body = {.ack = ack};
+    const runtime_pool_call call = request_call(
+        chryso_pool_op_ack_completion, slot, cmd_gen, &body, sizeof body);
+    uint8_t copy[sizeof(chryso_worker_identity)];
+    memcpy(copy, &rop_identity, sizeof copy);
+    const runtime_pool_decision d =
+        runtime_pool_ack(&call, pool_slots, rop_base, copy, stored, head);
+    chryso_pool_result want = model_live(slot, cmd_gen, page_gen, kind);
+    if (want == chryso_pool_result_ok && (ack <= stored || ack > head)) {
+      want = chryso_pool_result_corrupt;
+    }
+    reach_rop[rop_ack][d.result]++;
+    CHECK_EQ_U64(d.result, want);
+    CHECK(notify_follows(&d, slot, true));
+    if (d.result == chryso_pool_result_ok) {
+      CHECK_EQ_U64(d.value, ack);
+    }
+  }
+}
+
+/* hint: on a live identity, ok (and a notification) exactly when the
+ * request head is past the worker's ack, idle otherwise; both answer the
+ * head. */
+static void test_hint(void) {
+  prop_rng rng = prop_seed(53);
+  const uint64_t heads[] = {0, 1, 7, UINT64_MAX};
+  for (unsigned int run = 0; run < rop_runs; run++) {
+    draw_pool(&rng);
+    const uint16_t slot = draw_slot(&rng);
+    const uint64_t page_gen = draw_gen(&rng);
+    const live_kind kind =
+        (live_kind)(prop_chance(&rng, 70) ? live_valid
+                                          : prop_below(&rng, live_count));
+    build_live(slot, page_gen, kind);
+    const uint64_t cmd_gen = kind == live_other_generation
+                                 ? (page_gen == 1 ? 2 : page_gen - 1)
+                                 : page_gen;
+    const uint64_t head = pick_u64(&rng, heads, sizeof heads / sizeof heads[0]);
+    const uint64_t ack = prop_chance(&rng, 50) ? head
+                         : head == 0           ? 0
+                                               : head - 1;
+    const uint32_t depth_menu[] = {0, 0, 1, 15};
+    const uint32_t depth = depth_menu[prop_below(&rng, 4)];
+    const chryso_pool_empty_body body = {};
+    const runtime_pool_call call =
+        request_call(chryso_pool_op_hint, slot, cmd_gen, &body, sizeof body);
+    uint8_t copy[sizeof(chryso_worker_identity)];
+    memcpy(copy, &rop_identity, sizeof copy);
+    const runtime_pool_decision d =
+        runtime_pool_hint(&call, pool_slots, rop_base, copy, head, ack, depth);
+    chryso_pool_result want = model_live(slot, cmd_gen, page_gen, kind);
+    if (want == chryso_pool_result_ok && head <= ack && depth == 0) {
+      want = chryso_pool_result_idle;
+    }
+    reach_rop[rop_hint][d.result]++;
+    CHECK_EQ_U64(d.result, want);
+    CHECK(notify_follows(&d, slot, true));
+    if (d.result == chryso_pool_result_ok ||
+        d.result == chryso_pool_result_idle) {
+      CHECK_EQ_U64(d.value, head);
+    }
+  }
+}
+
+/* reach for the request ops: every result each op can give occurred.
+ * invalid_entry is defensive only: the body checker runs at write, before
+ * any decision, and holds the entry to the same rules journal_publish's
+ * own check does. */
+static void test_request_reach(void) {
+  const chryso_pool_result commit[] = {
+      chryso_pool_result_ok, chryso_pool_result_bad_slot,
+      chryso_pool_result_not_stopped, chryso_pool_result_stale};
+  const chryso_pool_result publish[] = {
+      chryso_pool_result_ok,      chryso_pool_result_bad_slot,
+      chryso_pool_result_dormant, chryso_pool_result_invalid_identity,
+      chryso_pool_result_stale,   chryso_pool_result_corrupt,
+      chryso_pool_result_full,    chryso_pool_result_exhausted};
+  const chryso_pool_result ack[] = {
+      chryso_pool_result_ok,      chryso_pool_result_bad_slot,
+      chryso_pool_result_dormant, chryso_pool_result_invalid_identity,
+      chryso_pool_result_stale,   chryso_pool_result_corrupt};
+  const chryso_pool_result hint[] = {chryso_pool_result_ok,
+                                     chryso_pool_result_idle,
+                                     chryso_pool_result_bad_slot,
+                                     chryso_pool_result_dormant,
+                                     chryso_pool_result_invalid_identity,
+                                     chryso_pool_result_stale};
+  const struct {
+    request_op op;
+    const chryso_pool_result *results;
+    size_t n;
+  } wants[] = {
+      {rop_commit, commit, sizeof commit / sizeof commit[0]},
+      {rop_publish, publish, sizeof publish / sizeof publish[0]},
+      {rop_ack, ack, sizeof ack / sizeof ack[0]},
+      {rop_hint, hint, sizeof hint / sizeof hint[0]},
+  };
+  for (size_t w = 0; w < sizeof wants / sizeof wants[0]; w++) {
+    for (size_t i = 0; i < wants[w].n; i++) {
+      if (reach_rop[wants[w].op][wants[w].results[i]] == 0) {
+        printf("never reached: %s result %u\n", rop_names[wants[w].op],
+               (unsigned)wants[w].results[i]);
+        CHECK(false);
+      }
+    }
+  }
+}
+
 static void test_reach(void) {
   printf("REACH results");
   for (size_t r = 0; r < result_count; r++) {
@@ -570,6 +1037,11 @@ int main(void) {
   test_decide_property();
   test_zeroed_owner_is_closed();
   test_sequences();
+  test_commit();
+  test_publish();
+  test_ack();
+  test_hint();
+  test_request_reach();
   test_reach();
   return check_finish(suite_name);
 }

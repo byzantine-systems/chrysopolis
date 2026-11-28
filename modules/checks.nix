@@ -749,6 +749,86 @@
           touch $out
         '';
 
+        # The request smoke's negative control stays out of every shipped
+        # beam_server and beam_test: its marker is in the control's beam_test
+        # and in no other build's.
+        pool-request-nc-absent = pkgs.runCommand "chrysopolis-pool-request-nc-absent" { } ''
+          nm=${chryso.llvm.libllvm}/bin/llvm-nm
+          $nm ${config.packages.beam-zig-pool-request-nc}/bin/beam_test.elf |
+            grep ' chryso_pool_skip_generation_check$' >/dev/null ||
+            { echo "pool-request-nc-absent: control ELF has no chryso_pool_skip_generation_check" >&2; exit 1; }
+          for elf in ${config.packages.beam-zig}/bin/beam_server.elf ${config.packages.beam-zig}/bin/beam_test.elf \
+            ${config.packages.beam-zig-trace}/bin/beam_test.elf ${config.packages.beam-zig-arena-bump}/bin/beam_test.elf; do
+            if $nm "$elf" | grep ' chryso_pool_skip_generation_check$' >/dev/null; then
+              echo "pool-request-nc-absent: $elf carries the request control" >&2
+              exit 1
+            fi
+          done
+          touch $out
+        '';
+
+        # The notification smoke's fault injector stays out of every shipped
+        # beam_server and beam_test.
+        pool-quiet-absent = pkgs.runCommand "chrysopolis-pool-quiet-absent" { } ''
+          nm=${chryso.llvm.libllvm}/bin/llvm-nm
+          $nm ${config.packages.beam-zig-pool-quiet}/bin/beam_test.elf |
+            grep ' chryso_pool_quiet_publish$' >/dev/null ||
+            { echo "pool-quiet-absent: injector ELF has no chryso_pool_quiet_publish" >&2; exit 1; }
+          for elf in ${config.packages.beam-zig}/bin/beam_server.elf ${config.packages.beam-zig}/bin/beam_test.elf \
+            ${config.packages.beam-zig-trace}/bin/beam_test.elf ${config.packages.beam-zig-arena-bump}/bin/beam_test.elf \
+            ${config.packages.beam-zig-pool-request-nc}/bin/beam_test.elf; do
+            if $nm "$elf" | grep ' chryso_pool_quiet_publish$' >/dev/null; then
+              echo "pool-quiet-absent: $elf carries the quiet publish" >&2
+              exit 1
+            fi
+          done
+          touch $out
+        '';
+
+        # The injector image differs from pool-image only by its beam_test.
+        pool-quiet-equivalence = pkgs.runCommand "chrysopolis-pool-quiet-equivalence" { } ''
+          set -euo pipefail
+          real=${config.packages.pool-image}
+          injector=${config.packages.pool-quiet-image}
+          for file in system.sdf capacity.json; do
+            cmp -s "$real/$file" "$injector/$file" ||
+              { echo "pool-quiet-equivalence: $file differs between pool-image and pool-quiet-image" >&2; exit 1; }
+          done
+          nm=${chryso.llvm.libllvm}/bin/llvm-nm
+          $nm -j ${config.packages.beam-zig}/bin/beam_test.elf | sort > real.sym
+          $nm -j ${config.packages.beam-zig-pool-quiet}/bin/beam_test.elf | sort > injector.sym
+          extra=$(comm -13 real.sym injector.sym)
+          missing=$(comm -23 real.sym injector.sym)
+          if [ "$extra" != chryso_pool_quiet_publish ] || [ -n "$missing" ]; then
+            echo "pool-quiet-equivalence: beam_test symbols differ by '$extra' added and '$missing' missing" >&2
+            exit 1
+          fi
+          touch $out
+        '';
+
+        # The request control proves the smoke only if it differs from
+        # pool-image in the one way intended: the same SDF and capacity
+        # manifest, and a beam_test whose symbols differ by the marker alone.
+        pool-request-nc-equivalence = pkgs.runCommand "chrysopolis-pool-request-nc-equivalence" { } ''
+          set -euo pipefail
+          real=${config.packages.pool-image}
+          control=${config.packages.pool-request-image-nc}
+          for file in system.sdf capacity.json; do
+            cmp -s "$real/$file" "$control/$file" ||
+              { echo "pool-request-nc-equivalence: $file differs between pool-image and pool-request-image-nc" >&2; exit 1; }
+          done
+          nm=${chryso.llvm.libllvm}/bin/llvm-nm
+          $nm -j ${config.packages.beam-zig}/bin/beam_test.elf | sort > real.sym
+          $nm -j ${config.packages.beam-zig-pool-request-nc}/bin/beam_test.elf | sort > control.sym
+          extra=$(comm -13 real.sym control.sym)
+          missing=$(comm -23 real.sym control.sym)
+          if [ "$extra" != chryso_pool_skip_generation_check ] || [ -n "$missing" ]; then
+            echo "pool-request-nc-equivalence: beam_test symbols differ by '$extra' added and '$missing' missing" >&2
+            exit 1
+          fi
+          touch $out
+        '';
+
         # The pool gate's rules over their whole domain on the real files:
         # every slot, page, mapper and allowlisted symbol (nix/test-pool-gate.py).
         pool-gate-laws =

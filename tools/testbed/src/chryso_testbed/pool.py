@@ -24,6 +24,41 @@ copy:
 - `fixture_wants` reads back what the fixture prints, and refuses a slot
   wanted twice (the last line for a slot kept)
 
+The request script (`chryso_pool:requests/4`, pool-request-smoke) has its
+own model: `request_steps` states every step's record for a correct device
+and worker, given only how far the worker's `request_ack` had moved when the
+request journal filled, and `judge_requests` compares the probe's records
+with it. Laws (tests/test_pool_requests.py), each killed by the planted
+defect beside it on a copy:
+
+- every correct run is judged clean (the fill's head checked against the
+  wrong reserve)
+- any one field of any step changed is reported naming that step and field
+  (the stale step left out of the table)
+- a step missing or repeated is reported (records kept in a dict, so a
+  repeat overwrites)
+- `full` holds the credit law exactly against the ack the refusal was
+  judged against (the reply carries it): head - ack + reserve == capacity,
+  so every publish before it was admitted and the refused one was not (only
+  head - ack + reserve >= capacity checked)
+
+The notification script (`chryso_pool:notified/6`, pool-notification-smoke)
+has its own model: `notified_steps` states every step's record when every
+one of `n` publishes lost its notification and the port's scan tick woke
+the worker, and `judge_notified` compares the probe's records with it. Laws
+(tests/test_pool_notify.py), each killed by the planted defect beside it on
+a copy:
+
+- every correct run is judged clean, whatever the timing fields (the hint
+  count required to equal one tick exactly)
+- any one field of any step changed is reported naming that step and field
+  (the arrived step's `in_order` left out of the table)
+- a step missing or repeated is reported (records kept in a dict, so a
+  repeat overwrites)
+- a run where no hint was answered is reported, even if every completion
+  arrived (the hinted bound dropped): completions without a hint would mean
+  the publish was not quiet, and the smoke would prove nothing about the tick
+
 `live_reports` restates `chryso_heartbeat`, the slot liveness window, as a
 fold: the report after every input. `packages.live-vectors` holds it to the
 Erlang window on seeded traces, and `packages.slot-vectors` holds `derive`
@@ -390,3 +425,152 @@ def live_reports(
         w = w.step(item)
         reports.append(w.report())
     return reports
+
+
+# --- the request script, restated ----------------------------------------------
+
+#: The steps of `chryso_pool:requests/4`, in the order the probe prints them.
+REQUEST_STEPS = (
+    "commit",
+    "start",
+    "ready",
+    "hint",
+    "publish",
+    "completion",
+    "ack",
+    "stale",
+    "fill",
+)
+#: Fields a step reports that depend on timing, never on correctness. The
+#: fill's request_ack is read after the refusal, by which time the worker may
+#: have moved it; the refusal's own `refused_ack` is the one judged.
+TIMING = frozenset({"tries", "waited", "request_ack"})
+
+
+@dataclass(frozen=True, slots=True)
+class Credit:
+    """A request journal's credit: work keeps `reserve` of `capacity` free."""
+
+    capacity: int = 15
+    reserve: int = 2
+
+    def full_head(self, request_ack: int) -> int:
+        """The head at which the next work entry is refused."""
+        return request_ack + self.capacity - self.reserve
+
+
+def request_steps(credit: Credit, request_ack: int) -> dict[str, dict[str, str]]:
+    """Every step's record for a correct device and worker, when the
+    worker's request_ack the refusal was judged against was `request_ack`
+    (any value from 0: beam_server outranks the workers, so the worker may
+    not have run at all by then). The echo is sequence 1, so the fill
+    publishes sequences 2 to the full head."""
+    head = credit.full_head(request_ack)
+    return {
+        "commit": {"result": "ok", "value": "0"},
+        "start": {"result": "ok"},
+        "ready": {"ok": "true"},
+        "hint": {"result": "idle", "value": "0"},
+        "publish": {"result": "ok", "value": "1"},
+        "completion": {"found": "true", "request_id": "1", "status": "ok", "echo": "match"},
+        "ack": {"result": "ok", "value": "1"},
+        "stale": {"result": "stale", "value": "0"},
+        "fill": {
+            "ok_count": str(head - 1),
+            "refused_ack": str(request_ack),
+            "last": "full",
+            "head": str(head),
+        },
+    }
+
+
+def judge_requests(records: Sequence[frames.Frame], credit: Credit) -> list[str]:
+    """What separates the probe's records from a correct run. The ack the
+    refusal was judged against is the worker's to choose, so the table is
+    built from the reported one; the credit law then pins the head to it
+    exactly."""
+    problems: list[str] = []
+    seen: dict[str, dict[str, str]] = {}
+    for record in records:
+        fields = dict(record.fields)
+        if record.kind not in REQUEST_STEPS:
+            problems.append(f"{record.kind} record: {fields}")
+            continue
+        if record.kind in seen:
+            problems.append(f"{record.kind}: reported twice")
+        seen[record.kind] = fields
+    fill = seen.get("fill", {})
+    ack = number(fill.get("refused_ack"))
+    table = request_steps(credit, ack if ack is not None else 0)
+    if ack is None:
+        problems.append(f"fill: refused_ack is {fill.get('refused_ack')}, expected a number")
+    for step in REQUEST_STEPS:
+        got = seen.get(step)
+        if got is None:
+            problems.append(f"{step}: missing")
+            continue
+        for key, value in table[step].items():
+            if got.get(key) != value:
+                problems.append(f"{step}: {key} is {got.get(key)}, expected {value}")
+    head, count = number(fill.get("head")), number(fill.get("ok_count"))
+    if head is not None and ack is not None:
+        if head - ack + credit.reserve != credit.capacity:
+            problems.append(
+                f"credit: full at head {head} judged against request_ack {ack}, "
+                f"expected head - request_ack + {credit.reserve} == {credit.capacity}"
+            )
+        if count is not None and head != count + 1:
+            problems.append(f"fill: {count} publishes accepted but the head is {head}")
+    return problems
+
+
+# --- the notification script, restated ------------------------------------------
+
+#: The steps of `chryso_pool:notified/6`, in the order the probe prints them.
+NOTIFY_STEPS = ("commit", "start", "ready", "publish", "arrived", "hints")
+#: Fields that depend on timing or on how many ticks ran, never on correctness.
+NOTIFY_TIMING = frozenset({"tries", "waited", "hints", "idle"})
+
+
+def notified_steps(n: int) -> dict[str, dict[str, str]]:
+    """Every step's fixed fields for a run in which all `n` publishes lost
+    their notification and the scan tick's hints woke the worker."""
+    return {
+        "commit": {"result": "ok"},
+        "start": {"result": "ok"},
+        "ready": {"ok": "true"},
+        "publish": {"accepted": str(n), "total": str(n)},
+        "arrived": {"count": str(n), "total": str(n), "in_order": "true", "answer": "match"},
+        "hints": {},
+    }
+
+
+def judge_notified(records: Sequence[frames.Frame], n: int) -> list[str]:
+    """What separates the probe's records from a run the tick rescued: every
+    completion arrived, in order, each an echo, and at least one hint was
+    answered by a waking worker."""
+    problems: list[str] = []
+    seen: dict[str, dict[str, str]] = {}
+    for record in records:
+        fields = dict(record.fields)
+        if record.kind not in NOTIFY_STEPS:
+            problems.append(f"{record.kind} record: {fields}")
+            continue
+        if record.kind in seen:
+            problems.append(f"{record.kind}: reported twice")
+        seen[record.kind] = fields
+    table = notified_steps(n)
+    for step in NOTIFY_STEPS:
+        got = seen.get(step)
+        if got is None:
+            problems.append(f"{step}: missing")
+            continue
+        for key, value in table[step].items():
+            if got.get(key) != value:
+                problems.append(f"{step}: {key} is {got.get(key)}, expected {value}")
+    hinted = number(seen.get("hints", {}).get("hinted"))
+    if hinted is None or hinted < 1:
+        problems.append(
+            f"hints: hinted is {seen.get('hints', {}).get('hinted')}, expected at least 1"
+        )
+    return problems

@@ -33,6 +33,8 @@ pub const Options = struct {
     diagnostic: bool,
     trace: bool,
     arena_bump: bool,
+    pool_skip_generation: bool,
+    pool_quiet_publish: bool,
     worker_defect: WorkerDefect,
 
     pub fn init(b: *std.Build) Options {
@@ -57,6 +59,8 @@ pub const Options = struct {
             .diagnostic = b.option(bool, "diagnostic", "build first-party C with ReleaseSafe and warnings as errors") orelse false,
             .trace = b.option(bool, "trace", "build the beam_server wake-path trace and /dev/chrysotrace (CHRYSO_TRACE)") orelse false,
             .arena_bump = b.option(bool, "arena-bump", "negative control: the beam arena never reuses freed pages (CHRYSO_ARENA_BUMP)") orelse false,
+            .pool_skip_generation = b.option(bool, "pool-skip-generation-check", "negative control: /dev/chrysopool publishes to a slot whatever generation the command names (CHRYSO_POOL_SKIP_GENERATION)") orelse false,
+            .pool_quiet_publish = b.option(bool, "pool-quiet-publish", "fault injector: /dev/chrysopool's publish skips its notification (CHRYSO_POOL_QUIET_PUBLISH)") orelse false,
             .worker_defect = b.option(WorkerDefect, "worker-defect", "negative control: a worker.elf built wrong on purpose") orelse .none,
         };
     }

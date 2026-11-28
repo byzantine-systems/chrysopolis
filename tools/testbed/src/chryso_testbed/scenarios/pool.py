@@ -12,6 +12,27 @@ conditions from its raw fields, so every boot cross-checks the BEAM's
 
 pool-readiness-negative boots pool-image-nc, whose worker skips the slot
 check, and must fail for exactly that reason: slot 1 initialized.
+
+pool-request-smoke drives the request side of /dev/chrysopool on slot 3,
+which the fixture leaves dormant (`chryso_pool:requests/4`): commit an
+identity, START it through Root, publish an echo and read its completion
+from the snapshot's window, ack it, fill the request journal to `full`, and
+publish at the next generation (`stale`). chryso_testbed.pool.judge_requests
+holds the run to its credit model. pool-request-negative boots
+pool-request-image-nc, whose beam_server publishes whatever generation a
+command names, and must fail because the stale publish answered ok.
+
+pool-busy-smoke boots pool-image and publishes one spin longer than a wake's
+bounded batches: the worker returns with it still queued, so only the
+tick's busy hints (HINT notifies a worker showing queued jobs) finish it.
+pool-busy-negative runs the same with the tick off and must fail because
+the spin never completed.
+
+pool-notification-smoke boots pool-quiet-image, whose publish loses its
+notification, and drives slot 3 through a bare `chryso_pool_port` with its
+scan tick on (`chryso_pool:notified/6`): every echo published must come back,
+woken only by the tick's hints. pool-notification-negative runs the same with
+the tick off, and must fail because no completion arrived.
 """
 
 from __future__ import annotations
@@ -25,7 +46,16 @@ from chryso_testbed import frames, probes
 from chryso_testbed.abi import Pool
 from chryso_testbed.console import ScenarioFailure
 from chryso_testbed.machine import Machine
-from chryso_testbed.pool import Shape, expected, fixture_steps, fixture_wants, judge
+from chryso_testbed.pool import (
+    Credit,
+    Shape,
+    expected,
+    fixture_steps,
+    fixture_wants,
+    judge,
+    judge_notified,
+    judge_requests,
+)
 from chryso_testbed.scenario import Context, default_failures, registry
 from chryso_testbed.scenarios.orch import booted
 
@@ -167,3 +197,169 @@ async def pool_readiness_negative(ctx: Context) -> None:
     if re.search(required, got) is None:
         raise ScenarioFailure(f"pool-image-nc did not fail as predicted: {got}")
     ctx.record("pool-readiness-negative", predicted=required, got=got)
+
+
+#: The slot the request script runs on: one the fixture leaves dormant.
+REQUEST_SLOT = 3
+#: The request journal's work reserve (journal_work_reserve in journal.h).
+WORK_RESERVE = 2
+
+
+async def run_pool_requests(ctx: Context, m: Machine) -> None:
+    pool = ctx.abi.pool
+    if pool is None:
+        raise ScenarioFailure("the ABI names no pool")
+    async with ctx.step("fixture"), asyncio.timeout(400):
+        end = await m.console.wait(FIXTURE_END)
+        if "|done" not in end.text:
+            raise m.console.fail(f"the fixture stopped: {end.text}")
+    await booted(ctx, m)
+    small = pool.classes[0].count
+    large = pool.slots - small
+    call = (
+        f"chryso_pool:requests(requests, {REQUEST_SLOT}, {{{small}, {large}}}, {pool.child_base})."
+    )
+    credit = Credit(capacity=pool.journal_entries, reserve=WORK_RESERVE)
+    async with ctx.step("requests"), asyncio.timeout(readiness_deadline(pool) + 120):
+        result = await probes.run(m, call, "POOL.REQUESTS")
+        records = slot_records(result)
+        problems = judge_requests(records, credit)
+        if problems:
+            raise m.console.fail(f"the request path did not hold: {problems}")
+        fill = next(dict(r.fields) for r in records if r.kind == "fill")
+        ctx.record("requests", request_ack=fill.get("request_ack"), head=fill.get("head"))
+
+
+@registry.scenario("pool-request-smoke", group=GROUP, timeout=1200)
+async def pool_request(ctx: Context) -> None:
+    """A dormant slot is committed, started, served and fenced through
+    /dev/chrysopool, and its request journal fills at the credit's bound."""
+    pool = ctx.abi.pool
+    if pool is None:
+        raise ScenarioFailure("the ABI names no pool")
+    failures = [*default_failures(ctx.abi), slot_events(pool)]
+    async with ctx.boot("pool-image", failures=failures) as m:
+        await run_pool_requests(ctx, m)
+
+
+@registry.scenario("pool-request-negative", group="isolated", timeout=1200)
+async def pool_request_negative(ctx: Context) -> None:
+    """With the generation check gone, the smoke fails, and for that reason."""
+    pool = ctx.abi.pool
+    if pool is None:
+        raise ScenarioFailure("the ABI names no pool")
+    required = r"stale: result is ok, expected stale"
+    got = "passed"
+    failures = [*default_failures(ctx.abi), slot_events(pool)]
+    async with ctx.boot("pool-request-image-nc", failures=failures) as m:
+        try:
+            await run_pool_requests(ctx, m)
+        except ScenarioFailure as failure:
+            got = str(failure).split("\n", 1)[0]
+    if re.search(required, got) is None:
+        raise ScenarioFailure(f"pool-request-image-nc did not fail as predicted: {got}")
+    ctx.record("pool-request-negative", predicted=required, got=got)
+
+
+#: Echoes published in the notification script: as many as fit without the
+#: journal filling (15 entries, 2 kept for control).
+NOTIFY_COUNT = 13
+#: The port's scan period for the smoke, in milliseconds.
+NOTIFY_SCAN_MS = 100
+
+
+async def run_pool_notified(
+    ctx: Context,
+    m: Machine,
+    scan_ms: int,
+    work: str = f"{{echo, {NOTIFY_COUNT}}}",
+    count: int = NOTIFY_COUNT,
+) -> None:
+    pool = ctx.abi.pool
+    if pool is None:
+        raise ScenarioFailure("the ABI names no pool")
+    async with ctx.step("fixture"), asyncio.timeout(400):
+        end = await m.console.wait(FIXTURE_END)
+        if "|done" not in end.text:
+            raise m.console.fail(f"the fixture stopped: {end.text}")
+    await booted(ctx, m)
+    small = pool.classes[0].count
+    large = pool.slots - small
+    call = (
+        f"chryso_pool:notified(notify, {REQUEST_SLOT}, {{{small}, {large}}}, "
+        f"{pool.child_base}, {scan_ms}, {work})."
+    )
+    async with ctx.step("notified"), asyncio.timeout(readiness_deadline(pool) + 120):
+        result = await probes.run(m, call, "POOL.NOTIFY")
+        records = slot_records(result)
+        problems = judge_notified(records, count)
+        if problems:
+            raise m.console.fail(f"the tick did not deliver: {problems}")
+        hints = next(dict(r.fields) for r in records if r.kind == "hints")
+        ctx.record("notified", **hints)
+
+
+@registry.scenario("pool-notification-smoke", group=GROUP, timeout=1200)
+async def pool_notification(ctx: Context) -> None:
+    """Requests whose notifications were lost reach the worker through the
+    port's scan tick alone."""
+    pool = ctx.abi.pool
+    if pool is None:
+        raise ScenarioFailure("the ABI names no pool")
+    failures = [*default_failures(ctx.abi), slot_events(pool)]
+    async with ctx.boot("pool-quiet-image", failures=failures) as m:
+        await run_pool_notified(ctx, m, NOTIFY_SCAN_MS)
+
+
+@registry.scenario("pool-notification-negative", group="isolated", timeout=1200)
+async def pool_notification_negative(ctx: Context) -> None:
+    """With the scan tick off, the lost notifications are never recovered."""
+    pool = ctx.abi.pool
+    if pool is None:
+        raise ScenarioFailure("the ABI names no pool")
+    required = rf"arrived: count is 0, expected {NOTIFY_COUNT}"
+    got = "passed"
+    failures = [*default_failures(ctx.abi), slot_events(pool)]
+    async with ctx.boot("pool-quiet-image", failures=failures) as m:
+        try:
+            await run_pool_notified(ctx, m, 0)
+        except ScenarioFailure as failure:
+            got = str(failure).split("\n", 1)[0]
+    if re.search(required, got) is None:
+        raise ScenarioFailure(f"pool-quiet-image without a tick did not fail as predicted: {got}")
+    ctx.record("pool-notification-negative", predicted=required, got=got)
+
+
+#: A spin longer than one wake's batches (8 batches of 16 chunks).
+BUSY_CHUNKS = 512
+BUSY_WORK = f"{{spin, {BUSY_CHUNKS}}}"
+
+
+@registry.scenario("pool-busy-smoke", group=GROUP, timeout=1200)
+async def pool_busy(ctx: Context) -> None:
+    """A job longer than one wake finishes through the tick's busy hints."""
+    pool = ctx.abi.pool
+    if pool is None:
+        raise ScenarioFailure("the ABI names no pool")
+    failures = [*default_failures(ctx.abi), slot_events(pool)]
+    async with ctx.boot("pool-image", failures=failures) as m:
+        await run_pool_notified(ctx, m, NOTIFY_SCAN_MS, BUSY_WORK, 1)
+
+
+@registry.scenario("pool-busy-negative", group="isolated", timeout=1200)
+async def pool_busy_negative(ctx: Context) -> None:
+    """With the scan tick off, a job longer than one wake never finishes."""
+    pool = ctx.abi.pool
+    if pool is None:
+        raise ScenarioFailure("the ABI names no pool")
+    required = r"arrived: count is 0, expected 1"
+    got = "passed"
+    failures = [*default_failures(ctx.abi), slot_events(pool)]
+    async with ctx.boot("pool-image", failures=failures) as m:
+        try:
+            await run_pool_notified(ctx, m, 0, BUSY_WORK, 1)
+        except ScenarioFailure as failure:
+            got = str(failure).split("\n", 1)[0]
+    if re.search(required, got) is None:
+        raise ScenarioFailure(f"pool-image without a tick did not fail as predicted: {got}")
+    ctx.record("pool-busy-negative", predicted=required, got=got)

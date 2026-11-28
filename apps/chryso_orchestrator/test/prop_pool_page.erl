@@ -20,6 +20,11 @@ valid pages.
 | a report field carrying a tuple | prop_report_is_a_frame_record |
 | a want at generation 0 accepted | prop_wants_accept_exactly_the_well_formed |
 | a slot wanted twice accepted | prop_wants_accept_exactly_the_well_formed |
+| the zero entries (acked, not copied) read as entries | prop_window_takes_exactly_the_copied_entries |
+| the payload not cut to its length | prop_window_takes_exactly_the_copied_entries |
+| a sub-binary of the snapshot kept as the payload | prop_window_takes_exactly_the_copied_entries |
+| the entry check skipped | prop_window_corrupt_entry_stays_alone |
+| a zero window read through the header check | prop_window_zero_is_dormant_bad_header_invalid |
 
 `prop_enums_match_the_codec` is exhaustive, not sampled: it compares the
 closed sets once.
@@ -39,7 +44,10 @@ closed sets once.
     prop_root_rows_follow_the_base/0,
     prop_result_holds_no_binary/0,
     prop_report_is_a_frame_record/0,
-    prop_wants_accept_exactly_the_well_formed/0
+    prop_wants_accept_exactly_the_well_formed/0,
+    prop_window_takes_exactly_the_copied_entries/0,
+    prop_window_corrupt_entry_stays_alone/0,
+    prop_window_zero_is_dormant_bad_header_invalid/0
 ]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
@@ -387,10 +395,10 @@ equal(Want, Got) ->
     ?WHENFAIL(io:format("want ~p~ngot  ~p~n", [Want, Got]), Want =:= Got).
 
 decode(#{classes := Classes} = Layout, Pages, Rows) ->
-    Pool = iolist_to_binary([
-        maps:get(K, Pages, <<0:(?PAGE * 8)>>)
-     || K <- lists:seq(0, length(Classes) - 1)
-    ]),
+    Pool = iolist_to_binary(
+        [maps:get(K, Pages, <<0:(?PAGE * 8)>>) || K <- lists:seq(0, length(Classes) - 1)] ++
+            [<<0:(?PAGE * 8)>> || _ <- Classes]
+    ),
     chryso_pool_page:slots(Pool, root_bytes(Layout, Rows), Layout).
 
 %% Slot K's result. Every slot is present exactly once (the any-bytes law),
@@ -481,7 +489,7 @@ closed(#{root := R, worker := W, stats := #{reject := Rej}}) ->
         (lists:member(W, [dormant, torn, invalid]) orelse is_map(W)) andalso
         is_atom(Rej).
 
-accepted_not_invalid(Pool, Got, N) when byte_size(Pool) =:= N * ?PAGE ->
+accepted_not_invalid(Pool, Got, N) when byte_size(Pool) =:= 2 * N * ?PAGE ->
     lists:all(
         fun(#{slot := K, worker := W, stats := #{reject := R}}) ->
             Page = binary:part(Pool, K * ?PAGE, ?PAGE),
@@ -641,7 +649,7 @@ rows(#{classes := Classes}) ->
     ).
 
 raw_pool(#{classes := Classes}) ->
-    binary(length(Classes) * ?PAGE).
+    binary(2 * length(Classes) * ?PAGE).
 
 %% Valid pages with a few bytes overwritten, so the checker sometimes
 %% accepts and sometimes rejects in every way.
@@ -649,8 +657,9 @@ mutated_pool(#{classes := Classes}) ->
     ?LET(
         {Pages, Edits},
         {
-            [?LET(H, header(K, C), encode(H)) || {K, C} <- lists:enumerate(0, Classes)],
-            list({integer(0, length(Classes) * ?PAGE - 1), integer(0, 255)})
+            [?LET(H, header(K, C), encode(H)) || {K, C} <- lists:enumerate(0, Classes)] ++
+                [<<0:(?PAGE * 8)>> || _ <- Classes],
+            list({integer(0, 2 * length(Classes) * ?PAGE - 1), integer(0, 255)})
         },
         lists:foldl(
             fun({At, Byte}, Bin) ->
@@ -664,3 +673,141 @@ mutated_pool(#{classes := Classes}) ->
 
 root_page(L) ->
     ?LET(Rs, rows(L), root_bytes(L, Rs)).
+
+%% --- completion windows ------------------------------------------------------
+
+%% A window as beam_server copies it: the header at generation G with head
+%% Head, the entries past Ack up to Head, every other entry zero.
+window_case() ->
+    ?LET(
+        {G, Head},
+        {oneof([1, 2, ?U64]), oneof([0, 1, 2, 14, 15, 16, 40, integer(0, 1000)])},
+        ?LET(
+            {Ack, Specs},
+            {
+                integer(max(0, Head - 15), Head),
+                vector(15, {integer(0, 7), ?LET(N, integer(0, 192), binary(N))})
+            },
+            #{generation => G, head => Head, ack => Ack, specs => Specs}
+        )
+    ).
+
+copied_seqs(#{head := Head, ack := Ack}) -> lists:seq(Ack + 1, Head).
+
+spec_of(Specs, Seq) -> lists:nth(((Seq - 1) rem 15) + 1, Specs).
+
+window_entry(G, Seq, {Status, Payload}) ->
+    chryso_abi_codec:journal_entry_to_binary(#{
+        generation => G,
+        sequence => Seq,
+        request_id => Seq * 7,
+        workload_id => 1,
+        deadline_ticks => 0,
+        kind => ?CHRYSO_COMPLETION_KIND_WORK,
+        status => Status,
+        payload_length => byte_size(Payload),
+        flags => 0,
+        payload => <<Payload/binary, 0:((192 - byte_size(Payload)) * 8)>>
+    }).
+
+window_bytes(#{generation := G, head := Head, specs := Specs} = C) ->
+    Header = chryso_abi_codec:journal_header_to_binary(#{
+        magic => ?CHRYSO_MAGIC_COMPLETION,
+        abi_version => ?CHRYSO_ABI_VERSION,
+        slot => 0,
+        generation => G,
+        published_seq => Head,
+        capacity => 15,
+        entry_size => 256
+    }),
+    Copied = copied_seqs(C),
+    Slots = [
+        case [Seq || Seq <- Copied, (Seq - 1) rem 15 =:= I] of
+            [Seq] -> window_entry(G, Seq, spec_of(Specs, Seq));
+            [] -> <<0:2048>>
+        end
+     || I <- lists:seq(0, 14)
+    ],
+    iolist_to_binary([Header | Slots]).
+
+%% The window behind one status page, the only slot.
+one_window(Bytes) ->
+    [W] = chryso_pool_page:completions(<<0:(4096 * 8), Bytes/binary>>, 1),
+    W.
+
+want_entries(#{specs := Specs} = C) ->
+    [
+        {Seq, #{
+            request_id => Seq * 7,
+            workload_id => 1,
+            kind => work,
+            status => element(2, chryso_abi_codec:completion_status_to_atom(St)),
+            payload => P
+        }}
+     || Seq <- copied_seqs(C),
+        {St, P} <- [spec_of(Specs, Seq)]
+    ].
+
+%% A window gives exactly the copied entries, in sequence order, each as it
+%% was published, and no payload pins the snapshot.
+prop_window_takes_exactly_the_copied_entries() ->
+    ?FORALL(
+        C,
+        window_case(),
+        begin
+            #{generation := G, head := Head} = C,
+            Got = one_window(window_bytes(C)),
+            Unpinned = lists:all(
+                fun
+                    ({_, #{payload := P}}) -> binary:referenced_byte_size(P) =:= byte_size(P);
+                    (_) -> true
+                end,
+                maps:get(entries, Got, [])
+            ),
+            aggregate(
+                [length(copied_seqs(C))],
+                equal({#{generation => G, head => Head, entries => want_entries(C)}, true}, {
+                    Got, Unpinned
+                })
+            )
+        end
+    ).
+
+%% An entry the split checker rejects reads corrupt, and every other entry
+%% reads as it would alone.
+prop_window_corrupt_entry_stays_alone() ->
+    ?FORALL(
+        {C, Pick},
+        {?SUCHTHAT(W, window_case(), copied_seqs(W) =/= []), non_neg_integer()},
+        begin
+            Seqs = copied_seqs(C),
+            Bad = lists:nth(Pick rem length(Seqs) + 1, Seqs),
+            %% One byte of the entry's `flags`, which must be zero.
+            At = 256 + ((Bad - 1) rem 15) * 256 + 50,
+            <<Pre:At/binary, _, Post/binary>> = window_bytes(C),
+            Got = one_window(<<Pre/binary, 1, Post/binary>>),
+            Want = [
+                case Seq of
+                    Bad -> {Seq, {corrupt, reserved}};
+                    _ -> {Seq, E}
+                end
+             || {Seq, E} <- want_entries(C)
+            ],
+            equal(Want, maps:get(entries, Got, none))
+        end
+    ).
+
+%% A never-written window is dormant; a header the checker rejects is
+%% invalid with its reject.
+prop_window_zero_is_dormant_bad_header_invalid() ->
+    ?FORALL(
+        C,
+        window_case(),
+        begin
+            <<_:8/binary, Rest/binary>> = window_bytes(C),
+            equal(
+                {dormant, {invalid, magic}},
+                {one_window(<<0:(4096 * 8)>>), one_window(<<"CHRYREQ1", Rest/binary>>)}
+            )
+        end
+    ).

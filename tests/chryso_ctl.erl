@@ -24,7 +24,15 @@ which uses only the probe's own inputs.
 -include("orchestrator_abi.hrl").
 
 -export([
-    stat/2, stat_errors/1, events/2, ctl_script/2, reconcile/5, latency/3, bench/2, read_page/0
+    stat/2,
+    stat_errors/1,
+    events/2,
+    ctl_script/2,
+    reconcile/5,
+    latency/3,
+    bench/2,
+    read_page/0,
+    start_slot/2
 ]).
 
 -define(STAT, "/dev/chrysostat").
@@ -668,6 +676,31 @@ observe(Page, Child) ->
         seq => field(Page, ?CHRYSO_ROOT_STATUS_HEADER_SEQ_OFFSET, 64),
         count => field(Page, Row + ?CHRYSO_ROOT_CHILD_STATUS_LIFETIME_COUNT_OFFSET, 32)
     }.
+
+-doc """
+Start pool child `Child` at slot generation `Gen` with one START_SLOT,
+fenced by a status page read just before: `{ok, Result}` with Root's
+`CtlResult`, or the failing step. Shared with `chryso_pool`.
+""".
+-spec start_slot(non_neg_integer(), pos_integer()) -> {ok, non_neg_integer()} | {error, term()}.
+start_slot(Child, Gen) ->
+    case {read_page(), file:open(?CTL, [read, write, raw, binary])} of
+        {{ok, Page}, {ok, F}} ->
+            #{generation := RootGen, seq := Seq} = observe(Page, Child),
+            Got = call(F, command(?CHRYSO_PP_OPCODE_START_SLOT, [Child, RootGen, Seq, Gen])),
+            ok = file:close(F),
+            case Got of
+                {ok, Result, _} -> {ok, Result};
+                Other -> {error, Other}
+            end;
+        {{ok, _}, {error, _} = Error} ->
+            Error;
+        {{error, _} = Error, {ok, F}} ->
+            ok = file:close(F),
+            Error;
+        {Error, _} ->
+            Error
+    end.
 
 -spec command(non_neg_integer(), [non_neg_integer()]) -> binary().
 command(Opcode, [A, B, C, D]) ->

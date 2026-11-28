@@ -1136,6 +1136,27 @@
           workerElf = "${config.packages.beam-zig-pool-nc}/bin/worker.elf";
         };
 
+        # The request smoke's negative control: pool-image with a beam_server
+        # whose /dev/chrysopool publishes whatever generation a command names,
+        # so pool-request-negative must see the stale publish answered ok.
+        pool-request-image-nc = mkSel4Image {
+          imgName = "sel4-beam-pool-request-image-nc";
+          beamElf = "${config.packages.beam-zig-pool-request-nc}/bin/beam_test.elf";
+          profile = "pool";
+          poolFixture = true;
+        };
+
+        # The notification smoke's image: pool-image with a beam_server whose
+        # publish loses its notification, so a request reaches the worker only
+        # through the port's scan tick (pool-notification-smoke), and never
+        # with the tick off (pool-notification-negative).
+        pool-quiet-image = mkSel4Image {
+          imgName = "sel4-beam-pool-quiet-image";
+          beamElf = "${config.packages.beam-zig-pool-quiet}/bin/beam_test.elf";
+          profile = "pool";
+          poolFixture = true;
+        };
+
         # The production topology booting the orchestrator release. The third
         # incarnation has 62 of the BEAM's 64 restarts left, so with
         # safeBelow 62 it boots start.boot (safe mode), which the smoke checks.

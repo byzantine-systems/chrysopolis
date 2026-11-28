@@ -405,6 +405,30 @@
       "pool-image-nc differs from pool-image only by its worker: the same system.sdf, capacity.json and image record, and worker symbols that differ by the control's marker alone"
     ]
   },
+  "pool-request-nc-absent": {
+    "kind": "generated-artifact",
+    "protects": [
+      "the request smoke's skipped generation check is built only into the control beam_test, never into a shipped, traced or arena control beam_server or beam_test, checked against the control's marker"
+    ]
+  },
+  "pool-request-nc-equivalence": {
+    "kind": "generated-artifact",
+    "protects": [
+      "pool-request-image-nc differs from pool-image only by its beam_test: the same system.sdf and capacity.json, and beam_test symbols that differ by the control's marker alone"
+    ]
+  },
+  "pool-quiet-absent": {
+    "kind": "generated-artifact",
+    "protects": [
+      "the notification smoke's quiet publish is built only into the injector beam_test, never into a shipped, traced, arena or request control beam_server or beam_test, checked against the injector's marker"
+    ]
+  },
+  "pool-quiet-equivalence": {
+    "kind": "generated-artifact",
+    "protects": [
+      "pool-quiet-image differs from pool-image only by its beam_test: the same system.sdf and capacity.json, and beam_test symbols that differ by the injector's marker alone"
+    ]
+  },
   "pool-gate-laws": {
     "kind": "pure",
     "protects": [

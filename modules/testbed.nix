@@ -37,6 +37,8 @@
         "arena-bump-image"
         "pool-image"
         "pool-image-nc"
+        "pool-request-image-nc"
+        "pool-quiet-image"
       ];
 
       manifest = pkgs.writeText "testbed-manifest.json" (

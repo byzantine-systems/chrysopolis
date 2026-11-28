@@ -136,8 +136,11 @@ const beam_include_dirs = [_][]const u8{
     "src/pd/beam/security",
     "src/pd/beam/control",
     "src/pd/beam/memory",
-    // The shared status reader behind /dev/chrysostat.
+    // The shared status reader behind /dev/chrysostat, and the identity
+    // writer behind /dev/chrysopool's COMMIT_IDENTITY.
     "src/lib/abi",
+    // The journal behind PUBLISH_REQUEST.
+    "src/lib/journal",
 };
 
 // Build + install one sDDF component PD: its sources, the shared sDDF includes,
@@ -428,7 +431,13 @@ pub fn build(b: *std.Build) void {
     // The trace is beam_server-only, so only the glue sees CHRYSO_TRACE.
     const traced_flags = if (opts.trace) cflags.withDefine(b, runtime_flags, "-DCHRYSO_TRACE=1") else runtime_flags;
     // The arena negative control, also glue-only. No shipped image sets it.
-    const glue_flags = if (opts.arena_bump) cflags.withDefine(b, traced_flags, "-DCHRYSO_ARENA_BUMP=1") else traced_flags;
+    const bump_flags = if (opts.arena_bump) cflags.withDefine(b, traced_flags, "-DCHRYSO_ARENA_BUMP=1") else traced_flags;
+    // The request smoke's negative control, glue-only too. No shipped image
+    // sets it.
+    const skip_flags = if (opts.pool_skip_generation) cflags.withDefine(b, bump_flags, "-DCHRYSO_POOL_SKIP_GENERATION=1") else bump_flags;
+    // The notification smoke's fault injector, glue-only. No shipped image
+    // sets it.
+    const glue_flags = if (opts.pool_quiet_publish) cflags.withDefine(b, skip_flags, "-DCHRYSO_POOL_QUIET_PUBLISH=1") else skip_flags;
     const runtime_abi = abi_schema.load(b.allocator, "interfaces/generated/system-abi.json") catch |err| {
         std.debug.panic("invalid interfaces/generated/system-abi.json: {s}", .{@errorName(err)});
     };
@@ -730,6 +739,10 @@ pub fn build(b: *std.Build) void {
     glue.root_module.addCSourceFile(.{ .file = b.path("src/lib/abi/root_status_reader.c"), .flags = glue_flags });
     // The worker status reader, shared with tests/host, backs /dev/chrysopool.
     glue.root_module.addCSourceFile(.{ .file = b.path("src/lib/abi/worker_status_reader.c"), .flags = glue_flags });
+    // The identity writer and the journal, shared with the worker, the pool
+    // fixture and tests/host, back /dev/chrysopool's request ops.
+    glue.root_module.addCSourceFile(.{ .file = b.path("src/lib/abi/identity_writer.c"), .flags = glue_flags });
+    glue.root_module.addCSourceFile(.{ .file = b.path("src/lib/journal/journal.c"), .flags = glue_flags });
 
     if (diagnostic) {
         glue.root_module.addCSourceFile(.{
@@ -829,9 +842,7 @@ pub fn build(b: *std.Build) void {
         beam_test.root_module.addCSourceFile(.{ .file = b.path("src/pd/test_support/arena_fixture.c"), .flags = first_party_flags });
         beam_test.root_module.addCSourceFile(.{ .file = b.path("src/pd/test_support/pool_fixture.c"), .flags = first_party_flags });
         beam_test.root_module.addCSourceFile(.{ .file = b.path("src/pd/test_support/fixture_ppc.c"), .flags = first_party_flags });
-        beam_test.root_module.addCSourceFile(.{ .file = b.path("src/lib/abi/identity_writer.c"), .flags = first_party_flags });
-        // The pool fixture starts each assigned slot's request journal.
-        beam_test.root_module.addCSourceFile(.{ .file = b.path("src/lib/journal/journal.c"), .flags = first_party_flags });
+        // The pool fixture's identity writer and journal come from the glue.
         beam_test.root_module.addIncludePath(b.path("src/lib/abi"));
         beam_test.root_module.addIncludePath(b.path("src/lib/journal"));
         beam_test.root_module.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/include", .{board_dir}) });

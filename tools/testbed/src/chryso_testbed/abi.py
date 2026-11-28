@@ -20,6 +20,8 @@ class Pool:
     child_base: int
     slots: int
     classes: tuple[PoolClass, ...]
+    #: Entries in each request and completion journal.
+    journal_entries: int = 15
 
     def children(self) -> range:
         return range(self.child_base, self.child_base + self.slots)
@@ -57,5 +59,6 @@ class Abi:
                     )
                     for c in raw["pool"]["classes"]
                 ),
+                journal_entries=int(raw["pool"]["transport"]["journal_entries"]),
             ),
         )

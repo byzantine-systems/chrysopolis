@@ -29,11 +29,50 @@
  *   otherwise                            ok, round + 1, notify base + slot
  *
  * A refusal changes no round and notifies nothing.
+ *
+ * write also checks the body with the op's own generated checker
+ * (pool_empty_body for BUMP_ROUND and HINT, pool_commit_body,
+ * pool_publish_body, pool_ack_body), so a malformed body is refused before
+ * any decision, like a malformed command.
+ *
+ * The request ops share the first four rows of BUMP_ROUND's order (a live
+ * identity: bad_slot, dormant, invalid_identity, stale), then:
+ *
+ *   COMMIT_IDENTITY (no live identity needed; slot bound first)
+ *     Root's row unreadable, or not stopped     not_stopped
+ *     generation <= page's or Root's            stale
+ *     otherwise  ok: identity_write at the new generation, then
+ *                journal_reset of the request page; no notification
+ *   PUBLISH_REQUEST
+ *     journal_publish against the worker's request_ack, reserve 2 for WORK
+ *     and 0 for DRAIN and CANCEL: ok (value = the new head) and notify, or
+ *     full, corrupt, exhausted, invalid_entry, each writing nothing and
+ *     answering the request_ack it was judged against as value
+ *   ACK_COMPLETION
+ *     ack <= the stored ack, or past the completion head     corrupt
+ *     otherwise  ok (value = ack), store it, notify
+ *   HINT
+ *     request head past request_ack,
+ *     or the worker reports queued jobs  ok (value = head), notify
+ *     otherwise                          idle, nothing
+ *     (a worker returns after a bounded number of batches per wake and
+ *     shows the jobs it left in its status page's queue_depth; Microkit
+ *     gives it no way to wake itself, so the hint wakes it)
+ *
+ * Every refusal writes no page byte. The adapter hands in copies of
+ * everything a peer writes (identity is the BEAM's own page, but it is
+ * judged from a copy too); only the pages the BEAM itself writes are passed
+ * as pointers, to the pure writers journal_publish, journal_reset and
+ * identity_write.
  */
 #include "runtime_owner.h"
 
+#include "identity_writer.h"
+#include "journal.h"
+
 #include <chrysopolis/pool_control.h>
 #include <chrysopolis/worker_identity.h>
+#include <chrysopolis/worker_protocol.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -60,6 +99,8 @@ typedef struct {
   uint16_t op;
   uint16_t slot;
   uint64_t generation;
+  /* The command's body, already held to the op's body checker. */
+  uint8_t body[sizeof(((chryso_pool_command *)nullptr)->body)];
 } runtime_pool_call;
 
 typedef struct {
@@ -69,9 +110,20 @@ typedef struct {
   /* base + slot, meaningful only when notify. */
   uint16_t channel;
   /* The round after the decision: the page's on a refusal, 0 when no page
-   * was read. */
+   * was read. BUMP_ROUND only; 0 for the other ops. */
   uint64_t round;
+  /* PoolReply.value: the new head, the stored ack, or the request head. */
+  uint64_t value;
 } runtime_pool_decision;
+
+/* What the adapter read from Root's status page for the slot's child. */
+typedef struct {
+  /* False when the page could not be read whole. */
+  bool readable;
+  /* RootChildWireState. */
+  uint8_t state;
+  uint64_t slot_generation;
+} runtime_pool_root_row;
 
 [[__nodiscard__]] runtime_pool_status
 runtime_pool_open(runtime_pool_owner *owner, int fd);
@@ -88,6 +140,35 @@ runtime_pool_write(runtime_pool_owner *owner, int fd, const void *buf,
 [[__nodiscard__]] runtime_pool_decision
 runtime_pool_round_decide(uint16_t slot, uint64_t generation, size_t slots,
                           uint16_t channel_base, const uint8_t *identity);
+
+/* COMMIT_IDENTITY. identity is a copy of the slot's identity page; the
+ * writes go to identity_page and request_page, and happen only on ok.
+ * small_count is the size of the small class (identity_write's class). */
+[[__nodiscard__]] runtime_pool_decision runtime_pool_commit(
+    const runtime_pool_call *call, size_t slots, size_t small_count,
+    const runtime_pool_root_row *root, const uint8_t *identity,
+    chryso_worker_identity *identity_page, chryso_journal_page *request_page);
+
+/* PUBLISH_REQUEST. request_ack is the worker's, as loaded from its status
+ * page. request_page is written only on ok. */
+[[__nodiscard__]] runtime_pool_decision
+runtime_pool_publish(const runtime_pool_call *call, size_t slots,
+                     uint16_t channel_base, const uint8_t *identity,
+                     uint64_t request_ack, chryso_journal_page *request_page);
+
+/* ACK_COMPLETION. stored_ack is the identity's completion_ack, head the
+ * completion journal's head. On ok the adapter stores value. */
+[[__nodiscard__]] runtime_pool_decision
+runtime_pool_ack(const runtime_pool_call *call, size_t slots,
+                 uint16_t channel_base, const uint8_t *identity,
+                 uint64_t stored_ack, uint64_t head);
+
+/* HINT. head is the request journal's head, request_ack and queue_depth
+ * the worker's, as its status page shows them. */
+[[__nodiscard__]] runtime_pool_decision
+runtime_pool_hint(const runtime_pool_call *call, size_t slots,
+                  uint16_t channel_base, const uint8_t *identity, uint64_t head,
+                  uint64_t request_ack, uint32_t queue_depth);
 
 /* Stores the reply for call and decision. ticks is the counter read before
  * the round was stored, and goes out only when the decision notified. */

@@ -37,6 +37,8 @@
           diagnostic ? false,
           trace ? false,
           arenaBump ? false,
+          poolSkipGeneration ? false,
+          poolQuietPublish ? false,
           workerDefect ? "none",
         }:
         pkgs.stdenvNoCC.mkDerivation {
@@ -47,6 +49,10 @@
               "beam-zig-trace"
             else if arenaBump then
               "beam-zig-arena-bump"
+            else if poolSkipGeneration then
+              "beam-zig-pool-request-nc"
+            else if poolQuietPublish then
+              "beam-zig-pool-quiet"
             else if workerDefect == "slot" then
               "beam-zig-pool-nc"
             else if workerDefect != "none" then
@@ -141,6 +147,8 @@
             zig build --prefix $out ${pkgs.lib.optionalString diagnostic "-Ddiagnostic=true"} \
               ${pkgs.lib.optionalString trace "-Dtrace=true"} \
               ${pkgs.lib.optionalString arenaBump "-Darena-bump=true"} \
+              ${pkgs.lib.optionalString poolSkipGeneration "-Dpool-skip-generation-check=true"} \
+              ${pkgs.lib.optionalString poolQuietPublish "-Dpool-quiet-publish=true"} \
               -Dworker-defect=${workerDefect} \
               -Dboard-dir=${chryso.boardDir} \
               -Dboard=${chryso.microkitBoard} \
@@ -471,6 +479,14 @@
         # worker.elf that accepts an identity naming another slot. Only
         # pool-image-nc stages it.
         beam-zig-pool-nc = mkBeamZig { workerDefect = "slot"; };
+        # The request smoke's negative control (CHRYSO_POOL_SKIP_GENERATION):
+        # a beam_server whose /dev/chrysopool publishes to a slot whatever
+        # generation the command names. Only pool-request-image-nc stages it.
+        beam-zig-pool-request-nc = mkBeamZig { poolSkipGeneration = true; };
+        # The notification smoke's fault injector (CHRYSO_POOL_QUIET_PUBLISH):
+        # a beam_server whose publish skips its notification, so only the
+        # port's scan tick wakes the worker. Only pool-quiet-image stages it.
+        beam-zig-pool-quiet = mkBeamZig { poolQuietPublish = true; };
         # The liveness smoke's negative controls (liveness.c): a worker.elf
         # that answers through a stall, and one that never answers while idle.
         beam-zig-worker-stall_echo = mkBeamZig { workerDefect = "stall_echo"; };

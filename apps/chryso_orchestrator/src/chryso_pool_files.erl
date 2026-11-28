@@ -15,7 +15,8 @@ snapshot, then EOF. A command is one 320-byte record and its 64-byte reply.
 -define(STAT, "/dev/chrysostat").
 %% The snapshot is every slot's page, so its size is the pool's; a read asks
 %% for the largest pool the ABI allows and gets the whole snapshot.
--define(SNAPSHOT_MAX, 64 * 4096).
+%% Status pages and completion windows, two per slot, with room to spare.
+-define(SNAPSHOT_MAX, 128 * 4096).
 
 -doc "One snapshot of every slot's status page.".
 -spec read_pool() -> {ok, binary()} | {error, term()}.

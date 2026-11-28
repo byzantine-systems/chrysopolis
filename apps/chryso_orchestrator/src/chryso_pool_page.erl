@@ -15,7 +15,24 @@ A page reads:
 | a page whose `slot` or `class` is not this window's | `invalid`, reject `foreign` |
 | otherwise | the decoded fields |
 
-A snapshot of the wrong length reads every slot `torn`, with reject `size`.
+The snapshot is every slot's status page, then every slot's completion
+window (16 + 16 pages of 4096 bytes for the shipped pool). A snapshot of the
+wrong length reads every slot `torn`, with reject `size`.
+
+`completions/2` reads the windows. beam_server copies only the entries past
+the BEAM's own `completion_ack` up to the head, and leaves the others zero,
+so a window reads:
+
+| Window | Result |
+|---|---|
+| every byte zero | `dormant` |
+| a snapshot of the wrong length | `torn` |
+| a header `check_completion_journal_header/1` rejects | `{invalid, Reject}` |
+| otherwise | the generation, the head, and each copied entry in sequence order, checked by `check_completion_journal_entry/2`: `{Seq, Entry}` or `{Seq, {corrupt, Reject}}` |
+
+Only the header and the entries taken are judged, never the whole page:
+older slots may be rewritten once acknowledged, which is why the codec
+splits the journal checker.
 A Root page the codec rejects, or a row with an unknown state, is `unknown`.
 
 The result holds integers and atoms only, never a slice of the snapshot, so
@@ -46,10 +63,14 @@ Laws (`prop_pool_page`):
 - every report is a frame record (unique, unreserved keys, integer or atom
   values)
 - `wants/2` accepts exactly the well-formed lists
+- a window decodes to exactly the copied entries, in sequence order; an
+  entry the split checker rejects reads `corrupt` and leaves the others
+  alone; a zero window is dormant; a window holds no binary that pins the
+  snapshot
 """.
 
--export([slots/3, wants/2, report/2]).
--export_type([layout/0, slot/0, stats/0, reject/0, want_spec/0]).
+-export([slots/3, completions/2, wants/2, report/2]).
+-export_type([layout/0, slot/0, stats/0, reject/0, want_spec/0, window/0, completion/0]).
 
 -doc """
 The pool's shape: `classes` holds each slot's class in slot order, and
@@ -84,6 +105,26 @@ controller compares across reads of one generation.
     stats := stats()
 }.
 
+-doc "One completion the worker published, its payload copied out of the snapshot.".
+-type completion() :: #{
+    request_id := non_neg_integer(),
+    workload_id := non_neg_integer(),
+    kind := chryso_abi_codec:completion_kind(),
+    status := chryso_abi_codec:completion_status(),
+    payload := binary()
+}.
+
+-doc "One slot's completion window.".
+-type window() ::
+    dormant
+    | torn
+    | {invalid, chryso_abi_codec:reject()}
+    | #{
+        generation := pos_integer(),
+        head := non_neg_integer(),
+        entries := [{pos_integer(), completion() | {corrupt, chryso_abi_codec:reject()}}]
+    }.
+
 -doc "A want as a caller writes it: slot, generation, identity CRC.".
 -type want_spec() :: {non_neg_integer(), pos_integer(), non_neg_integer()}.
 
@@ -98,11 +139,71 @@ controller compares across reads of one generation.
 -spec slots(Pool :: binary(), Root :: binary(), layout()) -> [slot()].
 slots(Pool, Root, #{classes := Classes, child_base := Base}) ->
     Rows = root_rows(Root),
-    Whole = byte_size(Pool) =:= length(Classes) * ?PAGE,
+    Whole = byte_size(Pool) =:= 2 * length(Classes) * ?PAGE,
     [
         slot(K, Class, Whole, Pool, row(Rows, Base + K))
      || {K, Class} <- lists:enumerate(0, Classes)
     ].
+
+-doc "Each slot's completion window, slot 0 first, from a pool snapshot of `Slots` slots.".
+-spec completions(Pool :: binary(), Slots :: non_neg_integer()) -> [window()].
+completions(Pool, Slots) when byte_size(Pool) =:= 2 * Slots * ?PAGE ->
+    [window(binary:part(Pool, (Slots + K) * ?PAGE, ?PAGE)) || K <- lists:seq(0, Slots - 1)];
+completions(_Pool, Slots) ->
+    lists:duplicate(Slots, torn).
+
+-spec window(binary()) -> window().
+window(Bytes) when Bytes =:= ?ZERO_PAGE ->
+    dormant;
+window(<<_:16/binary, G:64/little, Head:64/little, _/binary>> = Bytes) ->
+    case chryso_abi_codec:check_completion_journal_header(Bytes) of
+        ok ->
+            Live = min(Head, 15),
+            #{
+                generation => G,
+                head => Head,
+                entries => [
+                    {Seq, entry(Bytes, Seq)}
+                 || Seq <- lists:seq(Head - Live + 1, Head),
+                    Live > 0,
+                    copied(Bytes, Seq)
+                ]
+            };
+        {error, Reject} ->
+            {invalid, Reject}
+    end.
+
+%% beam_server leaves the entries the BEAM already acked zero.
+-spec copied(binary(), pos_integer()) -> boolean().
+copied(Bytes, Seq) ->
+    binary:part(Bytes, slot_at(Seq), 256) =/= <<0:2048>>.
+
+-spec slot_at(pos_integer()) -> non_neg_integer().
+slot_at(Seq) -> 256 + ((Seq - 1) rem 15) * 256.
+
+-spec entry(binary(), pos_integer()) -> completion() | {corrupt, chryso_abi_codec:reject()}.
+entry(Bytes, Seq) ->
+    case chryso_abi_codec:check_completion_journal_entry(Bytes, Seq) of
+        ok ->
+            E = chryso_abi_codec:journal_entry_from_binary(binary:part(Bytes, slot_at(Seq), 256)),
+            #{kind := KindWire, status := StatusWire, payload := P, payload_length := Len} = E,
+            maybe
+                {ok, Kind} ?= chryso_abi_codec:completion_kind_to_atom(KindWire),
+                {ok, Status} ?= chryso_abi_codec:completion_status_to_atom(StatusWire),
+                #{
+                    request_id => maps:get(request_id, E),
+                    workload_id => maps:get(workload_id, E),
+                    kind => Kind,
+                    status => Status,
+                    %% A copy, so a held result never pins the snapshot.
+                    payload => binary:copy(binary:part(P, 0, Len))
+                }
+            else
+                error -> {corrupt, unknown_kind}
+            end;
+        {error, Reject} ->
+            {corrupt, Reject}
+    end.
 
 -doc """
 The wants for a pool of `Slots` slots, by slot, or `{error, bad_want}` when

@@ -190,8 +190,9 @@ def check_sources(root: Path) -> None:
     # The production and timed-test Root ELFs intentionally compile the same
     # pure publisher, spec consumer, command and restart decisions, the
     # BEAM glue and the fallback peer share the status reader, and the worker
-    # and the pool fixture (in beam_test) share the journal. Every other
-    # target source membership remains unique.
+    # and the BEAM glue (/dev/chrysopool's request ops, and through the glue
+    # the pool fixture in beam_test) share the journal. Every other target
+    # source membership remains unique.
     shared_root = {
         "src/pd/root/status.c": 2,
         "src/pd/root/spec.c": 2,
