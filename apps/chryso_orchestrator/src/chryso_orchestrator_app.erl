@@ -40,6 +40,7 @@ class period fails naming `round_ms`.
     hang_rounds => 3,
     grace_rounds => 1,
     pool_resync_ms => 1000,
+    pool_scan_ms => 250,
     start_deadline_ms => 2000,
     slot_backoff_ms => {100, 5000},
     slot_budget => 5,
@@ -126,6 +127,7 @@ pool(#{pool := on} = C) ->
                 hang_rounds => Hang,
                 grace_rounds => maps:get(grace_rounds, C),
                 resync_ms => maps:get(pool_resync_ms, C),
+                scan_ms => maps:get(pool_scan_ms, C),
                 start_deadline_ms => maps:get(start_deadline_ms, C),
                 backoff => #{
                     first_ms => First,
@@ -169,6 +171,9 @@ valid(hang_rounds, V) when is_integer(V) ->
     V >= 2;
 valid(grace_rounds, V) when ?IS_NON_NEG(V) ->
     true;
+%% The port's scan tick: 0 for none, else no faster than 10 ms.
+valid(pool_scan_ms, V) when is_integer(V) ->
+    V =:= 0 orelse (V >= 10 andalso V =< 60000);
 valid(degraded_percent, V) when is_integer(V) ->
     V >= 0 andalso V =< 100;
 valid(K, V) when

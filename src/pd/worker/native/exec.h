@@ -41,6 +41,15 @@
  *            admits no other kind, so the
  *            slot fails rather than guess
  *
+ * An entry the journal's entry rules refuse (an undeclared kind, a reserved
+ * byte set, a payload past its length or past 192 bytes) under a header that
+ * is valid and of this generation is answered, not fatal: one completion of
+ * kind rejected, status bad_request, carrying the entry's request id, once
+ * the credit affords it, and the worker moves past the entry. It is counted
+ * in rejected, never in accepted. A bad header, an entry that is not the one
+ * its sequence names (torn) or a page of another generation still fails the
+ * slot: nothing in it can be answered safely.
+ *
  * Long jobs run in chunks, a bounded budget per step, so the adapter can
  * answer liveness rounds and take a CANCEL between steps. A job expires when
  * the counter reading reaches its deadline (0 means none), checked when it
@@ -71,7 +80,11 @@
  *   running job cancelled)
  * - after a drain, work is answered draining and exactly one drained
  *   completion follows every job accepted before it (drained published
- *   while jobs are queued) */
+ *   while jobs are queued)
+ * - an entry its rules refuse under a valid header is answered rejected
+ *   once, with its request id, and the round goes on past it; a refusal the
+ *   slot cannot answer still fails it (a rejected entry failing the slot, a
+ *   torn entry answered rejected) */
 #include <chrysopolis/orchestrator_abi.h>
 #include <chrysopolis/worker_protocol.h>
 
@@ -113,6 +126,8 @@ typedef struct {
   uint64_t accepted;
   uint64_t completed;
   uint64_t failed;
+  /* Entries answered rejected: never accepted, so outside the invariant. */
+  uint64_t rejected;
   /* Chunks spin has run, all jobs together. */
   uint64_t progress;
   /* The drain entry's request id, while drain_owed. */

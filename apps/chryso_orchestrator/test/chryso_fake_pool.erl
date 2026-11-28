@@ -34,6 +34,32 @@ up ready at that generation, as the pool fixture does), its mode, a corrupt
 identity, a round word near exhaustion, a dropped reply after the decision
 was applied, and an `ebusy` open. The command channel has one opener, as the
 real device does, and closes when its opener dies.
+
+The request ops restate `runtime_pool_device.c` in its order too. Commit
+needs Root's row `stopped` (`stop_row/1`; a fresh slot's row is `unset`, as
+the real decision refuses) and a generation above both the identity's and
+the row's, and restarts the request journal; `start/1` then brings the
+worker up at that generation, as START_SLOT would. Publish, ack and hint
+need the identity live at the command's generation. Each slot keeps both
+journals as `chryso_journal` values (the BEAM's requests, capacity 15 with
+2 kept for control; the worker's completions, credited against the BEAM's
+ack), and replies carry `value` as the C answers do.
+
+The worker serves on a wake: a publish, an ack or a hint. It takes requests
+while it has completion credit and answers each WORK entry with an echo
+completion. The wake mode decides what a wake does:
+
+| Wake mode | A publish's wake | An ack's or hint's wake |
+|---|---|---|
+| `normal` | served | served |
+| `quiet` | lost | served |
+| `coalesce` | deferred to the next wake of any kind | served, with any deferred one |
+
+`coalesce` is seL4's coalescing: notifications that arrive before the
+worker runs merge into one, and the last is never lost. `quiet` is a lost
+notification, which only a later wake (a tick's hint) recovers.
+
+`wakes/1` counts the wakes a slot received, so a test can see the hints.
 """.
 -behaviour(chryso_pool_device).
 -behaviour(gen_server).
@@ -43,6 +69,7 @@ real device does, and closes when its opener dies.
 -export([read_pool/0, read_root/0, open_cmd/0, call/2, close/1]).
 -export([start/1, stop/0, want/3, mode/2, corrupt_identity/1, near_exhaustion/1]).
 -export([drop_next/0, busy_next/0, held/0, bumps/0, round/1]).
+-export([stop_row/1, start/2, wake_mode/2, wakes/1, queued/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
@@ -50,6 +77,9 @@ real device does, and closes when its opener dies.
 -define(PAGE, 4096).
 -define(U64, 16#FFFFFFFFFFFFFFFF).
 -define(MODES, [idle, spin, stall, dead, garbage, torn]).
+-define(WAKE_MODES, [normal, quiet, coalesce]).
+-define(CAPACITY, 15).
+-define(RESERVE, 2).
 
 %% --- controls ---------------------------------------------------------------------
 
@@ -74,6 +104,17 @@ held() -> gen_server:call(?NAME, held).
 %% Every bump the device applied, per slot (ok results only).
 bumps() -> gen_server:call(?NAME, bumps).
 round(K) -> gen_server:call(?NAME, {round, K}).
+%% Root's row for slot K stopped at its generation, as Root holds a slot.
+stop_row(K) -> gen_server:call(?NAME, {stop_row, K}).
+%% START_SLOT at generation G: the row goes live and the worker comes up
+%% ready at G with an empty completion journal.
+start(K, G) -> gen_server:call(?NAME, {start, K, G}).
+wake_mode(K, Mode) -> gen_server:call(?NAME, {wake_mode, K, Mode}).
+wakes(K) -> gen_server:call(?NAME, {wakes, K}).
+%% The jobs slot K's worker shows queued on its status page, as a real worker
+%% does when a wake's bounded batches left work. This fake worker serves to
+%% the end on every wake, so only this control makes the count nonzero.
+queued(K, N) -> gen_server:call(?NAME, {queued, K, N}).
 
 %% --- chryso_pool_device -------------------------------------------------------------
 
@@ -104,12 +145,54 @@ slot(Class) ->
         identity => none,
         mode => idle,
         row => {unset, 0},
-        worker => none
+        worker => none,
+        requests => none,
+        completions => none,
+        bodies => #{},
+        ack => 0,
+        request_ack => 0,
+        wake_mode => normal,
+        pending => false,
+        wakes => 0,
+        queued => 0
     }.
 
 handle_call(read_pool, _From, #{slots := Slots} = S) ->
-    Pages = [page(K, maps:get(K, Slots), S) || K <- lists:sort(maps:keys(Slots))],
-    {reply, {ok, iolist_to_binary(Pages)}, S};
+    Keys = lists:sort(maps:keys(Slots)),
+    Pages = [page(K, maps:get(K, Slots), S) || K <- Keys],
+    Windows = [window_bytes(K, maps:get(K, Slots)) || K <- Keys],
+    {reply, {ok, iolist_to_binary([Pages, Windows])}, S};
+handle_call({stop_row, K}, _From, #{slots := Slots} = S) ->
+    #{K := #{row := {_, G}} = Slot} = Slots,
+    {reply, ok, root_changed(S#{slots := Slots#{K := Slot#{row := {stopped, G}}}})};
+handle_call({start, K, G}, _From, #{slots := Slots} = S) ->
+    #{K := #{identity := #{generation := G, crc := Crc}} = Slot} = Slots,
+    Worker = #{
+        generation => G,
+        phase => ready,
+        echo => 0,
+        ticks => 0,
+        progress => 0,
+        seq => 0,
+        crc => Crc
+    },
+    Slot1 = Slot#{
+        row := {live, G},
+        worker := Worker,
+        completions := chryso_journal:new(G, ?CAPACITY, 0),
+        ack := 0,
+        request_ack := 0
+    },
+    {reply, ok, root_changed(publish(K, S#{slots := Slots#{K := Slot1}}))};
+handle_call({wake_mode, K, Mode}, _From, #{slots := Slots} = S) ->
+    true = lists:member(Mode, ?WAKE_MODES),
+    #{K := Slot} = Slots,
+    {reply, ok, S#{slots := Slots#{K := Slot#{wake_mode := Mode, pending := false}}}};
+handle_call({queued, K, N}, _From, #{slots := Slots} = S) when is_integer(N), N >= 0 ->
+    #{K := Slot} = Slots,
+    {reply, ok, S#{slots := Slots#{K := Slot#{queued := N}}}};
+handle_call({wakes, K}, _From, #{slots := Slots} = S) ->
+    {reply, maps:get(wakes, maps:get(K, Slots)), S};
 handle_call(read_root, _From, S) ->
     {reply, {ok, root_bytes(S)}, S};
 handle_call({want, K, G, Crc}, _From, #{slots := Slots} = S) ->
@@ -156,10 +239,11 @@ handle_call({round, K}, _From, #{slots := Slots} = S) ->
         end,
     {reply, Round, S};
 handle_call({command, Bin}, _From, #{drop := Drop} = S) ->
-    {ok, #{slot := K, generation := G}} = chryso_abi_codec:decode_pool_command(Bin),
+    {ok, #{op := Op, slot := K, generation := G, body := Body}} =
+        chryso_abi_codec:decode_pool_command(Bin),
     Now = now(S),
-    {Result, Round, Ticks, S1} = decide(K, G, Now, S),
-    Reply = reply_bytes(Result, K, G, Round, Ticks),
+    {Result, Round, Ticks, Value, S1} = command(Op, K, G, Body, Now, S),
+    Reply = reply_bytes(Result, K, G, Round, Ticks, Value),
     case Drop of
         true -> {reply, {error, eio}, S1#{drop := false}};
         false -> {reply, {ok, Reply}, S1}
@@ -192,6 +276,143 @@ handle_info({'DOWN', H, process, _, _}, #{held := H} = S) ->
     {noreply, S#{held := none}};
 handle_info(_Msg, S) ->
     {noreply, S}.
+
+%% --- the request ops, as runtime_pool_device.c decides them ---------------------
+
+command(?CHRYSO_POOL_OP_BUMP_ROUND, K, G, _Body, Now, S) ->
+    {Result, Round, Ticks, S1} = decide(K, G, Now, S),
+    {Result, Round, Ticks, 0, S1};
+command(_Op, K, _G, _Body, _Now, #{slots := Slots} = S) when not is_map_key(K, Slots) ->
+    {bad_slot, 0, 0, 0, S};
+command(?CHRYSO_POOL_OP_COMMIT_IDENTITY, K, G, Body, _Now, #{slots := Slots} = S) ->
+    #{K := #{identity := Identity, row := {RowState, RowGen}} = Slot} = Slots,
+    PageGen =
+        case Identity of
+            #{generation := IG} -> IG;
+            none -> 0
+        end,
+    #{workload_ref := Ref} = chryso_abi_codec:pool_commit_body_from_binary(Body),
+    if
+        RowState =/= stopped ->
+            {not_stopped, 0, 0, 0, S};
+        G =< PageGen; G =< RowGen ->
+            {stale, 0, 0, 0, S};
+        true ->
+            Slot1 = Slot#{
+                identity := #{generation => G, crc => Ref, round => 0, valid => true},
+                requests := chryso_journal:new(G, ?CAPACITY, ?RESERVE),
+                bodies := #{},
+                request_ack := 0
+            },
+            {ok, 0, 0, 0, S#{slots := Slots#{K := Slot1}}}
+    end;
+command(Op, K, G, Body, _Now, #{slots := Slots} = S) ->
+    #{K := Slot} = Slots,
+    case live(Slot, G) of
+        ok -> request_op(Op, K, G, Body, Slot, S);
+        Why -> {Why, 0, 0, 0, S}
+    end.
+
+live(#{identity := none}, _G) -> dormant;
+live(#{identity := #{valid := false}}, _G) -> invalid_identity;
+live(#{identity := #{generation := IG}}, G) when IG =/= G -> stale;
+live(_Slot, _G) -> ok.
+
+request_op(?CHRYSO_POOL_OP_PUBLISH_REQUEST, K, G, Body, Slot, #{slots := Slots} = S) ->
+    #{requests := Requests, request_ack := RAck, bodies := Bodies} = Slot,
+    E = chryso_abi_codec:journal_entry_from_binary(Body),
+    #{request_id := Id, kind := KindWire, payload := P, payload_length := Len} = E,
+    {ok, Kind} = chryso_abi_codec:request_kind_to_atom(KindWire),
+    Item = #{id => Id, control => Kind =/= work, payload => binary:part(P, 0, Len)},
+    case Requests =/= none andalso chryso_journal:generation(Requests) =:= G of
+        false ->
+            {corrupt, 0, 0, RAck, S};
+        true ->
+            case chryso_journal:publish(Item, RAck, Kind =/= work, Requests) of
+                {ok, Requests1} ->
+                    Slot1 = Slot#{
+                        requests := Requests1,
+                        bodies := Bodies#{Id => maps:get(workload_id, E)}
+                    },
+                    S1 = S#{slots := Slots#{K := Slot1}},
+                    Head = chryso_journal:head(Requests1),
+                    {ok, 0, 0, Head, wake(K, publish, S1)};
+                {full, _} ->
+                    {full, 0, 0, RAck, S};
+                {invalid, _} ->
+                    {invalid_entry, 0, 0, RAck, S};
+                {Why, _} ->
+                    {Why, 0, 0, RAck, S}
+            end
+    end;
+request_op(?CHRYSO_POOL_OP_ACK_COMPLETION, K, _G, Body, Slot, #{slots := Slots} = S) ->
+    #{ack := Ack} = chryso_abi_codec:pool_ack_body_from_binary(Body),
+    #{ack := Stored, completions := Completions} = Slot,
+    Head =
+        case Completions of
+            none -> 0;
+            _ -> chryso_journal:head(Completions)
+        end,
+    case Ack =< Stored orelse Ack > Head of
+        true ->
+            {corrupt, 0, 0, 0, S};
+        false ->
+            S1 = S#{slots := Slots#{K := Slot#{ack := Ack}}},
+            {ok, 0, 0, Ack, wake(K, ack, S1)}
+    end;
+request_op(?CHRYSO_POOL_OP_HINT, K, _G, _Body, Slot, S) ->
+    #{requests := Requests, request_ack := RAck, queued := Queued} = Slot,
+    Head =
+        case Requests of
+            none -> 0;
+            _ -> chryso_journal:head(Requests)
+        end,
+    case Head =< RAck andalso Queued =:= 0 of
+        true -> {idle, 0, 0, Head, S};
+        false -> {ok, 0, 0, Head, wake(K, hint, S)}
+    end.
+
+%% A wake as the slot's wake mode treats it, counted either way.
+wake(K, Source, #{slots := Slots} = S) ->
+    #{K := #{wakes := N, wake_mode := Mode, pending := Pending} = Slot} = Slots,
+    Counted = S#{slots := Slots#{K := Slot#{wakes := N + 1}}},
+    _ = Pending,
+    case {Mode, Source} of
+        {quiet, publish} -> Counted;
+        {coalesce, publish} -> set_pending(K, true, Counted);
+        _ -> serve(K, set_pending(K, false, Counted))
+    end.
+
+set_pending(K, P, #{slots := Slots} = S) ->
+    #{K := Slot} = Slots,
+    S#{slots := Slots#{K := Slot#{pending := P}}}.
+
+%% The worker takes requests while it has completion credit, answering each
+%% WORK entry with an echo completion; a control entry is taken unanswered.
+serve(K, #{slots := Slots} = S) ->
+    case Slots of
+        #{K := #{worker := #{phase := ready, generation := G}, mode := M} = Slot} when
+            M =:= idle; M =:= spin
+        ->
+            #{requests := Requests, completions := Completions, request_ack := RAck, ack := Ack} =
+                Slot,
+            case
+                Requests =/= none andalso Completions =/= none andalso
+                    chryso_journal:head(Completions) - Ack < ?CAPACITY andalso
+                    chryso_journal:take(G, RAck, Requests)
+            of
+                {ok, Seq, #{control := false} = Item} ->
+                    {ok, Completions1} = chryso_journal:publish(Item, Ack, true, Completions),
+                    Slot1 = Slot#{completions := Completions1, request_ack := Seq},
+                    serve(K, publish(K, S#{slots := Slots#{K := Slot1}}));
+                {ok, Seq, #{control := true}} ->
+                    serve(K, publish(K, S#{slots := Slots#{K := Slot#{request_ack := Seq}}}));
+                _ ->
+                    S
+            end;
+        #{} ->
+            S
+    end.
 
 %% --- the bump decision and the worker's answer -----------------------------------
 
@@ -271,8 +492,47 @@ page(K, #{mode := garbage, worker := #{seq := Seq}}, _S) ->
     Bytes;
 page(K, #{mode := torn, class := C, worker := W}, _S) ->
     status_bytes(K, C, W#{seq := maps:get(seq, W) bor 1});
-page(K, #{class := C, worker := W}, _S) ->
-    status_bytes(K, C, W).
+page(K, #{class := C, worker := W, request_ack := RAck}, _S) ->
+    status_bytes(K, C, W#{request_ack => RAck}).
+
+%% The completion window beam_server would copy: the header, and only the
+%% entries past the BEAM's ack up to the head.
+window_bytes(_K, #{completions := none}) ->
+    <<0:(?PAGE * 8)>>;
+window_bytes(K, #{completions := J, ack := Ack, bodies := Bodies}) ->
+    G = chryso_journal:generation(J),
+    Head = chryso_journal:head(J),
+    Header = chryso_abi_codec:journal_header_to_binary(#{
+        magic => ?CHRYSO_MAGIC_COMPLETION,
+        abi_version => ?CHRYSO_ABI_VERSION,
+        slot => K,
+        generation => G,
+        published_seq => Head,
+        capacity => ?CAPACITY,
+        entry_size => 256
+    }),
+    Copied = maps:from_list([
+        {(Seq - 1) rem ?CAPACITY, completion_entry(G, Seq, Item, Bodies)}
+     || Seq <- lists:seq(Ack + 1, Head),
+        {ok, _, Item} <- [chryso_journal:take(G, Seq - 1, J)]
+    ]),
+    iolist_to_binary([
+        Header | [maps:get(I, Copied, <<0:2048>>) || I <- lists:seq(0, ?CAPACITY - 1)]
+    ]).
+
+completion_entry(G, Seq, #{id := Id, payload := P}, Bodies) ->
+    chryso_abi_codec:journal_entry_to_binary(#{
+        generation => G,
+        sequence => Seq,
+        request_id => Id,
+        workload_id => maps:get(Id, Bodies, 0),
+        deadline_ticks => 0,
+        kind => ?CHRYSO_COMPLETION_KIND_WORK,
+        status => ?CHRYSO_COMPLETION_STATUS_OK,
+        payload_length => byte_size(P),
+        flags => 0,
+        payload => <<P/binary, 0:((192 - byte_size(P)) * 8)>>
+    }).
 
 status_bytes(K, Class, W) ->
     #{
@@ -297,6 +557,7 @@ status_bytes(K, Class, W) ->
             health := chryso_abi_codec:worker_health_value(healthy),
             heartbeat_ticks := Ticks,
             status_seq := Seq,
+            request_ack := maps:get(request_ack, W, 0),
             round_echo := Echo,
             progress := Progress,
             identity_crc32 := Crc
@@ -323,7 +584,7 @@ root_bytes(#{base := Base, slots := Slots, seq := Seq} = S) ->
         children => Children
     }).
 
-reply_bytes(Result, K, G, Round, Ticks) ->
+reply_bytes(Result, K, G, Round, Ticks, Value) ->
     Zero = chryso_abi_codec:pool_reply_from_binary(<<0:(64 * 8)>>),
     chryso_abi_codec:pool_reply_to_binary(Zero#{
         magic := ?CHRYSO_MAGIC_POOL_REPLY,
@@ -332,7 +593,8 @@ reply_bytes(Result, K, G, Round, Ticks) ->
         slot := K,
         generation := G,
         round := Round,
-        ticks := Ticks
+        ticks := Ticks,
+        value := Value
     }).
 
 now(#{origin := Origin}) ->

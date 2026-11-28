@@ -87,6 +87,7 @@ keys() ->
         hang_rounds,
         grace_rounds,
         pool_resync_ms,
+        pool_scan_ms,
         start_deadline_ms,
         slot_backoff_ms,
         slot_budget,
@@ -122,6 +123,9 @@ bad(hang_rounds) ->
     elements([1, 0, three]);
 bad(grace_rounds) ->
     elements([-1, none]);
+%% 0 is the tick off; anything else below 10 ms or past a minute is out.
+bad(pool_scan_ms) ->
+    elements([-1, 1, 9, 60001, quick]);
 bad(degraded_percent) ->
     elements([-1, 101, half]);
 bad(K) when

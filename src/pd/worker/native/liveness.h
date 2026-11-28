@@ -9,7 +9,7 @@
  * The status page then carries the echo and the stamp to the BEAM.
  *
  * The rules, in order:
- *   not ready                quiet
+ *   not serving              quiet (serving: ready, draining or drained)
  *   the head job stalls      quiet (a stalled worker shows no answer)
  *   round <= echo            quiet (nothing new, or a word lowered)
  *   otherwise                answer: echo = round, ticks = max(ticks, now)

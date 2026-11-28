@@ -19,11 +19,17 @@
  * | a deadline equal to now not expired              | deadline |
  * | the deadline checked only at acceptance          | deadline |
  * | a cancelled job not counted as failed            | counts |
- * | a finished job answered twice                    | once |
+ * | a finished job answered twice                    | table |
  * | stall moves progress                             | results |
  * | spin runs one chunk too few                      | results |
  * | a running job cancelled                          | cancel |
  * | drained published while jobs are queued          | drain |
+ *
+ * table: every move a request makes as the BEAM sees it (published, taken by
+ * the worker's request_ack, answered) is a row of the generated
+ * chryso_request_transitions, the table chryso_request:transitions/0 is held
+ * to. Nothing leaves a terminal state, so a second answer is not a row; once
+ * keeps answers for ids never asked and answers of the wrong kind.
  */
 #include "check.h"
 #include "exec.h"
@@ -76,11 +82,12 @@ typedef enum : uint8_t {
   law_cancel,
   law_drain,
   law_settle,
+  law_table,
 } law;
 
 static const char *const law_names[] = {
-    "none", "credit",  "generation", "deadline", "counts",
-    "once", "results", "cancel",     "drain",    "settle",
+    "none",    "credit", "generation", "deadline", "counts", "once",
+    "results", "cancel", "drain",      "settle",   "table",
 };
 
 /* What the BEAM asked for one work request, and what came back. */
@@ -97,6 +104,10 @@ typedef struct {
   uint32_t answers;
   uint32_t status;
   uint64_t answer_order;
+  /* Its request journal sequence, and its state as the ledger would hold
+   * it, moved only along rows of chryso_request_transitions. */
+  uint64_t seq;
+  chryso_request_state state;
 } asked;
 
 typedef struct {
@@ -129,6 +140,8 @@ static world w;
 static uint32_t pump_seen[exec_pump_failed + 1];
 static uint32_t status_seen[chryso_completion_status_cancelled + 1];
 static uint32_t drained_seen;
+static uint32_t row_seen[sizeof chryso_request_transitions /
+                         sizeof chryso_request_transitions[0]];
 
 static void violate(law which) {
   if (w.broken == law_none) {
@@ -160,6 +173,33 @@ static bool is_burn(uint64_t workload) {
 static bool is_member(uint64_t workload) {
   return workload <= UINT32_MAX &&
          chryso_native_workload_is_member((uint32_t)workload);
+}
+
+/* Moves r along the row from its state under event, or breaks the table law
+ * and leaves it where it was. */
+static void move(asked *r, chryso_request_event event) {
+  constexpr size_t rows =
+      sizeof chryso_request_transitions / sizeof chryso_request_transitions[0];
+  for (size_t i = 0; i < rows; i++) {
+    const chryso_request_transition *t = &chryso_request_transitions[i];
+    if (t->from == r->state && t->event == event) {
+      r->state = t->to;
+      row_seen[i]++;
+      return;
+    }
+  }
+  violate(law_table);
+}
+
+/* Every published request the worker's ack now covers was taken. */
+static void follow_ack(void) {
+  for (size_t i = 0; i < w.count; i++) {
+    asked *r = &w.requests[i];
+    if (r->state == chryso_request_state_published &&
+        r->seq <= io.request_ack) {
+      move(r, chryso_request_event_ack);
+    }
+  }
 }
 
 static void publish_work(const command *c, const config *cfg) {
@@ -220,6 +260,9 @@ static void publish_work(const command *c, const config *cfg) {
   /* The BEAM credits against the worker's own ack, keeping the reserve. */
   if (journal_publish(&requests, io.request_ack, &item, journal_work_reserve) ==
       journal_ok) {
+    r->seq = journal_head(&requests);
+    r->state = chryso_request_state_queued;
+    move(r, chryso_request_event_publish);
     w.count++;
     w.next_id++;
   }
@@ -293,6 +336,9 @@ static void judge(const chryso_journal_entry *e, uint64_t at) {
   r->answers++;
   r->status = e->status;
   r->answer_order = w.answers;
+  move(r, e->status == chryso_completion_status_cancelled
+              ? chryso_request_event_complete_cancelled
+              : chryso_request_event_complete);
   if (r->answers > 1) {
     violate(law_once);
     return;
@@ -392,6 +438,7 @@ static exec_pump_result pump(uint32_t budget) {
     w.published_at[s % 2048] = w.now;
   }
   w.seen_head = head;
+  follow_ack();
   check_counts();
   return r;
 }
@@ -736,10 +783,124 @@ static void test_reach(void) {
     }
   }
   CHECK(drained_seen > 0);
+  /* The rows a worker can show: published, taken, answered or cancelled.
+   * The rest (cancel, expire, lose, publish_taken) are the BEAM's alone. */
+  const chryso_request_transition shown[] = {
+      {chryso_request_state_queued, chryso_request_state_published,
+       chryso_request_event_publish},
+      {chryso_request_state_published, chryso_request_state_active,
+       chryso_request_event_ack},
+      {chryso_request_state_active, chryso_request_state_completed,
+       chryso_request_event_complete},
+      {chryso_request_state_active, chryso_request_state_cancelled,
+       chryso_request_event_complete_cancelled},
+  };
+  for (size_t i = 0; i < sizeof shown / sizeof shown[0]; i++) {
+    bool reached = false;
+    for (size_t k = 0; k < sizeof row_seen / sizeof row_seen[0]; k++) {
+      const chryso_request_transition *t = &chryso_request_transitions[k];
+      if (t->from == shown[i].from && t->to == shown[i].to &&
+          t->event == shown[i].event && row_seen[k] > 0) {
+        reached = true;
+      }
+    }
+    if (!reached) {
+      printf("never reached: request row %zu\n", i);
+      CHECK(false);
+    }
+  }
+}
+
+/* A work entry published properly, then its slot broken in place as a
+ * buggy or hostile producer could: journal_publish never publishes one. */
+static void publish_raw(uint64_t id) {
+  const uint8_t payload[1] = {0};
+  const journal_item item = {.kind = chryso_request_kind_work,
+                             .request_id = id,
+                             .workload_id = chryso_native_workload_echo,
+                             .payload_length = 1,
+                             .payload = payload};
+  CHECK_EQ_U64(
+      journal_publish(&requests, io.request_ack, &item, journal_work_reserve),
+      journal_ok);
+}
+
+static chryso_journal_entry *raw_slot(uint64_t seq) {
+  return &requests.entries[(seq - 1) % capacity];
+}
+
+/* An entry its rules refuse under a valid header is answered rejected, with
+ * its request id, and the next entry is served; a refusal nothing can
+ * answer (a torn entry, a bad header) still fails the slot; and a rejection
+ * waits for credit like any answer. */
+static void test_rejected_entries(void) {
+  const config cfg = {.generation = 4, .deadlines = false, .consume_batch = 1};
+  exec_pump_report report;
+
+  /* An undeclared kind, then a good echo. */
+  begin(&cfg);
+  publish_raw(7);
+  raw_slot(1)->kind = 99;
+  publish_raw(8);
+  CHECK(exec_pump(&machine, &io, 1, 4, &report) != exec_pump_failed);
+  CHECK_EQ_U64(machine.rejected, 1);
+  CHECK_EQ_U64(machine.accepted, 1);
+  CHECK_EQ_U64(io.request_ack, 2);
+  chryso_journal_entry got;
+  CHECK_EQ_U64(journal_take(&completions, journal_completions, 4, 0,
+                            &beam_scratch, &got),
+               journal_ok);
+  CHECK_EQ_U64(got.kind, chryso_completion_kind_rejected);
+  CHECK_EQ_U64(got.status, chryso_completion_status_bad_request);
+  CHECK_EQ_U64(got.request_id, 7);
+  CHECK_EQ_U64(journal_take(&completions, journal_completions, 4, 1,
+                            &beam_scratch, &got),
+               journal_ok);
+  CHECK_EQ_U64(got.kind, chryso_completion_kind_work);
+  CHECK_EQ_U64(got.request_id, 8);
+
+  /* A reserved byte set, and a payload past its length. */
+  begin(&cfg);
+  publish_raw(9);
+  raw_slot(1)->flags = 1;
+  publish_raw(10);
+  raw_slot(2)->payload[5] = 1;
+  CHECK(exec_pump(&machine, &io, 1, 4, &report) != exec_pump_failed);
+  CHECK_EQ_U64(machine.rejected, 2);
+  CHECK_EQ_U64(io.request_ack, 2);
+
+  /* A torn entry (not the one its sequence names) fails the slot. */
+  begin(&cfg);
+  publish_raw(11);
+  raw_slot(1)->sequence = 5;
+  CHECK_EQ_U64(exec_pump(&machine, &io, 1, 4, &report), exec_pump_failed);
+  CHECK_EQ_U64(machine.rejected, 0);
+
+  /* A bad header fails the slot too. */
+  begin(&cfg);
+  publish_raw(12);
+  requests.header.reserved0 = 1;
+  CHECK_EQ_U64(exec_pump(&machine, &io, 1, 4, &report), exec_pump_failed);
+  CHECK_EQ_U64(machine.rejected, 0);
+
+  /* With the completion journal full, a rejection waits in place. */
+  begin(&cfg);
+  const journal_item filler = {.kind = chryso_completion_kind_work,
+                               .request_id = 1};
+  for (size_t i = 0; i < capacity; i++) {
+    CHECK_EQ_U64(journal_publish(&completions, 0, &filler, 0), journal_ok);
+  }
+  publish_raw(13);
+  raw_slot(1)->kind = 99;
+  CHECK_EQ_U64(exec_pump(&machine, &io, 1, 4, &report),
+               exec_pump_short_of_credit);
+  CHECK_EQ_U64(machine.rejected, 0);
+  CHECK_EQ_U64(io.request_ack, 0);
 }
 
 int main(void) {
   test_worlds();
+  test_rejected_entries();
   test_boundaries();
   test_foreign_completion_page();
   test_hostile_completion_ack();

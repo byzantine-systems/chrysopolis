@@ -35,7 +35,11 @@ worker_live_action worker_live_on_wake(worker_live live[static 1],
                                        uint32_t phase,
                                        worker_live_activity activity,
                                        uint64_t round, uint64_t now) {
-  if (phase != chryso_worker_phase_ready) {
+  /* A draining or drained worker still serves, so it still answers: a
+   * drain must not read as a hang. */
+  if (phase != chryso_worker_phase_ready &&
+      phase != chryso_worker_phase_draining &&
+      phase != chryso_worker_phase_drained) {
     return worker_live_quiet;
   }
 #ifndef WORKER_DEFECT_STALL_ECHO

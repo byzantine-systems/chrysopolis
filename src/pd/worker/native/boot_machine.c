@@ -8,7 +8,7 @@
 #include <stdckdint.h>
 
 static constexpr size_t phase_count = chryso_worker_phase_drained + 1;
-static constexpr size_t event_count = worker_boot_journal_bad + 1;
+static constexpr size_t event_count = worker_boot_drain_done + 1;
 
 /* next[phase][event]; unset (0) means the event is refused in that phase. */
 static constexpr chryso_worker_phase next[phase_count][event_count] = {
@@ -27,6 +27,16 @@ static constexpr chryso_worker_phase next[phase_count][event_count] = {
             [worker_boot_journal_bad] = chryso_worker_phase_failed,
         },
     [chryso_worker_phase_ready] =
+        {
+            [worker_boot_journal_bad] = chryso_worker_phase_failed,
+            [worker_boot_drain_started] = chryso_worker_phase_draining,
+        },
+    [chryso_worker_phase_draining] =
+        {
+            [worker_boot_drain_done] = chryso_worker_phase_drained,
+            [worker_boot_journal_bad] = chryso_worker_phase_failed,
+        },
+    [chryso_worker_phase_drained] =
         {
             [worker_boot_journal_bad] = chryso_worker_phase_failed,
         },

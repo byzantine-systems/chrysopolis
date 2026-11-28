@@ -28,7 +28,10 @@ init(#{device := Device, layout := Layout} = Config) ->
     Children = [
         #{
             id => chryso_pool_port,
-            start => {chryso_pool_port, start_link, [Device, Layout]},
+            start =>
+                {chryso_pool_port, start_link, [
+                    Device, Layout, #{scan_ms => maps:get(scan_ms, Config, 0)}
+                ]},
             shutdown => 2000
         },
         #{

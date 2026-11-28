@@ -29,7 +29,8 @@ fake_pool_test_() ->
         fun a_dropped_reply_is_lost_but_applied/1,
         fun garbage_and_torn_pages_never_crash_a_read/1,
         fun a_dead_worker_reads_stopped/1,
-        fun stamps_never_pass_roots_counter/1
+        fun stamps_never_pass_roots_counter/1,
+        fun a_hint_wakes_a_worker_with_queued_jobs/1
     ]}.
 
 setup() ->
@@ -164,3 +165,20 @@ wait_down(Pid) ->
     receive
         {'DOWN', Ref, process, Pid, _} -> ok
     end.
+
+%% HINT as runtime_pool_hint decides it: with nothing waiting it is idle
+%% unless the worker's page shows queued jobs, and then it wakes the worker.
+a_hint_wakes_a_worker_with_queued_jobs(_) ->
+    ok = chryso_fake_pool:stop_row(1),
+    ok = request(chryso_pool_port:commit_request(1, 2, 0)),
+    ok = chryso_fake_pool:start(1, 2),
+    Before = chryso_fake_pool:wakes(1),
+    Idle = request(chryso_pool_port:hint_request(1, 2)),
+    ok = chryso_fake_pool:queued(1, 1),
+    Busy = request(chryso_pool_port:hint_request(1, 2)),
+    After = chryso_fake_pool:wakes(1),
+    [
+        ?_assertEqual({idle, 0}, Idle),
+        ?_assertEqual({ok, 0}, Busy),
+        ?_assertEqual(Before + 1, After)
+    ].

@@ -12,7 +12,15 @@
  *   reconciling  reconciled       ready
  *   reconciling  journal_bad      failed        reason journal published
  *   ready        journal_bad      failed        reason journal published
+ *   ready        drain_started    draining      a DRAIN was taken
+ *   draining     drain_done       drained       its drained completion is out
+ *   draining     journal_bad      failed        reason journal published
+ *   drained      journal_bad      failed        reason journal published
  *   any other    any              unchanged     the event is refused
+ *
+ * A draining or drained worker keeps serving: work after the drain is
+ * answered draining (exec.h), so the BEAM always gets an answer, and Root
+ * stops the slot once the BEAM has seen drained.
  *
  * Reconciling is where the journals are checked (exec_reconcile): the
  * BEAM's request page must be a journal of this generation, or the slot
@@ -27,7 +35,8 @@
  * - ready is reachable only through a complete scrub: every heap word is
  *   zero when the phase first reads ready (scrub stops one chunk short)
  * - the only transitions are the table's, and a refused event changes
- *   nothing (ready accepted straight from booting)
+ *   nothing (ready accepted straight from booting; the ready to draining
+ *   row dropped)
  * - every publication leaves an even, larger status_seq and a page the
  *   generated checker accepts (seq left odd)
  * - progress never decreases within an incarnation (progress reset per
@@ -48,6 +57,8 @@ typedef enum : uint8_t {
   worker_boot_scrubbed,
   worker_boot_reconciled,
   worker_boot_journal_bad,
+  worker_boot_drain_started,
+  worker_boot_drain_done,
 } worker_boot_event;
 
 typedef struct {

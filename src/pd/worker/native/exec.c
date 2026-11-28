@@ -277,6 +277,25 @@ static bool publish(exec_io io[static 1], const exec_completion c[static 1]) {
          journal_ok;
 }
 
+/* Whether a take the journal refused as invalid is the entry's fault alone:
+ * the header journal_take copied into scratch is valid and of this
+ * generation, so only the entry broke a rule. */
+static bool entry_alone(const exec_io io[static 1]) {
+  return chryso_check_request_journal_header((const uint8_t *)io->scratch,
+                                             sizeof *io->scratch) ==
+             chryso_abi_reject_ok &&
+         io->scratch->header.generation == io->generation;
+}
+
+/* The rejected answer to the entry journal_take copied into scratch, at
+ * sequence io->request_ack + 1. Only its request id is echoed. */
+static void reject(const exec_io io[static 1], exec_completion out[static 1]) {
+  const chryso_journal_entry *e =
+      &io->scratch->entries[(size_t)(io->request_ack % capacity)];
+  answer(out, e->request_id, 0, chryso_completion_kind_rejected,
+         chryso_completion_status_bad_request);
+}
+
 exec_pump_result exec_pump(exec_state s[static 1], exec_io io[static 1],
                            uint64_t now, uint32_t budget,
                            exec_pump_report report[static 1]) {
@@ -298,6 +317,25 @@ exec_pump_result exec_pump(exec_state s[static 1], exec_io io[static 1],
                      io->request_ack, io->scratch, &entry);
     if (r == journal_empty) {
       break;
+    }
+    if (r == journal_invalid && entry_alone(io)) {
+      size_t room = 0;
+      if (!free_slots(io, &room)) {
+        return exec_pump_failed;
+      }
+      if (exec_owed(s) + 1 > room) {
+        waiting = true;
+        break;
+      }
+      reject(io, &out);
+      if (!publish(io, &out)) {
+        return exec_pump_failed;
+      }
+      s->rejected++;
+      io->request_ack++;
+      report->taken++;
+      report->published++;
+      continue;
     }
     if (r != journal_ok) {
       return exec_pump_failed;

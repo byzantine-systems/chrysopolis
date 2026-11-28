@@ -8,7 +8,8 @@
  *   exactly that round
  * - stall: a stall never answers or stamps
  * - echo: the echo never decreases, even when the word is lowered
- * - phase: a worker that is not ready never answers
+ * - phase: a worker that is not serving (ready, draining or drained) never
+ *   answers
  * - stamp: the stamp never decreases, even when the counter is drawn going
  *   back
  *
@@ -53,6 +54,7 @@
  *   the stall branch removed (stall echoes)           stall
  *   answer when round != echo                         echo
  *   the phase check dropped                           phase
+ *   a draining worker kept quiet                      phase
  *   ticks = now                                       stamp
  *   the counter read after the wake (wrong order)     the Erlang replay
  *   a refused bump counted as applied                 round accounting
@@ -108,6 +110,7 @@ static bool unit_holds(prop_rng *rng) {
       chryso_worker_phase_unset,     chryso_worker_phase_booting,
       chryso_worker_phase_scrubbing, chryso_worker_phase_reconciling,
       chryso_worker_phase_ready,     chryso_worker_phase_failed,
+      chryso_worker_phase_draining,  chryso_worker_phase_drained,
   };
   worker_live live = {};
   uint64_t now = pick(rng, round_menu, 5);
@@ -131,7 +134,9 @@ static bool unit_holds(prop_rng *rng) {
     const worker_live_action got =
         worker_live_on_wake(&live, phase, activity, round, now);
     rule want = rule_answer;
-    if (phase != chryso_worker_phase_ready) {
+    if (phase != chryso_worker_phase_ready &&
+        phase != chryso_worker_phase_draining &&
+        phase != chryso_worker_phase_drained) {
       want = rule_not_ready;
     } else if (activity == worker_live_stall) {
       want = rule_stall;
@@ -215,6 +220,17 @@ static const char *result_name(chryso_pool_result r) {
     return "exhausted";
   case chryso_pool_result_ok:
     return "ok";
+  /* Results of the request path; a round never answers them. */
+  case chryso_pool_result_full:
+    return "full";
+  case chryso_pool_result_corrupt:
+    return "corrupt";
+  case chryso_pool_result_invalid_entry:
+    return "invalid_entry";
+  case chryso_pool_result_not_stopped:
+    return "not_stopped";
+  case chryso_pool_result_idle:
+    return "idle";
   case chryso_pool_result_unset:
     break;
   }

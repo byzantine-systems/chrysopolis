@@ -102,7 +102,8 @@ static void test_table(void) {
   const worker_boot_event events[] = {
       worker_boot_identity_valid, worker_boot_identity_bad,
       worker_boot_scrubbed,       worker_boot_reconciled,
-      worker_boot_journal_bad,    (worker_boot_event)9};
+      worker_boot_journal_bad,    worker_boot_drain_started,
+      worker_boot_drain_done,     (worker_boot_event)9};
   for (size_t p = 0; p < sizeof phases / sizeof phases[0]; p++) {
     for (size_t e = 0; e < sizeof events / sizeof events[0]; e++) {
       worker_boot b = worker_boot_new(4);
@@ -123,9 +124,17 @@ static void test_table(void) {
                  events[e] == worker_boot_reconciled) {
         want = chryso_worker_phase_ready;
       } else if ((phases[p] == chryso_worker_phase_reconciling ||
-                  phases[p] == chryso_worker_phase_ready) &&
+                  phases[p] == chryso_worker_phase_ready ||
+                  phases[p] == chryso_worker_phase_draining ||
+                  phases[p] == chryso_worker_phase_drained) &&
                  events[e] == worker_boot_journal_bad) {
         want = chryso_worker_phase_failed;
+      } else if (phases[p] == chryso_worker_phase_ready &&
+                 events[e] == worker_boot_drain_started) {
+        want = chryso_worker_phase_draining;
+      } else if (phases[p] == chryso_worker_phase_draining &&
+                 events[e] == worker_boot_drain_done) {
+        want = chryso_worker_phase_drained;
       }
       const bool bad = events[e] == worker_boot_identity_bad ||
                        events[e] == worker_boot_journal_bad;

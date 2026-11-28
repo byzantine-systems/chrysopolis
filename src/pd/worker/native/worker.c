@@ -69,6 +69,11 @@ static constexpr size_t scrub_chunk_words = 4096;
  * publications. A chunk is chunk_spins turns of a counting loop. Both are
  * small so a CANCEL or a round is seen within a fraction of a period. */
 static constexpr uint32_t chunks_per_batch = 16;
+/* Batches one wake runs before it returns, so notified() never runs
+ * unbounded. Work left over waits for the next wake: the BEAM's scan tick
+ * hints a slot whose status page shows queued jobs (runtime_pool_device.c,
+ * HINT), since Microkit gives a PD no way to wake itself. */
+static constexpr unsigned int batches_per_wake = 8;
 static constexpr uint32_t chunk_spins = 2048;
 
 static_assert(sizeof(chryso_worker_identity) == 4096);
@@ -184,14 +189,28 @@ static void fail_journal(void) {
   microkit_dbg_puts("|reason=journal\n");
 }
 
-/* Serves the request journal until there is nothing to run and nothing the
- * credit lets the worker take. Each pass is one bounded batch: answer the
- * round (liveness.c keeps a stalled worker silent), pump,
- * burn the chunks run, publish, and notify the BEAM when completions were
- * published. Every job is finite (exec_max_chunks), and the slot's MCS
- * budget keeps a long one from starving the PDs below it. */
+/* The drain's phases follow the machine: draining once a DRAIN was taken,
+ * drained once its completion is out. */
+static void follow_drain(void) {
+  if (state.boot.phase == chryso_worker_phase_ready && state.machine.draining) {
+    (void)worker_boot_apply(&state.boot, worker_boot_drain_started,
+                            chryso_worker_fail_reason_none);
+  }
+  if (state.boot.phase == chryso_worker_phase_draining &&
+      !state.machine.drain_owed) {
+    (void)worker_boot_apply(&state.boot, worker_boot_drain_done,
+                            chryso_worker_fail_reason_none);
+  }
+}
+
+/* Serves the request journal for at most batches_per_wake batches, or until
+ * there is nothing to run and nothing the credit lets the worker take. Each
+ * batch: answer the round (liveness.c keeps a stalled worker silent), pump,
+ * burn the chunks run, follow the drain, publish, and notify the BEAM when
+ * completions were published. The status page's queue_depth tells the BEAM
+ * whether work was left for the next wake. */
 static void serve(void) {
-  for (;;) {
+  for (unsigned int batch = 0; batch < batches_per_wake; batch++) {
     answer_round();
     state.io.completion_ack = atomic_load_explicit(
         &identity_page()->completion_ack, memory_order_acquire);
@@ -205,6 +224,7 @@ static void serve(void) {
       return;
     }
     sync_fields();
+    follow_drain();
     publish();
     if (report.published > 0) {
       microkit_notify(chryso_pool_transport_worker_channel);
@@ -308,7 +328,9 @@ void init(void) {
  * signal. Anything else ignores it. */
 void notified(microkit_channel ch) {
   (void)ch;
-  if (state.boot.phase != chryso_worker_phase_ready) {
+  if (state.boot.phase != chryso_worker_phase_ready &&
+      state.boot.phase != chryso_worker_phase_draining &&
+      state.boot.phase != chryso_worker_phase_drained) {
     return;
   }
   serve();
