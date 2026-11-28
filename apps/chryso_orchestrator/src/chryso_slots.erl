@@ -40,6 +40,8 @@ the pool degraded.
     resync_ms := pos_integer(),
     %% The pool port's scan tick (chryso_pool_port), 0 or absent for none.
     scan_ms => non_neg_integer(),
+    %% Overrides of the dispatcher's defaults (chryso_pool_sup).
+    dispatch => map(),
     start_deadline_ms := pos_integer(),
     backoff := chryso_backoff:config(),
     degraded_percent := 0..100

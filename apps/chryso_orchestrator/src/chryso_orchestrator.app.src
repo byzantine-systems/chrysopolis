@@ -15,7 +15,8 @@
         chryso_pool_port,
         chryso_slot_sup,
         chryso_slot_keeper,
-        chryso_pool_operator
+        chryso_pool_operator,
+        chryso_dispatch
     ]},
     {applications, [kernel, stdlib, chryso_core, chryso_abi]},
     {mod, {chryso_orchestrator_app, []}},
@@ -24,6 +25,7 @@
         chryso_controller_adapter,
         chryso_controller_sup,
         chryso_decisions,
+        chryso_dispatch,
         chryso_driver_adapter,
         chryso_driver_sup,
         chryso_lifecycle_ctl,

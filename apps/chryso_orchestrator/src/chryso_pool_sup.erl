@@ -6,11 +6,15 @@ The pool, `rest_for_one`, in dependency order:
 2. `chryso_slot_sup`, the slot controllers, which read and bump through it.
 3. `chryso_slot_keeper`, which starts and watches them.
 4. `chryso_pool_operator`, which keeps one controller per slot through it.
+5. `chryso_dispatch`, which routes work to deployed slots through the port.
 
 A port crash restarts everything after it, each controller starting again
 from what it reads. A keeper crash restarts the keeper and the operator, and
 leaves the slot controllers running: the new keeper adopts them. An operator
-crash restarts only the operator, which reads back the keeper's crash times.
+crash restarts the operator and the dispatcher; the operator reads back the
+keeper's crash times. A dispatcher crash restarts only the dispatcher: its
+callers get `{error, down}`, and work it had published runs to completion
+unanswered, since a ledger lives in exactly one incarnation.
 """.
 -behaviour(supervisor).
 
@@ -52,6 +56,28 @@ init(#{device := Device, layout := Layout} = Config) ->
                     chryso_pool_operator, chryso_slots:operator_spec(Config)
                 ]},
             shutdown => 2000
+        },
+        #{
+            id => chryso_dispatch,
+            start => {chryso_dispatch, start_link, [dispatch(Config)]},
+            shutdown => 2000
         }
     ],
     {ok, {Flags, Children}}.
+
+%% The dispatcher's config: the pool's own `dispatch` overrides on top of
+%% the defaults. 13 pending per slot is what the request journal holds
+%% after its work reserve (15 entries, reserve 2).
+-spec dispatch(chryso_slots:config()) -> chryso_dispatch:config().
+dispatch(#{layout := #{classes := Classes}} = Config) ->
+    Defaults = #{
+        slot_max => 13,
+        keep => 64,
+        burst => 64,
+        window => 1000,
+        max_pending => 256,
+        drain_ms => 20,
+        routes_ms => 250,
+        routes => fun() -> chryso_dispatch:deployed_routes(Classes) end
+    },
+    maps:merge(Defaults, maps:get(dispatch, Config, #{})).

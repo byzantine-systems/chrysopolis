@@ -1,0 +1,494 @@
+-module(prop_dispatch_core).
+-moduledoc """
+Laws of `chryso_dispatch_core`, run against a simulated pool: four slots
+(classes 0, 0, 1, 1), each with a device that keeps the request journal's
+real credit (15 entries, reserve 2), a worker that takes entries and
+publishes completions (bounded by its own credit against the BEAM's ack),
+and a port that answers each effect the core asked for. Histories are plans
+resolved as they run: answer the n-th outstanding effect (ok, full by
+credit, lost after applying, lost before applying, not sent, refused), let
+a slot's worker take entries, read a slot's window (sometimes torn), move a
+slot to a new generation, change which slots are routed, fire an armed
+deadline, or tick. Completions stay in the window until acked, so
+duplicates are the normal case.
+
+Every law is checked after every step:
+
+| Law | Planted defect | Caught by |
+|---|---|---|
+| D1 accounting | an expired submit counted as admitted | prop_dispatch_laws (d1) |
+| D2 routing | a publish after a move sent to the new generation | prop_dispatch_laws (d2) |
+| D3 reply follows its transition | a completion answered before the ledger settles it | prop_dispatch_laws (d3) |
+| D3 once | a duplicate completion answered again | prop_dispatch_laws (once) |
+| waiting is exactly not terminal | a request settled by a move left unanswered | prop_dispatch_laws (waiting) |
+| waiting is exactly not terminal | a request kept waiting after its reply | prop_dispatch_laws (waiting) |
+| one command out per slot | a second publish before the first is answered | prop_dispatch_laws (one_out) |
+| never published after its deadline | the deadline check before publishing dropped | prop_dispatch_laws (deadline) |
+| replay | an effect computed from state outside the input (a counter in the process dictionary) | prop_dispatch_laws (replay) |
+
+`prop_every_answer_is_reached` guards against vacuity: each answer kind and
+each effect kind occurs across the generated histories.
+""".
+-include_lib("proper/include/proper.hrl").
+
+-export([prop_dispatch_laws/0, prop_every_answer_is_reached/0]).
+-compile([nowarn_missing_spec, nowarn_missing_doc]).
+
+-define(CLASSES, #{0 => 0, 1 => 0, 2 => 1, 3 => 1}).
+-define(CAPACITY, 15).
+-define(RESERVE, 2).
+
+%% --- generators -------------------------------------------------------------------
+
+config() ->
+    ?LET(
+        {Max, Keep, Burst, Window},
+        {oneof([1, 2, 13]), oneof([0, 1, 8]), oneof([1, 3, 64]), oneof([10, 1000])},
+        #{slot_max => Max, keep => Keep, burst => Burst, window => Window}
+    ).
+
+action() ->
+    frequency([
+        {6, {submit, range(0, 2), range(0, 3), binary(2)}},
+        {7, {answer, range(0, 7), range(0, 9)}},
+        {5, {work, range(0, 3), range(1, 4), range(0, 9)}},
+        {5, {read, range(0, 3), range(0, 9)}},
+        {2, {routes, range(0, 15)}},
+        {1, {move, range(0, 3)}},
+        {2, {deadline, range(0, 7)}},
+        {2, {cancel, range(0, 7)}},
+        {2, {tick, oneof([0, 3, 40, 2000])}}
+    ]).
+
+plan() ->
+    ?SIZED(S, resize(S * 3, list(action()))).
+
+%% --- the simulated pool -----------------------------------------------------------
+
+world(Config) ->
+    Now = 1000,
+    #{
+        model => chryso_dispatch_core:new(Config, Now),
+        base => chryso_dispatch_core:new(Config, Now),
+        config => Config,
+        now => Now,
+        next_id => 1,
+        routed => [],
+        gens => #{K => 1 || K := _ <- ?CLASSES},
+        devices => #{K => device(1) || K := _ <- ?CLASSES},
+        out => [],
+        armed => [],
+        replied => #{},
+        inputs => [],
+        effects => [],
+        seen => #{}
+    }.
+
+device(G) ->
+    #{g => G, head => 0, entries => [], taken => 0, comps => [], cack => 0, done => #{}}.
+
+routes(#{routed := Routed, gens := Gens}) ->
+    [#{slot => K, class => maps:get(K, ?CLASSES), generation => maps:get(K, Gens)} || K <- Routed].
+
+%% Resolves one action against the world into an input, or nothing.
+input({submit, Class, DL, P}, #{now := Now, next_id := Id} = W) ->
+    Deadline =
+        case DL of
+            0 -> Now;
+            1 -> Now + 5;
+            2 -> Now + 50;
+            3 -> Now + 100000
+        end,
+    {{submit, Id, Class, #{workload => 1, payload => P}, Deadline, Now}, W#{next_id := Id + 1}};
+input({answer, _, _}, #{out := []}) ->
+    none;
+input({answer, Pick, Var}, #{out := Out} = W) ->
+    Effect = lists:nth(Pick rem length(Out) + 1, Out),
+    W1 = W#{out := lists:delete(Effect, Out)},
+    answer(Effect, Var, W1);
+input({work, K, N, Var}, W) ->
+    {none, work(K, N, Var, W)};
+input({read, K, Var}, #{devices := Ds, gens := Gens} = W) ->
+    #{K := D} = Ds,
+    Window =
+        case Var of
+            0 -> torn;
+            _ -> window(D)
+        end,
+    {
+        {window, K, #{
+            window => Window,
+            request_ack => maps:get(taken, D),
+            worker_generation => maps:get(K, Gens)
+        }},
+        W
+    };
+input({routes, Mask}, W) ->
+    Routed = [K || K <- lists:seq(0, 3), Mask band (1 bsl K) =/= 0],
+    W1 = W#{routed := Routed},
+    {{routes, routes(W1)}, W1};
+input({move, K}, #{gens := Gens, devices := Ds, routed := Routed} = W) ->
+    G = maps:get(K, Gens) + 1,
+    W1 = W#{
+        gens := Gens#{K := G},
+        devices := Ds#{K := device(G)},
+        routed := lists:usort([K | Routed])
+    },
+    {{routes, routes(W1)}, W1};
+input({deadline, _}, #{armed := []}) ->
+    none;
+input({deadline, Pick}, #{armed := Armed, now := Now} = W) ->
+    {Id, At} = lists:nth(Pick rem length(Armed) + 1, Armed),
+    Now1 = max(Now, At),
+    {{deadline, Id, Now1}, W#{armed := lists:keydelete(Id, 1, Armed), now := Now1}};
+input({cancel, Pick}, #{next_id := Next} = W) ->
+    case Next of
+        1 -> none;
+        _ -> {{cancel, Pick rem (Next - 1) + 1}, W}
+    end;
+input({tick, D}, #{now := Now} = W) ->
+    {{tick, Now + D}, W#{now := Now + D}}.
+
+%% The port and device answering one effect.
+answer({publish, K, G, Entry}, Var, #{devices := Ds} = W) ->
+    #{K := #{g := DG, head := H, taken := T, entries := Es} = D} = Ds,
+    #{id := Id, kind := Kind} = Entry,
+    Apply = fun() -> Ds#{K := D#{head := H + 1, entries := Es ++ [{H + 1, Kind, Id}]}} end,
+    if
+        DG =/= G ->
+            {{published, K, G, Id, {refused, stale, 0}}, W};
+        H - T + ?RESERVE >= ?CAPACITY ->
+            {{published, K, G, Id, {full, T}}, W};
+        Var =< 5 ->
+            {{published, K, G, Id, {ok, H + 1}}, W#{devices := Apply()}};
+        Var =:= 6 ->
+            {{published, K, G, Id, lost}, W#{devices := Apply()}};
+        Var =:= 7 ->
+            {{published, K, G, Id, lost}, W};
+        Var =:= 8 ->
+            {{published, K, G, Id, {not_sent, closed}}, W};
+        true ->
+            {{published, K, G, Id, {refused, not_stopped, T}}, W}
+    end;
+answer({hint, K, G}, Var, #{devices := Ds} = W) ->
+    #{K := #{g := DG, head := H}} = Ds,
+    if
+        DG =/= G -> {{probed, K, G, {refused, stale}}, W};
+        Var =:= 9 -> {{probed, K, G, lost}, W};
+        Var rem 2 =:= 0 -> {{probed, K, G, {ok, H}}, W};
+        true -> {{probed, K, G, {idle, H}}, W}
+    end;
+answer({ack, K, G, Seq}, Var, #{devices := Ds} = W) ->
+    #{K := #{g := DG, comps := Cs, cack := CA} = D} = Ds,
+    CHead = length(Cs),
+    if
+        DG =/= G ->
+            {{acked, K, G, {refused, stale}}, W};
+        Var =:= 9 ->
+            {{acked, K, G, lost}, W};
+        Seq > CA, Seq =< CHead ->
+            {{acked, K, G, {ok, Seq}}, W#{devices := Ds#{K := D#{cack := Seq}}}};
+        true ->
+            {{acked, K, G, {refused, corrupt}}, W}
+    end.
+
+%% The worker takes up to N entries past its ack, publishing a completion
+%% for each work entry it has not cancelled, while its completion journal
+%% has room.
+work(K, N, Var, #{devices := Ds} = W) ->
+    #{K := D} = Ds,
+    W#{devices := Ds#{K := take(N, Var, D)}}.
+
+take(0, _Var, D) ->
+    D;
+take(N, Var, #{entries := Es, taken := T, comps := Cs, cack := CA, done := Done} = D) ->
+    case lists:keyfind(T + 1, 1, Es) of
+        false ->
+            D;
+        _ when length(Cs) - CA >= ?CAPACITY ->
+            D;
+        {Seq, work, Id} ->
+            case Done of
+                #{Id := _} ->
+                    take(N - 1, Var, D#{taken := Seq});
+                #{} ->
+                    Status =
+                        case Var of
+                            8 -> bad_request;
+                            9 -> internal_error;
+                            _ -> ok
+                        end,
+                    C = {Id, work, Status, <<Id:32>>},
+                    take(N - 1, Var, D#{taken := Seq, comps := Cs ++ [C], done := Done#{Id => true}})
+            end;
+        {Seq, cancel, Id} ->
+            case Done of
+                #{Id := _} ->
+                    take(N - 1, Var, D#{taken := Seq});
+                #{} ->
+                    C = {Id, work, cancelled, <<>>},
+                    take(N - 1, Var, D#{taken := Seq, comps := Cs ++ [C], done := Done#{Id => true}})
+            end
+    end.
+
+window(#{g := G, comps := Cs, cack := CA}) ->
+    Entries = [
+        {Seq, #{request_id => Id, workload_id => 1, kind => Kind, status => St, payload => P}}
+     || {Seq, {Id, Kind, St, P}} <- lists:enumerate(Cs), Seq > CA
+    ],
+    #{generation => G, head => length(Cs), entries => Entries}.
+
+%% --- running and checking ---------------------------------------------------------
+
+run(Config, Plan) ->
+    lists:foldl(
+        fun
+            (_A, {error, _} = E) ->
+                E;
+            (A, W) ->
+                case input(A, W) of
+                    none -> W;
+                    {none, W1} -> W1;
+                    {Input, W1} -> step(Input, W1)
+                end
+        end,
+        world(Config),
+        Plan
+    ).
+
+step(Input, #{model := M, out := Out, armed := Armed, inputs := Ins, effects := Efs} = W) ->
+    Before = chryso_dispatch_core:view(M),
+    {Effects, M1} = chryso_dispatch_core:step(Input, M),
+    After = chryso_dispatch_core:view(M1),
+    New = [E || E <- Effects, element(1, E) =/= reply, element(1, E) =/= deadline],
+    W1 = W#{
+        model := M1,
+        out := Out ++ New,
+        armed := Armed ++ [{Id, At} || {deadline, Id, At} <- Effects],
+        inputs := Ins ++ [Input],
+        effects := Efs ++ [Effects],
+        replied := maps:merge(maps:get(replied, W), #{Id => true || {reply, Id, _} <- Effects})
+    },
+    case check(Input, Effects, Before, After, W, W1) of
+        ok -> tally(Effects, W1);
+        {error, _} = E -> E
+    end.
+
+tally(Effects, #{seen := Seen} = W) ->
+    Kinds = [kind(E) || E <- Effects],
+    W#{seen := lists:foldl(fun(K, Acc) -> Acc#{K => true} end, Seen, Kinds)}.
+
+kind({reply, _, A}) when is_tuple(A) -> {reply, element(1, A), element(2, A)};
+kind({reply, _, A}) -> {reply, A};
+kind({publish, _, _, #{kind := K}}) -> {publish, K};
+kind(E) -> element(1, E).
+
+check(Input, Effects, Before, After, W0, W1) ->
+    Checks = [
+        {d1, fun() -> d1(After) end},
+        {d2, fun() -> d2(Input, Effects, Before, After, W0) end},
+        {d3, fun() -> d3(Effects, Before, After) end},
+        {once, fun() -> once(Effects, W0) end},
+        {waiting, fun() -> waiting(After) end},
+        {one_out, fun() -> one_out(W1) end},
+        {deadline, fun() -> deadline(Effects, Before, After, W0) end}
+    ],
+    case [Law || {Law, F} <- Checks, not F()] of
+        [] -> ok;
+        Broken -> {error, {Broken, Input, Effects}}
+    end.
+
+d1(#{tallies := T, slots := Slots}) ->
+    #{offered := O, admitted := A, rate := R, noslot := N, full := F, expired := E} = T,
+    Taken = lists:sum([maps:get(submitted, maps:get(counts, L)) || _ := #{ledger := L} <- Slots]),
+    O =:= A + R + N + F + E andalso A =:= Taken.
+
+%% Every work publish goes to the slot and generation its request was
+%% placed at; a placement went to a routed slot of the request's class.
+d2(Input, Effects, Before, After, #{gens := Gens, routed := Routed}) ->
+    Waiting = maps:merge(maps:get(waiting, Before), maps:get(waiting, After)),
+    Publishes = lists:all(
+        fun
+            ({publish, K, G, #{kind := work, id := Id}}) ->
+                case Waiting of
+                    #{Id := #{slot := K, generation := G}} -> true;
+                    _ -> false
+                end;
+            (_) ->
+                true
+        end,
+        Effects
+    ),
+    Placed =
+        case Input of
+            {submit, Id, Class, _, _, _} ->
+                case maps:get(waiting, After) of
+                    #{Id := #{slot := K, generation := G}} ->
+                        maps:get(K, ?CLASSES) =:= Class andalso lists:member(K, Routed) andalso
+                            maps:get(K, Gens) =:= G;
+                    #{} ->
+                        true
+                end;
+            _ ->
+                true
+        end,
+    Publishes andalso Placed.
+
+%% A reply to a request that was waiting names the terminal state its
+%% ledger holds after the step.
+d3(Effects, Before, #{slots := Slots}) ->
+    Waiting = maps:get(waiting, Before),
+    lists:all(
+        fun
+            ({reply, Id, Answer}) ->
+                case Waiting of
+                    #{Id := #{slot := K, cause := Cause0}} ->
+                        #{K := #{ledger := #{requests := Rs, generation := G1}}} = Slots,
+                        #{K := #{ledger := #{generation := G0}}} = maps:get(slots, Before),
+                        %% A move in this step settles the slot's queued work
+                        %% under the cause `moved`.
+                        Cause =
+                            case G1 > G0 of
+                                true -> moved;
+                                false -> Cause0
+                            end,
+                        case Rs of
+                            #{Id := State} -> expected(State, Cause) =:= {answer, Answer};
+                            %% Forgotten past `keep` in the same step: only
+                            %% when it settled, which a reply implies.
+                            #{} -> true
+                        end;
+                    #{} ->
+                        true
+                end;
+            (_) ->
+                true
+        end,
+        Effects
+    ).
+
+expected({completed, ok, R}, _) -> {answer, {ok, R}};
+expected({completed, S, R}, _) -> {answer, {failed, S, R}};
+expected(expired, Cause) when Cause =/= moved -> {answer, expired};
+expected(cancelled, deadline) -> {answer, expired};
+expected(cancelled, _) -> {answer, cancelled};
+expected(unknown, _) -> {answer, unknown};
+expected(expired, moved) -> {answer, {retry, moved}};
+expected(_, _) -> not_terminal.
+
+once(Effects, #{replied := Replied}) ->
+    Ids = [Id || {reply, Id, _} <- Effects],
+    length(Ids) =:= length(lists:usort(Ids)) andalso
+        not lists:any(fun(Id) -> is_map_key(Id, Replied) end, Ids).
+
+%% A request a ledger holds is waiting exactly when it is not terminal.
+waiting(#{slots := Slots, waiting := Waiting}) ->
+    %% Ids are the shell's, unique across slots.
+    Held = maps:from_list([{Id, S} || _ := #{ledger := #{requests := Rs}} <- Slots, Id := S <- Rs]),
+    NotTerminal = lists:sort([Id || Id := S <- Held, not terminal(S)]),
+    lists:sort(maps:keys(Waiting)) =:= NotTerminal.
+
+terminal({completed, _, _}) -> true;
+terminal(S) -> S =:= expired orelse S =:= cancelled orelse S =:= unknown.
+
+%% Per slot and generation: an answer still out for an old generation is
+%% ignored, so the new one may have its own.
+one_out(#{out := Out}) ->
+    Publishing = [
+        {K, G}
+     || {Kind, K, G, _} <- [pad(E) || E <- Out], Kind =:= publish orelse Kind =:= hint
+    ],
+    Acking = [{K, G} || {ack, K, G, _} <- Out],
+    length(Publishing) =:= length(lists:usort(Publishing)) andalso
+        length(Acking) =:= length(lists:usort(Acking)).
+
+pad({hint, K, G}) -> {hint, K, G, none};
+pad(E) -> E.
+
+deadline(Effects, Before, After, #{now := Now}) ->
+    Waiting = maps:merge(maps:get(waiting, Before), maps:get(waiting, After)),
+    lists:all(
+        fun
+            ({publish, _, _, #{kind := work, id := Id}}) ->
+                case Waiting of
+                    #{Id := #{deadline := D}} -> D > Now;
+                    #{} -> false
+                end;
+            (_) ->
+                true
+        end,
+        Effects
+    ).
+
+%% --- properties -------------------------------------------------------------------
+
+prop_dispatch_laws() ->
+    ?FORALL(
+        {Config, Plan},
+        {config(), plan()},
+        case run(Config, Plan) of
+            {error, Why} ->
+                ?WHENFAIL(io:format("~p~n", [Why]), false);
+            #{base := Base, inputs := Ins, effects := Efs, seen := Seen} ->
+                {Replayed, _} = chryso_dispatch_core:replay(Base, Ins),
+                aggregate(
+                    [length(Ins) div 20],
+                    ?WHENFAIL(
+                        io:format("replay diverged~n"),
+                        Replayed =:= Efs andalso map_size(Seen) >= 0
+                    )
+                )
+        end
+    ).
+
+-define(WANTED, [
+    {reply, ok},
+    {reply, failed},
+    {reply, expired},
+    {reply, cancelled},
+    {reply, unknown},
+    {reply, busy, rate},
+    {reply, busy, full},
+    {reply, rejected, noslot},
+    {reply, rejected, expired},
+    {reply, retry, moved},
+    {publish, work},
+    {publish, cancel},
+    hint,
+    ack,
+    deadline
+]).
+
+%% Across a batch of histories, every answer and effect kind occurs.
+prop_every_answer_is_reached() ->
+    proper:numtests(
+        1,
+        ?FORALL(
+            Batch,
+            vector(200, {config(), resize(40, plan())}),
+            begin
+                Seen = lists:foldl(
+                    fun({C, P}, Acc) ->
+                        case run(C, P) of
+                            #{seen := S} -> maps:merge(Acc, S);
+                            _ -> Acc
+                        end
+                    end,
+                    #{},
+                    Batch
+                ),
+                Missing = [K || K <- ?WANTED, not is_map_key(norm(K), norm_keys(Seen))],
+                ?WHENFAIL(io:format("never reached: ~p~n", [Missing]), Missing =:= [])
+            end
+        )
+    ).
+
+norm({reply, ok}) -> {reply, ok};
+norm(K) -> K.
+
+norm_keys(Seen) ->
+    maps:from_list([{reduce(K), true} || K := _ <- Seen]).
+
+reduce({reply, ok, _}) -> {reply, ok};
+reduce({reply, failed, _}) -> {reply, failed};
+reduce(K) -> K.

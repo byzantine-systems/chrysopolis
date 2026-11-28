@@ -1,0 +1,626 @@
+-module(chryso_dispatch_core).
+-moduledoc """
+The pool dispatcher as a value (B6.6 and B6.7): the one owner of every
+slot's `chryso_request` ledger, the admission gate (`chryso_admit`) and the
+routing choice (`chryso_route`). It is a Mealy machine: `step/2` takes one
+input and answers the effects to perform, in order, and the new model. The
+OTP shell (`chryso_dispatch`) performs them and feeds the answers back, so
+no process, clock or device is reached from here, and a log of inputs
+replays to the same effects (`replay/2`).
+
+Inputs carry the caller's clock (`Now`, monotonic milliseconds):
+
+| Input | From |
+|---|---|
+| `{submit, Id, Class, Request, Deadline, Now}` | a caller; `Id` is the shell's, strictly increasing |
+| `{cancel, Id}` | a caller |
+| `{routes, Routes}` | the pool's readiness (`chryso_route:route()` per deployed slot) |
+| `{published, K, G, Id, Answer}` | the port's answer to a `publish` effect |
+| `{probed, K, G, Answer}` | the port's answer to a `hint` effect |
+| `{acked, K, G, Answer}` | the port's answer to an `ack` effect |
+| `{window, K, Window}` | slot `K`'s completion window from one port read |
+| `{deadline, Id, Now}` | a deadline the shell armed for `Id` passed |
+| `{tick, Now}` | the shell's tick: retries a held slot |
+
+Effects: `{reply, Id, Answer}`, `{publish, K, G, Entry}`, `{hint, K, G}`,
+`{ack, K, G, Seq}` and `{deadline, Id, At}`.
+
+A slot has at most one port command of each kind out (a publish or a hint
+probing a lost publish, and an ack), so journal sequences are known exactly.
+A publish the port reports `lost` may or may not have happened; the core
+asks for a HINT, whose answer carries the request head, and the head tells
+which: one past the last known sequence means it was published there. A
+journal answered `full` is not published to again until the worker's
+`request_ack` moves past the ack the device judged. Work is published with
+no worker deadline (the worker's counter is not this clock): the core
+enforces the deadline itself, settling a queued request `expired` and
+asking a CANCEL for one in flight.
+
+A route records the generation a request was placed at. When the routes
+show a slot at a newer generation, the slot's new occupant may run other
+work, so the queued requests settle as `{retry, moved}` (known unpublished,
+safe to resubmit) and those in flight as `unknown` (`chryso_request:lose/2`);
+answers still out for the old generation are ignored. A slot that only
+drops out of the routes keeps its ledger: absence is not loss.
+
+Answers to a caller: `{ok, Result}`, `{failed, Status, Result}`, `expired`,
+`cancelled`, `unknown`, `{busy, rate | full}`, `{rejected, noslot | expired
+| stale}` and `{retry, moved}`.
+
+Laws (`prop_dispatch_core`), each with the planted defect that breaks it:
+
+- D1 accounting: the gate's `offered = admitted + rate + noslot + full +
+  expired`, and `admitted` equals the requests the ledgers took (an
+  expired submit counted as admitted)
+- D2 routing: a request is published only to the slot and generation it was
+  routed to, which had a route of its class (a publish after a move going
+  to the new generation)
+- D3 a reply follows its ledger transition: a reply to an admitted request
+  names the terminal state its ledger holds after the same step, and comes
+  once (a duplicate completion answered again)
+- every request a ledger holds is waiting exactly when it is not terminal
+  (a request settled by a move left unanswered; a request kept waiting
+  after its reply)
+- at most one publish or hint, and one ack, out per slot (a second
+  publish before the first answered)
+- a request is never published after its deadline (the deadline check
+  before publishing dropped)
+- replay: folding `step/2` over the logged inputs gives the logged effects
+  (an effect taken from the shell's state instead of the input)
+""".
+
+-export([new/2, step/2, replay/2, view/1, pending/1]).
+-export_type([model/0, input/0, effect/0, answer/0, config/0, request/0]).
+
+-doc "The dispatcher's bounds and rate.".
+-type config() :: #{
+    slot_max := pos_integer(),
+    keep := non_neg_integer(),
+    burst := non_neg_integer(),
+    window := non_neg_integer()
+}.
+
+-doc "What a caller asks a worker to run.".
+-type request() :: #{workload := non_neg_integer(), payload := binary()}.
+
+-doc "What a caller is answered, once.".
+-type answer() ::
+    {ok, binary()}
+    | {failed, atom() | non_neg_integer(), binary()}
+    | expired
+    | cancelled
+    | unknown
+    | {busy, rate | full}
+    | {rejected, noslot | expired | stale}
+    | {retry, moved}.
+
+-doc "One input.".
+-type input() ::
+    {submit, pos_integer(), chryso_route:class(), request(), non_neg_integer(), non_neg_integer()}
+    | {cancel, pos_integer()}
+    | {routes, [chryso_route:route()]}
+    | {published, non_neg_integer(), pos_integer(), pos_integer(), term()}
+    | {probed, non_neg_integer(), pos_integer(), term()}
+    | {acked, non_neg_integer(), pos_integer(), term()}
+    | {window, non_neg_integer(), term()}
+    | {deadline, pos_integer(), non_neg_integer()}
+    | {tick, non_neg_integer()}.
+
+-doc "One effect.".
+-type effect() ::
+    {reply, pos_integer(), answer()}
+    | {publish, non_neg_integer(), pos_integer(), map()}
+    | {hint, non_neg_integer(), pos_integer()}
+    | {ack, non_neg_integer(), pos_integer(), pos_integer()}
+    | {deadline, pos_integer(), non_neg_integer()}.
+
+%% A slot's port command out: a publish of work or a cancel, or a hint
+%% probing one the port lost (`retry` once a probe itself failed).
+-type out() ::
+    none
+    | {publish, work | cancel, pos_integer()}
+    | {probe, work | cancel, pos_integer()}
+    | {retry, work | cancel, pos_integer()}
+    %% Refused at this generation: nothing more is published until the
+    %% routes move the slot.
+    | {held, work | cancel, pos_integer()}.
+
+-type slot() :: #{
+    ledger := chryso_request:ledger(),
+    head := non_neg_integer(),
+    out := out(),
+    acking := boolean(),
+    full := none | non_neg_integer(),
+    cancels := [pos_integer()],
+    seen := non_neg_integer(),
+    cack := non_neg_integer()
+}.
+
+-doc "The dispatcher.".
+-opaque model() :: #{
+    config := config(),
+    gate := chryso_admit:gate(),
+    now := non_neg_integer(),
+    high := non_neg_integer(),
+    routes := [chryso_route:route()],
+    slots := #{non_neg_integer() => slot()},
+    requests := #{
+        pos_integer() => #{
+            slot := non_neg_integer(),
+            generation := pos_integer(),
+            deadline := non_neg_integer(),
+            cause := none | deadline | cancel | moved
+        }
+    },
+    corrupt := non_neg_integer()
+}.
+
+-doc "A dispatcher with no routes at `Now`.".
+-spec new(config(), non_neg_integer()) -> model().
+new(#{slot_max := Max, keep := Keep, burst := Burst, window := Window} = Config, Now) when
+    is_integer(Max), Max > 0, is_integer(Keep), Keep >= 0
+->
+    #{
+        config => Config,
+        gate => chryso_admit:new(Burst, Window, Now),
+        now => Now,
+        high => 0,
+        routes => [],
+        slots => #{},
+        requests => #{},
+        corrupt => 0
+    }.
+
+-doc "Absorb one input; the effects to perform, in order, and the new model.".
+-spec step(input(), model()) -> {[effect()], model()}.
+step(Input, M0) ->
+    {Effects, M1} = absorb(Input, M0),
+    {Planned, M2} = plan(M1),
+    {Effects ++ Planned, M2}.
+
+-doc "Fold `step/2` over `Inputs` from `Model`: every step's effects, and the last model.".
+-spec replay(model(), [input()]) -> {[[effect()]], model()}.
+replay(Model, Inputs) ->
+    {Rev, Final} = lists:foldl(
+        fun(I, {Acc, M}) ->
+            {E, M1} = step(I, M),
+            {[E | Acc], M1}
+        end,
+        {[], Model},
+        Inputs
+    ),
+    {lists:reverse(Rev), Final}.
+
+-doc """
+The one observation: the tallies, each slot's ledger view and port state,
+and the requests waiting for an answer.
+""".
+-spec view(model()) -> map().
+view(#{gate := Gate, slots := Slots, requests := Reqs, routes := Routes, corrupt := C}) ->
+    #{
+        tallies => chryso_admit:tallies(Gate),
+        routes => Routes,
+        waiting => Reqs,
+        corrupt => C,
+        slots =>
+            #{
+                K => #{
+                    ledger => chryso_request:view(L),
+                    head => H,
+                    out => Out,
+                    acking => A,
+                    full => F,
+                    cancels => Cs,
+                    seen => S,
+                    cack => CA
+                }
+             || K := #{
+                    ledger := L,
+                    head := H,
+                    out := Out,
+                    acking := A,
+                    full := F,
+                    cancels := Cs,
+                    seen := S,
+                    cack := CA
+                } <- Slots
+            }
+    }.
+
+-doc "Requests not yet terminal, per slot.".
+-spec pending(model()) -> #{non_neg_integer() => non_neg_integer()}.
+pending(#{slots := Slots}) ->
+    #{K => maps:get(pending, chryso_request:counts(L)) || K := #{ledger := L} <- Slots}.
+
+%% --- absorbing one input ------------------------------------------------------
+
+absorb({submit, Id, Class, Request, Deadline, Now}, M) ->
+    submit(Id, Class, Request, Deadline, M#{now := max(Now, maps:get(now, M))});
+absorb({cancel, Id}, M) ->
+    cancel(Id, cancel, M);
+absorb({routes, Routes}, M) ->
+    routes(Routes, M);
+absorb({published, K, G, Id, Answer}, M) ->
+    with_slot(K, G, M, fun(S) -> published(K, Id, Answer, S, M) end);
+absorb({probed, K, G, Answer}, M) ->
+    with_slot(K, G, M, fun(S) -> probed(K, Answer, S, M) end);
+absorb({acked, K, G, Answer}, M) ->
+    with_slot(K, G, M, fun(S) -> acked(K, Answer, S, M) end);
+absorb({window, K, Window}, M) ->
+    window(K, Window, M);
+absorb({deadline, Id, Now}, M) ->
+    cancel(Id, deadline, M#{now := max(Now, maps:get(now, M))});
+absorb({tick, Now}, #{slots := Slots} = M) ->
+    %% A probe that failed is sent again on the next tick, never in a loop.
+    Retried =
+        #{
+            K =>
+                case S of
+                    #{out := {retry, Kind, Id}} -> S#{out := {probe, Kind, Id}};
+                    _ -> S
+                end
+         || K := S <- Slots
+        },
+    Probes = [
+        {hint, K, generation(S)}
+     || K := #{out := {retry, _, _}} = S <- Slots
+    ],
+    {lists:sort(Probes), M#{now := max(Now, maps:get(now, M)), slots := Retried}}.
+
+%% An answer for slot K at generation G, applied only while the slot's
+%% ledger still follows G: answers for an old generation are ignored.
+with_slot(K, G, #{slots := Slots} = M, Fun) ->
+    case Slots of
+        #{K := S} ->
+            case generation(S) of
+                G -> Fun(S);
+                _ -> {[], M}
+            end;
+        #{} ->
+            {[], M}
+    end.
+
+generation(#{ledger := L}) -> chryso_request:generation(L).
+
+%% --- submit and cancel ----------------------------------------------------------
+
+submit(Id, _Class, _Request, _Deadline, #{high := High} = M) when Id =< High ->
+    %% Not offered: an id the shell reused is its bug, not demand.
+    {[{reply, Id, {rejected, stale}}], M};
+submit(Id, Class, Request, Deadline, #{gate := Gate, now := Now} = M0) ->
+    M = M0#{high := Id},
+    case chryso_admit:offer(Now, Gate) of
+        {rate, Gate1} ->
+            {[{reply, Id, {busy, rate}}], M#{gate := Gate1}};
+        {admitted, Gate1} when Deadline =< Now ->
+            refuse(Id, expired, {rejected, expired}, M#{gate := Gate1});
+        {admitted, Gate1} ->
+            place(Id, Class, Request, Deadline, M#{gate := Gate1})
+    end.
+
+place(Id, Class, Request, Deadline, #{routes := Routes, config := #{slot_max := Max}} = M) ->
+    case chryso_route:pick(Class, Routes, pending(M), Max) of
+        none ->
+            case [x || #{class := C} <- Routes, C =:= Class] of
+                [] -> refuse(Id, noslot, {rejected, noslot}, M);
+                _ -> refuse(Id, full, {busy, full}, M)
+            end;
+        {ok, K, G} ->
+            #{slots := Slots, requests := Reqs} = M1 = ensure_slot(K, G, M),
+            #{K := #{ledger := L} = S} = Slots,
+            {queued, L1} = chryso_request:submit(Id, Request, L),
+            Info = #{slot => K, generation => G, deadline => Deadline, cause => none},
+            {[{deadline, Id, Deadline}], M1#{
+                slots := Slots#{K := S#{ledger := L1}},
+                requests := Reqs#{Id => Info}
+            }}
+    end.
+
+refuse(Id, Reason, Answer, #{gate := Gate} = M) ->
+    {ok, Gate1} = chryso_admit:reject(Reason, Gate),
+    {[{reply, Id, Answer}], M#{gate := Gate1}}.
+
+%% A slot's ledger at G, created on first use. A ledger at another
+%% generation is replaced only by `routes/2`, so it is G here.
+ensure_slot(K, G, #{slots := Slots, config := #{slot_max := Max, keep := Keep}} = M) ->
+    case Slots of
+        #{K := _} ->
+            M;
+        #{} ->
+            S = #{
+                ledger => chryso_request:new(G, #{max_pending => Max, keep => Keep}),
+                head => 0,
+                out => none,
+                acking => false,
+                full => none,
+                cancels => [],
+                seen => 0,
+                cack => 0
+            },
+            M#{slots := Slots#{K => S}}
+    end.
+
+cancel(Id, Cause, #{requests := Reqs} = M) ->
+    case Reqs of
+        #{Id := #{slot := K} = Info} ->
+            #{slots := #{K := #{ledger := L} = S} = Slots} = M,
+            Reqs1 = Reqs#{Id := Info#{cause := Cause}},
+            case settle_cause(Cause, Id, L) of
+                {Settled, L1} when Settled =:= expired; Settled =:= cancelled ->
+                    M1 = M#{slots := Slots#{K := S#{ledger := L1}}, requests := Reqs1},
+                    settle([{Id, Settled}], M1);
+                {publish_cancel, L1} ->
+                    S1 = S#{ledger := L1, cancels := maps:get(cancels, S) ++ [Id]},
+                    {[], M#{slots := Slots#{K := S1}, requests := Reqs1}};
+                {_, _} ->
+                    {[], M}
+            end;
+        #{} ->
+            {[], M}
+    end.
+
+settle_cause(deadline, Id, L) -> chryso_request:expire(Id, L);
+settle_cause(cancel, Id, L) -> chryso_request:cancel(Id, L).
+
+%% --- routes ---------------------------------------------------------------------
+
+routes(Routes, #{slots := Slots} = M0) ->
+    Moved = lists:sort([
+        {K, G}
+     || #{slot := K, generation := G} <- Routes,
+        #{ledger := L} <- [maps:get(K, Slots, #{})],
+        G > chryso_request:generation(L)
+    ]),
+    lists:foldl(
+        fun({K, G}, {Acc, M}) ->
+            {E, M1} = move(K, G, M),
+            {Acc ++ E, M1}
+        end,
+        {[], M0#{routes := Routes}},
+        Moved
+    ).
+
+%% Slot K now serves generation G: queued work settles as moved, work in
+%% flight as unknown, and the slot starts the new journal from nothing.
+move(K, G, #{slots := Slots, requests := Reqs} = M) ->
+    #{K := #{ledger := L0} = S} = Slots,
+    Queued = lists:sort([
+        Id
+     || Id := #{slot := Slot} <- Reqs, Slot =:= K, chryso_request:state(Id, L0) =:= queued
+    ]),
+    L1 = lists:foldl(
+        fun(Id, L) ->
+            {expired, L2} = chryso_request:expire(Id, L),
+            L2
+        end,
+        L0,
+        Queued
+    ),
+    %% Read before the loss: a small `keep` forgets what settles.
+    Lost = lists:sort([
+        Id
+     || Id := #{slot := Slot} <- Reqs,
+        Slot =:= K,
+        lists:member(chryso_request:state(Id, L1), [published, active])
+    ]),
+    {ok, L2} = chryso_request:lose(G, L1),
+    Reqs1 = maps:map(
+        fun(Id, Info) ->
+            case lists:member(Id, Queued) of
+                true -> Info#{cause := moved};
+                false -> Info
+            end
+        end,
+        Reqs
+    ),
+    S1 = S#{
+        ledger := L2,
+        head := 0,
+        out := none,
+        acking := false,
+        full := none,
+        cancels := [],
+        seen := 0,
+        cack := 0
+    },
+    Settled = lists:sort([{Id, expired} || Id <- Queued] ++ [{Id, unknown} || Id <- Lost]),
+    settle(Settled, M#{slots := Slots#{K := S1}, requests := Reqs1}).
+
+%% --- port answers ---------------------------------------------------------------
+
+published(K, Id, Answer, #{out := {publish, Kind, Id}} = S, M) ->
+    case Answer of
+        {ok, Seq} when is_integer(Seq) -> sent(K, Kind, Id, Seq, S, M);
+        {full, Ack} when is_integer(Ack) -> put_slot(K, S#{out := none, full := Ack}, M);
+        {not_sent, _} -> put_slot(K, S#{out := none}, M);
+        lost -> {[{hint, K, generation(S)}], slots_put(K, S#{out := {probe, Kind, Id}}, M)};
+        %% A refusal (stale, dormant, corrupt, ...): the slot cannot take
+        %% work at this generation. Hold it until the routes move it.
+        _ -> put_slot(K, S#{out := {held, Kind, Id}}, M)
+    end;
+published(_K, _Id, _Answer, _S, M) ->
+    {[], M}.
+
+probed(K, Answer, #{out := {probe, Kind, Id}, head := Head} = S, M) ->
+    case Answer of
+        {Result, H} when (Result =:= ok orelse Result =:= idle), H =:= Head + 1 ->
+            sent(K, Kind, Id, H, S, M);
+        {Result, Head} when Result =:= ok; Result =:= idle ->
+            put_slot(K, S#{out := none}, M);
+        _ ->
+            put_slot(K, S#{out := {retry, Kind, Id}}, M)
+    end;
+probed(_K, _Answer, _S, M) ->
+    {[], M}.
+
+%% The entry for Id took journal sequence Seq.
+sent(K, work, Id, Seq, #{ledger := L} = S, M) ->
+    case chryso_request:published(Id, Seq, L) of
+        {ok, L1} -> put_slot(K, S#{ledger := L1, head := Seq, out := none}, M);
+        {_, _} -> put_slot(K, S#{head := Seq, out := none}, M)
+    end;
+sent(K, cancel, Id, Seq, #{cancels := Cs} = S, M) ->
+    put_slot(K, S#{head := Seq, out := none, cancels := lists:delete(Id, Cs)}, M).
+
+acked(K, Answer, #{acking := true} = S, M) ->
+    case Answer of
+        {ok, Ack} when is_integer(Ack) -> put_slot(K, S#{acking := false, cack := Ack}, M);
+        _ -> put_slot(K, S#{acking := false}, M)
+    end;
+acked(_K, _Answer, _S, M) ->
+    {[], M}.
+
+put_slot(K, S, M) -> {[], slots_put(K, S, M)}.
+
+slots_put(K, S, #{slots := Slots} = M) -> M#{slots := Slots#{K := S}}.
+
+%% --- completions ----------------------------------------------------------------
+
+window(K, #{window := W, request_ack := RAck, worker_generation := WG}, #{slots := Slots} = M) ->
+    case Slots of
+        #{K := #{ledger := L, head := Head, full := Full} = S} when is_map(W) ->
+            G = chryso_request:generation(L),
+            case WG =:= G andalso maps:get(generation, W) =:= G of
+                true ->
+                    Ack = min(RAck, Head),
+                    L1 = chryso_request:acked(Ack, L),
+                    Full1 =
+                        case Full of
+                            F when is_integer(F), Ack > F -> none;
+                            F -> F
+                        end,
+                    complete(K, G, maps:get(entries, W), S#{ledger := L1, full := Full1}, M);
+                false ->
+                    {[], M}
+            end;
+        #{} ->
+            {[], M}
+    end;
+window(_K, _Window, M) ->
+    {[], M}.
+
+complete(K, G, Entries, S0, M0) ->
+    {E, S, M} = lists:foldl(
+        fun
+            ({Seq, _}, {Acc, S, M}) when Seq =< map_get(seen, S) ->
+                {Acc, S, M};
+            ({Seq, {corrupt, _}}, {Acc, S, #{corrupt := C} = M}) ->
+                {Acc, S#{seen := Seq}, M#{corrupt := C + 1}};
+            ({Seq, #{kind := Kind} = C}, {Acc, #{ledger := L} = S, M}) when
+                Kind =:= work; Kind =:= rejected
+            ->
+                #{request_id := Id, status := Status, payload := P} = C,
+                case Id > 0 andalso chryso_request:complete(G, Id, Status, P, L) of
+                    {ok, L1} ->
+                        State =
+                            case Status of
+                                cancelled -> cancelled;
+                                _ -> {completed, Status, P}
+                            end,
+                        {E, M1} = settle(
+                            [{Id, State}], slots_put(K, S#{ledger := L1, seen := Seq}, M)
+                        ),
+                        #{slots := #{K := S1}} = M1,
+                        {Acc ++ E, S1, M1};
+                    {_, L1} ->
+                        {Acc, S#{ledger := L1, seen := Seq}, M};
+                    false ->
+                        {Acc, S#{seen := Seq}, M}
+                end;
+            ({Seq, _}, {Acc, S, M}) ->
+                {Acc, S#{seen := Seq}, M}
+        end,
+        {[], S0, M0},
+        Entries
+    ),
+    {E, slots_put(K, S, M)}.
+
+%% Answers each request with the terminal state its transition produced, and
+%% stops waiting for it. The state comes from the transition, never from a
+%% read of the ledger, which may already have forgotten it.
+settle(Pairs, M0) ->
+    lists:foldl(
+        fun({Id, State}, {Acc, #{requests := R} = M}) ->
+            case R of
+                #{Id := #{cause := Cause}} ->
+                    case answer(State, Cause) of
+                        none -> {Acc, M};
+                        Answer -> {Acc ++ [{reply, Id, Answer}], M#{requests := maps:remove(Id, R)}}
+                    end;
+                #{} ->
+                    {Acc, M}
+            end
+        end,
+        {[], M0},
+        Pairs
+    ).
+
+answer({completed, ok, Result}, _) -> {ok, Result};
+answer({completed, Status, Result}, _) -> {failed, Status, Result};
+answer(expired, moved) -> {retry, moved};
+answer(expired, _) -> expired;
+answer(cancelled, deadline) -> expired;
+answer(cancelled, _) -> cancelled;
+answer(unknown, _) -> unknown;
+answer(_, _) -> none.
+
+%% --- planning -------------------------------------------------------------------
+
+%% Each slot, lowest id first: one publish if none is out (a CANCEL first,
+%% then the oldest queued request still within its deadline), and one ack
+%% if the completions seen are past the one stored.
+plan(#{slots := Slots} = M0) ->
+    lists:foldl(
+        fun(K, {Acc, M}) ->
+            {E, M1} = plan_slot(K, M),
+            {Acc ++ E, M1}
+        end,
+        {[], M0},
+        lists:sort(maps:keys(Slots))
+    ).
+
+plan_slot(K, M0) ->
+    {E1, M1} = plan_publish(K, M0),
+    {E2, M2} = plan_ack(K, M1),
+    {E1 ++ E2, M2}.
+
+plan_publish(K, #{slots := Slots, requests := Reqs, now := Now} = M) ->
+    #{K := #{out := Out, full := Full, cancels := Cs, ledger := L} = S} = Slots,
+    G = chryso_request:generation(L),
+    case {Out, Cs, Full} of
+        {none, [Id | _], _} ->
+            Entry = #{id => Id, workload => 0, deadline => 0, kind => cancel, payload => <<>>},
+            {[{publish, K, G, Entry}], slots_put(K, S#{out := {publish, cancel, Id}}, M)};
+        {none, [], none} ->
+            case chryso_request:next(L) of
+                none ->
+                    {[], M};
+                {Id, #{workload := W, payload := P}} ->
+                    case Reqs of
+                        #{Id := #{deadline := D}} when D =< Now ->
+                            %% Its deadline passed while it waited: never published.
+                            {E, M1} = cancel(Id, deadline, M),
+                            {E2, M2} = plan_publish(K, M1),
+                            {E ++ E2, M2};
+                        #{} ->
+                            Entry = #{
+                                id => Id, workload => W, deadline => 0, kind => work, payload => P
+                            },
+                            {
+                                [{publish, K, G, Entry}],
+                                slots_put(K, S#{out := {publish, work, Id}}, M)
+                            }
+                    end
+            end;
+        _ ->
+            {[], M}
+    end.
+
+plan_ack(K, #{slots := Slots} = M) ->
+    #{K := #{acking := A, seen := Seen, cack := CAck, ledger := L} = S} = Slots,
+    case not A andalso Seen > CAck of
+        true ->
+            {[{ack, K, chryso_request:generation(L), Seen}], slots_put(K, S#{acking := true}, M)};
+        false ->
+            {[], M}
+    end.
