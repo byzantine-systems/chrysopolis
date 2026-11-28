@@ -217,21 +217,26 @@ prop_every_step_follows_the_table() ->
     ).
 
 prop_every_transition_is_reached() ->
-    ?FORALL(
-        Cases,
-        ?LET(
-            {Random, Quiet, Loop},
-            {vector(40, case_()), quiet_quarantine(), crash_loop()},
-            [Quiet, Loop | Random]
-        ),
-        begin
-            Seen = lists:usort([
-                R
-             || {C, E} <- Cases, #{rows := Rows} <- element(2, run(C, E)), R <- Rows
-            ]),
-            Missing = chryso_backoff:transitions() -- Seen,
-            ?WHENFAIL(?LOG_ERROR("never taken: ~p", [Missing]), Missing =:= [])
-        end
+    %% A claim about the generator, not each batch: one run over a large
+    %% batch, which a numtests option cannot multiply.
+    proper:numtests(
+        1,
+        ?FORALL(
+            Cases,
+            ?LET(
+                {Random, Quiet, Loop},
+                {vector(200, case_()), quiet_quarantine(), crash_loop()},
+                [Quiet, Loop | Random]
+            ),
+            begin
+                Seen = lists:usort([
+                    R
+                 || {C, E} <- Cases, #{rows := Rows} <- element(2, run(C, E)), R <- Rows
+                ]),
+                Missing = chryso_backoff:transitions() -- Seen,
+                ?WHENFAIL(?LOG_ERROR("never taken: ~p", [Missing]), Missing =:= [])
+            end
+        )
     ).
 
 %% --- running ----------------------------------------------------------------

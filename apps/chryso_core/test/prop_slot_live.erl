@@ -279,23 +279,40 @@ prop_a_stale_read_is_the_identity() ->
             Steps = run(P, Actions),
             %% Read numbers start at 1, so an older read exists only once a
             %% read numbered 2 or more was absorbed.
+            %% The open round's mark is the read count its bump's outcome
+            %% carried. A read numbered after it is an answer to the round,
+            %% late or not (prop_the_window_is_a_homomorphism), so the stale
+            %% read is numbered at or below it.
+            Mark = lists:last([
+                0
+                | [K || #{input := {reply, _, _, K}} <- Steps] ++
+                    [K || #{input := {deadline, _, K}} <- Steps]
+            ]),
             case [R || #{input := {observed, #{read := N} = R}} <- Steps, N > 1] of
                 [] ->
                     collect(no_older_read, true);
                 Reads ->
                     Read = lists:last(Reads),
                     #{after_model := M} = lists:last(Steps),
-                    Stale = older(Read, Back),
-                    collect(older_read, equals(chryso_slot_live:observe(Stale, M), M))
+                    case older(Read, Back, Mark) of
+                        none ->
+                            collect(no_read_before_the_mark, true);
+                        Stale ->
+                            collect(older_read, equals(chryso_slot_live:observe(Stale, M), M))
+                    end
             end
         end
     ).
 
-%% Strictly older in every stamp: an earlier read number, Root seq and page
-%% seq (each at least zero, the read number at least one).
-older(#{read := N, root_stamp := {RG, RI, RS}, seq := Seq} = Read, Back) ->
+%% Strictly older in every stamp: an earlier read number, at or below the
+%% round's mark, and an earlier Root seq and page seq (each at least zero).
+%% `none` when no read number from 1 to the mark is earlier.
+older(#{read := N}, Back, Mark) when min(N - Back, Mark) < 1 ->
+    _ = Back,
+    none;
+older(#{read := N, root_stamp := {RG, RI, RS}, seq := Seq} = Read, Back, Mark) ->
     Read#{
-        read := max(1, N - Back),
+        read := min(N - Back, Mark),
         root_stamp := {RG, RI, max(0, RS - Back - 1000000)},
         seq := max(0, Seq - Back - 1000000),
         root := unknown
@@ -468,26 +485,33 @@ prop_init_accepts_exactly_the_valid() ->
 
 %% Reach: across 60 runs and the fixed shapes, every outcome happens.
 prop_every_outcome_is_reached() ->
-    ?FORALL(
-        Cases,
-        vector(60, case_()),
-        begin
-            Seen = lists:usort(lists:append([outcomes(run(P, A)) || {P, A} <- Cases ++ fixed()])),
-            Want = [
-                {verdict, healthy},
-                {verdict, busy},
-                {verdict, hung},
-                {verdict, unknown},
-                {reason, unreadable},
-                {reason, grace},
-                refused,
-                lost,
-                late,
-                regressed,
-                new_generation_in_round
-            ],
-            ?WHENFAIL(io:format("never reached: ~p~n", [Want -- Seen]), Want -- Seen =:= [])
-        end
+    %% A claim about the generator, not each batch: one run over a large
+    %% batch, which a numtests option cannot multiply.
+    proper:numtests(
+        1,
+        ?FORALL(
+            Cases,
+            vector(300, case_()),
+            begin
+                Seen = lists:usort(
+                    lists:append([outcomes(run(P, A)) || {P, A} <- Cases ++ fixed()])
+                ),
+                Want = [
+                    {verdict, healthy},
+                    {verdict, busy},
+                    {verdict, hung},
+                    {verdict, unknown},
+                    {reason, unreadable},
+                    {reason, grace},
+                    refused,
+                    lost,
+                    late,
+                    regressed,
+                    new_generation_in_round
+                ],
+                ?WHENFAIL(io:format("never reached: ~p~n", [Want -- Seen]), Want -- Seen =:= [])
+            end
+        )
     ).
 
 outcomes(Steps) ->

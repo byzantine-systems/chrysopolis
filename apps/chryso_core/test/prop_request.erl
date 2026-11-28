@@ -438,14 +438,19 @@ prop_every_state_and_reply_is_reached() ->
             [{published, R} || R <- [ok, not_next, out_of_order]] ++
             [{lose, R} || R <- [ok, stale]] ++
             [worker_cancelled],
-    ?FORALL(
-        Cases,
-        vector(60, long_history()),
-        begin
-            Seen = lists:usort(lists:flatmap(fun(C) -> reached(run(C)) end, Cases)),
-            Missing = Want -- Seen,
-            ?WHENFAIL(?LOG_ERROR("never reached: ~p", [Missing]), Missing =:= [])
-        end
+    %% A claim about the generator, not each batch: one run over a large
+    %% batch, which a numtests option cannot multiply.
+    proper:numtests(
+        1,
+        ?FORALL(
+            Cases,
+            vector(300, long_history()),
+            begin
+                Seen = lists:usort(lists:flatmap(fun(C) -> reached(run(C)) end, Cases)),
+                Missing = Want -- Seen,
+                ?WHENFAIL(?LOG_ERROR("never reached: ~p", [Missing]), Missing =:= [])
+            end
+        )
     ).
 
 reached(Trace) ->
