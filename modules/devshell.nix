@@ -41,6 +41,9 @@
           gnumake
           qemu
           cpio
+          # The testbed's interpreter, as testbed-unit has it (pytest,
+          # Hypothesis, mypy and the testbed's dependencies).
+          config.packages.testbed-python
           # cross-gcc for poking at the PD build by hand
           chryso.targetPkgs.stdenv.cc
         ];

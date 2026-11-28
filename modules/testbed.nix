@@ -60,6 +60,24 @@
 
       runner = python.withPackages (_: [ config.packages.testbed ]);
 
+      # The interpreter testbed-unit runs: the testbed's dependencies plus its
+      # test and lint tools. The dev shell puts the same one on PATH, so a bare
+      # `python3 -m pytest` in tools/testbed runs as the gate does.
+      testPython = python.withPackages (p: [
+        p.pytest
+        p.pytest-xdist
+        p.hypothesis
+        p.hypothesis-jsonschema
+        p.pytest-asyncio
+        p.pydantic
+        p.qemu-qmp
+        p.typer
+        p.mypy
+        p.pyfatfs
+        p.python-statemachine
+        p.structlog
+      ]);
+
       # One derivation per group. Scenarios run concurrently up to the build's
       # cores. Reports land in the build directory first, so a failed run
       # kept with --keep-failed still has its consoles. Then they move to $out.
@@ -94,20 +112,7 @@
           ];
         };
         nativeBuildInputs = [
-          (python.withPackages (p: [
-            p.pytest
-            p.pytest-xdist
-            p.hypothesis
-            p.hypothesis-jsonschema
-            p.pytest-asyncio
-            p.pydantic
-            p.qemu-qmp
-            p.typer
-            p.mypy
-            p.pyfatfs
-            p.python-statemachine
-            p.structlog
-          ]))
+          testPython
           pkgs.ruff
           # Build FAT32 volumes for the layout reader's oracle.
           pkgs.dosfstools
@@ -170,6 +175,7 @@
     in
     {
       packages.testbed-manifest = manifest;
+      packages.testbed-python = testPython;
 
       # nix run .#testbed -- shell test-image, or -- run -k <scenario>.
       apps.testbed = {
