@@ -1,21 +1,17 @@
-# Chrysopolis
+# Citadel 🏰
 
 [![Built with Nix](https://builtwithnix.org/badge.svg)](https://builtwithnix.org)
 [![Build & Test](https://github.com/byzantine-systems/chrysopolis/actions/workflows/build.yml/badge.svg)](https://github.com/byzantine-systems/chrysopolis/actions/workflows/build.yml)
 ![License](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)
 
-> **CHRYSOPOLIS (Χρυσόπολις, lit. "Golden City")**, the name of at least two Byz. cities, one in Macedonia, the other in Bithynia. [^1]
->
-> [^1]: The Oxford Dictionary of Byzantium, Vol I.
-
 A verified foundation for BEAM applications, based on seL4, Nix and LionsOS.
 
 ## What is this?
 
-Chrysopolis aims to run the BEAM on the [seL4 microkernel](https://sel4.systems/) via the [Microkit](https://github.com/seL4/microkit) framework and [LionsOS](https://github.com/au-ts/lionsos).
+Citadel aims to run the BEAM on the [seL4 microkernel](https://sel4.systems/) via the [Microkit](https://github.com/seL4/microkit) framework and [LionsOS](https://github.com/au-ts/lionsos).
 
 - **seL4** is a formally verified microkernel (~10k lines with machine-checked correctness proofs). It provides strong isolation guarantees, where each component runs in its own protection domain (PD), communicating via capabilities.
-- **LionsOS** is a reference OS stack for seL4. It provides a musl-based libc, [sDDF drivers](https://trustworthy.systems/projects/drivers/) (serial, timer, block), and a cooperative cothread runtime [libmicrokitco](https://github.com/au-ts/libmicrokitco). Chrysopolis links ERTS against LionsOS `libc.a` (the same POSIX API, but backed by seL4 IPC instead of Linux syscalls).
+- **LionsOS** is a reference OS stack for seL4. It provides a musl-based libc, [sDDF drivers](https://trustworthy.systems/projects/drivers/) (serial, timer, block), and a cooperative cothread runtime [libmicrokitco](https://github.com/au-ts/libmicrokitco). Citadel links ERTS against LionsOS `libc.a` (the same POSIX API, but backed by seL4 IPC instead of Linux syscalls).
 - **Nix** is the build system and fetch/lock authority. 
     - A [flake-parts](https://flake.parts/)-structured flake (`flake.nix` + one module per concern under [modules/](modules)) cross-compiles ERTS, builds musl `libc.a` (autotools), and pins every input in `flake.lock`. 
     - **Zig** is invoked by Nix as the build driver via two `build.zig` metaprograms: 
@@ -178,12 +174,12 @@ BEAM|snapshot|survivor|vaddr=0x0000000001efd2b0|len=16
 BEAM|snapshot|survivor|vaddr=0x0000000001efd318|len=16
 RNG|source=jitter|fp=52c41b59
 FAT filesystem mounted via fs_server.
-Chrysopolis: beam_server up on the LionsOS reference stack.
+Citadel: beam_server up on the LionsOS reference stack.
 monotonic clock via sDDF timer: 1.123627312 s
 Handing off to ERTS core loop...
 POSIX|ERROR: Unimplemented syscall number: 220
 SOCKET_SMOKE|DHCP: 10.0.2.15
-Chrysopolis: init() returned; Microkit event loop live.
+(...)
 POSIX|ERROR: Unimplemented syscall number: 48
 POSIX|ERROR: Unimplemented syscall number: 48
 POSIX|ERROR: Unimplemented syscall number: 48
