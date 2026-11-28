@@ -1073,6 +1073,20 @@
           });
         };
 
+        # Negative control for pool-lifecycle-smoke: the slot lifecycle calls a
+        # starting slot ready as soon as Root accepts its START, before the
+        # worker's page shows the committed identity ready.
+        disk-nc-early-ready = mkDisk {
+          name = "chrysopolis-fat-nc-early-ready.img";
+          core = config.packages.core-modules.overrideAttrs (old: {
+            postPatch = (old.postPatch or "") + ''
+              substituteInPlace src/chryso_slot_life.erl --replace-fail \
+                'take({root_reply, Ref, _Class}, #{out := {_, Ref, _}} = L) ->' \
+                'take({root_reply, Ref, acted}, #{out := {start, Ref, _}, phase := starting} = L) -> move(matching_readiness, ready, L#{out := none, await := true}); take({root_reply, Ref, _Class}, #{out := {_, Ref, _}} = L) ->'
+            '';
+          });
+        };
+
         # Bring-up image (console + clock + heap, no ERTS).
         default = withImageTests (mkSel4Image {
           imgName = "sel4-beam-image";

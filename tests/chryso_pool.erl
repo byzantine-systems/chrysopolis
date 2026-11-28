@@ -26,13 +26,21 @@ notification (pool-quiet-image) needs the tick for every echo; `{spin,
 Chunks}` on pool-image needs it to finish a job longer than one wake's
 bounded batches, since the worker returns with the job still queued.
 
-The orchestrator's modules are loaded, never started, so the probe takes
-neither `/dev/chrysoctl` nor a controller with it.
+`lifecycle/4` starts the orchestrator itself with the pool on and drives
+the slot lifecycle (`chryso_slot_fleet`) through its API alone: assign one
+workload, wait until the fleet reports its slot `ready`, read the worker's
+own page at that moment, send an echo through `chryso_dispatch`, release
+the slot, and replay the fleet's decision log. The probe never sends a
+START itself: Root's `ctl-start` line for the slot is the lifecycle's.
+
+Apart from `lifecycle/4`, the orchestrator's modules are loaded, never
+started, so the probes take neither `/dev/chrysoctl` nor a controller with
+them.
 """.
 
 -include("orchestrator_abi.hrl").
 
--export([slots/4, requests/4, notified/6]).
+-export([slots/4, requests/4, notified/6, lifecycle/4]).
 
 -define(POOL, "/dev/chrysopool").
 %% The echo's payload, checked byte for byte in the completion.
@@ -433,3 +441,116 @@ read_pool(Slots) ->
         {error, _Reason} ->
             {error, open}
     end.
+
+-doc """
+Print `POOL.<TAG>` with one record per step of the lifecycle script on a
+pool of `Small` small and `Large` large slots whose slot 0 is Root child
+`ChildBase`: assign workload `Ref` to the small class, wait for `ready`
+(the worker's own phase read at that moment), echo through the
+dispatcher, release, replay.
+""".
+-spec lifecycle(atom(), {non_neg_integer(), non_neg_integer()}, non_neg_integer(), pos_integer()) ->
+    ok.
+lifecycle(Tag, {Small, Large}, ChildBase, Ref) ->
+    Name = string:uppercase(atom_to_list(Tag)),
+    ok = chryso_orch:ensure([
+        {pool, on},
+        {pool_layout, {Small, Large, ChildBase}},
+        {start_deadline_ms, 60000},
+        {pool_resync_ms, 200}
+    ]),
+    Records = lifecycle_script(Ref, Small + Large),
+    chryso_test:emit_run("POOL." ++ Name, Records, 0).
+
+lifecycle_script(Ref, Slots) ->
+    Assigned = chryso_slots:assign(Ref, 0),
+    K =
+        case Assigned of
+            {assigned, Slot} -> Slot;
+            _ -> none
+        end,
+    {Phases, Waited, Page} = await_ready(K, Slots, [], 0),
+    Echo = chryso_dispatch:submit(
+        0, #{workload => ?CHRYSO_NATIVE_WORKLOAD_ECHO, payload => ?ECHO}, 20000
+    ),
+    Released = chryso_slots:release(Ref),
+    After = slot_phase(K),
+    Replay = chryso_slots:fleet_replay(),
+    [
+        {assign, [{result, element(1, Assigned)}, {slot, slot_or(K)}]},
+        {ready, [
+            {phase, lists:last([none | Phases])},
+            {phases, lists:flatten(lists:join(">", [atom_to_list(P) || P <- Phases]))},
+            {waited, Waited},
+            {worker_phase, maps:get(phase, Page, none)},
+            {worker_generation, maps:get(generation, Page, 0)},
+            {generation, slot_gen(K)}
+        ]},
+        {echo, [{answer, answer(Echo)}, {payload, payload(Echo)}]},
+        {release, [{result, element(1, Released)}, {phase, After}]},
+        {replay, [{result, replay_result(Replay)}]}
+    ].
+
+%% Polls the fleet until slot K is ready, recording each phase it passes,
+%% and reads the worker's page in the same poll that first sees `ready`.
+await_ready(none, _Slots, Seen, N) ->
+    {lists:reverse(Seen), N, #{}};
+await_ready(_K, _Slots, Seen, N) when N >= 600 ->
+    {lists:reverse(Seen), N, #{}};
+await_ready(K, Slots, Seen, N) ->
+    Phase = slot_phase(K),
+    Seen1 =
+        case Seen of
+            [Phase | _] -> Seen;
+            _ -> [Phase | Seen]
+        end,
+    case Phase of
+        ready ->
+            {lists:reverse(Seen1), N, worker_page(K)};
+        _ ->
+            timer:sleep(200),
+            await_ready(K, Slots, Seen1, N + 1)
+    end.
+
+worker_page(K) ->
+    case gen_statem:call(chryso_pool_port, snapshot, 5000) of
+        #{slots := Slots} ->
+            case [W || #{slot := S, worker := W} <- Slots, S =:= K] of
+                [#{} = W] -> W;
+                [Other] -> #{phase => Other};
+                [] -> #{}
+            end;
+        _ ->
+            #{}
+    end.
+
+slot_phase(none) ->
+    none;
+slot_phase(K) ->
+    case chryso_slots:fleet() of
+        #{K := #{phase := P}} -> P;
+        _ -> unknown
+    end.
+
+slot_gen(none) ->
+    0;
+slot_gen(K) ->
+    case chryso_slots:fleet() of
+        #{K := #{gen := G}} -> G;
+        _ -> 0
+    end.
+
+slot_or(none) -> none;
+slot_or(K) -> K.
+
+answer({ok, _}) -> ok;
+answer({failed, Status, _}) -> Status;
+answer({Tag, _}) when is_atom(Tag) -> Tag;
+answer(Tag) when is_atom(Tag) -> Tag.
+
+payload({ok, ?ECHO}) -> match;
+payload({ok, _}) -> differ;
+payload(_) -> none.
+
+replay_result(match) -> match;
+replay_result(_) -> differ.

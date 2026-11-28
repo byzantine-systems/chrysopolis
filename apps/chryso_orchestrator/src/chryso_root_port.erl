@@ -33,7 +33,14 @@ fires and its next read settles what happened.
 -include_lib("kernel/include/logger.hrl").
 
 -export([
-    start_link/1, read/2, read_request/1, command_request/4, received/2, received_request/1, sync/1
+    start_link/1,
+    read/2,
+    read_request/1,
+    command_request/4,
+    slot_command_request/6,
+    received/2,
+    received_request/1,
+    sync/1
 ]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
@@ -72,6 +79,23 @@ is an `answer()`.
 ) -> {atom(), term()}.
 command_request(Ref, Child, Fence, At) ->
     {?NAME, {command, Ref, Child, Fence, At}}.
+
+-doc """
+The server and request to START (`start`) or STOP (`stop`) pool slot
+`Child` at slot generation `Gen`, fenced by Root's generation and status
+sequence, unless the monotonic millisecond `At` has passed when the port
+gets to it. The answer is an `answer()`, as for `command_request/4`.
+""".
+-spec slot_command_request(
+    Ref :: term(),
+    Op :: start | stop,
+    Child :: non_neg_integer(),
+    Fence :: #{root_generation := non_neg_integer(), seq := non_neg_integer()},
+    Gen :: pos_integer(),
+    At :: integer()
+) -> {atom(), term()}.
+slot_command_request(Ref, Op, Child, Fence, Gen, At) when Op =:= start; Op =:= stop ->
+    {?NAME, {slot_command, Ref, Op, Child, Fence, Gen, At}}.
 
 -doc """
 How many commands the port was handed by `From`. Called by `From` itself
@@ -122,6 +146,22 @@ handle_call({command, Ref, Child, Fence, At}, {Pid, _}, #{received := Received} 
         false ->
             {reply, send(Ref, Child, Fence, State), State}
     end;
+handle_call(
+    {slot_command, Ref, Op, Child, Fence, Gen, At}, {Pid, _}, #{received := Received} = State0
+) ->
+    State = State0#{received := count(Pid, Received)},
+    case erlang:monotonic_time(millisecond) >= At of
+        true ->
+            {reply, {not_sent, expired}, State};
+        false ->
+            #{root_generation := RG, seq := S} = Fence,
+            Opcode =
+                case Op of
+                    start -> ?CHRYSO_PP_OPCODE_START_SLOT;
+                    stop -> ?CHRYSO_PP_OPCODE_STOP_CHILD
+                end,
+            {reply, call(Opcode, [Child, RG, S, Gen], Ref, Child, State), State}
+    end;
 handle_call(sync, _From, State) ->
     {reply, ok, State};
 handle_call({received, Pid}, _From, #{received := Received} = State) ->
@@ -154,13 +194,18 @@ handle_info(Info, State) ->
 %% --- internals ------------------------------------------------------------------
 
 -spec send(pos_integer(), non_neg_integer(), chryso_plan:fence(), state()) -> answer().
-send(Ref, Child, Fence, #{device := Device}) ->
+send(Ref, Child, Fence, State) ->
     #{root_generation := G, seq := S, lifetime := L} = Fence,
+    call(?CHRYSO_PP_OPCODE_RESTART_CHILD, [Child, G, S, L], Ref, Child, State).
+
+%% One command over /dev/chrysoctl, held for that command only.
+-spec call(pos_integer(), [non_neg_integer()], term(), non_neg_integer(), state()) -> answer().
+call(Opcode, Args, Ref, Child, #{device := Device}) ->
     Command = chryso_abi_codec:ctl_command_to_binary(#{
         magic => ?CHRYSO_MAGIC_COMMAND,
         version => ?CHRYSO_ABI_VERSION,
-        opcode => ?CHRYSO_PP_OPCODE_RESTART_CHILD,
-        args => [Child, G, S, L]
+        opcode => Opcode,
+        args => Args
     }),
     case Device:open_ctl() of
         {ok, H} ->
@@ -174,7 +219,7 @@ send(Ref, Child, Fence, #{device := Device}) ->
             {not_sent, {open, Reason}}
     end.
 
--spec answer({ok, chryso_lifecycle:result()} | {error, term()}, pos_integer(), non_neg_integer()) ->
+-spec answer({ok, chryso_lifecycle:result()} | {error, term()}, term(), non_neg_integer()) ->
     answer().
 answer({ok, Result}, Ref, Child) ->
     ?LOG_INFO(#{what => command, ref => Ref, child => Child, result => Result}, ?META),

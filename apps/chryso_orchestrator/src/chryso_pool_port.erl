@@ -52,6 +52,7 @@ committed set does not survive a port restart.
 -export([start_link/2, start_link/3]).
 -export([
     read_request/1,
+    snapshot_request/0,
     bump_request/2,
     commit_request/3,
     publish_request/3,
@@ -62,7 +63,7 @@ committed set does not survive a port restart.
     scan_request/0
 ]).
 -export([callback_mode/0, init/1, handle_event/4]).
--export_type([read/0, answer/0, entry/0, window/0, stats/0, options/0]).
+-export_type([read/0, answer/0, entry/0, window/0, stats/0, options/0, snapshot/0]).
 
 -define(NAME, ?MODULE).
 -define(META, #{domain => [chryso, orchestrator, pool]}).
@@ -79,6 +80,22 @@ committed set does not survive a port restart.
     worker := chryso_slot_observe:worker(),
     seq := non_neg_integer(),
     now := non_neg_integer()
+}.
+
+-doc """
+Every slot's facts and Root's fence from one snapshot of the pool and of
+Root's page. The fence is `none` when Root's page could not be read, so a
+command is never planned from it.
+""".
+-type snapshot() :: #{
+    slots := [
+        #{
+            slot := non_neg_integer(),
+            root := chryso_slot_observe:root_row(),
+            worker := chryso_slot_observe:worker()
+        }
+    ],
+    fence := none | #{root_generation := non_neg_integer(), seq := non_neg_integer()}
 }.
 
 -doc "A command's answer.".
@@ -143,6 +160,11 @@ start_link(Device, Layout) ->
 -spec start_link(module(), chryso_pool_page:layout(), options()) -> gen_statem:start_ret().
 start_link(Device, Layout, #{scan_ms := Scan} = Options) when is_integer(Scan), Scan >= 0 ->
     gen_statem:start_link({local, ?NAME}, ?MODULE, {Device, Layout, Options}, []).
+
+-doc "The server and request for one snapshot of every slot, for the slot lifecycle.".
+-spec snapshot_request() -> {atom(), term()}.
+snapshot_request() ->
+    {?NAME, snapshot}.
 
 -doc "The server and request for one read of slot `K`.".
 -spec read_request(K :: non_neg_integer()) -> {atom(), term()}.
@@ -246,6 +268,8 @@ handle_event({timeout, scan}, scan, open, #{committed := Committed, scan_ms := S
     end;
 handle_event({call, From}, {read_slot, K}, _State, Data) ->
     {keep_state_and_data, [{reply, From, read_slot(K, Data)}]};
+handle_event({call, From}, snapshot, _State, Data) ->
+    {keep_state_and_data, [{reply, From, snapshot(Data)}]};
 handle_event({call, From}, completions, _State, Data) ->
     {keep_state_and_data, [{reply, From, completions(Data)}]};
 handle_event({call, From}, stats, _State, Data) ->
@@ -443,6 +467,23 @@ read_slot(K, #{device := Device, layout := Layout}) ->
     #{root := Row, worker := Worker, stats := #{status_seq := Seq}} =
         lists:nth(K + 1, chryso_pool_page:slots(Pool, Root, Layout)),
     #{root => Row, root_stamp => Stamp, worker => Worker, seq => Seq, now => Now}.
+
+%% Every slot's Root row and page facts from one pool snapshot, and Root's
+%% fence from the same read of its page.
+-spec snapshot(data()) -> snapshot().
+snapshot(#{device := Device, layout := Layout}) ->
+    Pool = bytes(Device:read_pool()),
+    Root = bytes(Device:read_root()),
+    Fence =
+        case chryso_observe:view(chryso_root_page:knowledge(Root, [])) of
+            unknown -> none;
+            #{root_generation := G, seq := S} -> #{root_generation => G, seq => S}
+        end,
+    Slots = [
+        #{slot => K, root => Row, worker => Worker}
+     || #{slot := K, root := Row, worker := Worker} <- chryso_pool_page:slots(Pool, Root, Layout)
+    ],
+    #{slots => Slots, fence => Fence}.
 
 %% Every slot's window and its worker's ack, from one pool snapshot. Root's
 %% page is not needed: the ack and generation are the worker's own.

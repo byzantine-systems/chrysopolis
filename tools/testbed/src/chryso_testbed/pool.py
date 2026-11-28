@@ -574,3 +574,56 @@ def judge_notified(records: Sequence[frames.Frame], n: int) -> list[str]:
             f"hints: hinted is {seen.get('hints', {}).get('hinted')}, expected at least 1"
         )
     return problems
+
+
+#: The lifecycle script's steps (`chryso_pool:lifecycle/4`), in order.
+LIFECYCLE_STEPS = ("assign", "ready", "echo", "release", "replay")
+
+
+def lifecycle_steps() -> dict[str, dict[str, str]]:
+    """Every step's fixed fields for a run in which the slot lifecycle
+    committed and started the slot itself, judged it ready only once the
+    worker's own page was ready, served an echo through the dispatcher, and
+    drained on release. `slot`, `phases`, `waited` and the generations are
+    the run's own: the generation is checked against the worker's page."""
+    return {
+        "assign": {"result": "assigned"},
+        "ready": {"phase": "ready", "worker_phase": "ready"},
+        "echo": {"answer": "ok", "payload": "match"},
+        "release": {"result": "released", "phase": "draining"},
+        "replay": {"result": "match"},
+    }
+
+
+def judge_lifecycle(records: Sequence[frames.Frame]) -> list[str]:
+    """What separates the probe's records from a lifecycle that only calls a
+    slot ready on the join: every step once with its fixed fields, and the
+    worker's page at the slot's own generation when `ready` was first seen."""
+    problems: list[str] = []
+    seen: dict[str, dict[str, str]] = {}
+    for record in records:
+        fields = dict(record.fields)
+        if record.kind not in LIFECYCLE_STEPS:
+            problems.append(f"{record.kind} record: {fields}")
+            continue
+        if record.kind in seen:
+            problems.append(f"{record.kind}: reported twice")
+        seen[record.kind] = fields
+    table = lifecycle_steps()
+    for step in LIFECYCLE_STEPS:
+        got = seen.get(step)
+        if got is None:
+            problems.append(f"{step}: missing")
+            continue
+        for key, value in table[step].items():
+            if got.get(key) != value:
+                problems.append(f"{step}: {key} is {got.get(key)}, expected {value}")
+    ready = seen.get("ready", {})
+    generation = number(ready.get("generation"))
+    if generation is None or generation < 1:
+        problems.append(f"ready: generation is {ready.get('generation')}, expected at least 1")
+    elif number(ready.get("worker_generation")) != generation:
+        problems.append(
+            f"ready: worker_generation is {ready.get('worker_generation')}, expected {generation}"
+        )
+    return problems

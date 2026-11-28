@@ -53,6 +53,7 @@ from chryso_testbed.pool import (
     fixture_steps,
     fixture_wants,
     judge,
+    judge_lifecycle,
     judge_notified,
     judge_requests,
 )
@@ -99,11 +100,13 @@ def slot_records(result: frames.Pass) -> Sequence[frames.Frame]:
     return [f for f in result.frames if f.kind != "verdict"]
 
 
-def slot_events(pool: Pool) -> str:
-    """Any Root line about a slot child other than the fixture's starts: a
-    fault, hold, restart, give-up or stop of a worker is a failure here."""
+def slot_events(pool: Pool, allowed: Sequence[str] = ("ctl-start",)) -> str:
+    """Any Root line about a slot child other than the allowed words (the
+    fixture's starts by default): a fault, hold, restart, give-up or, unless
+    allowed, a stop of a worker is a failure here."""
     children = "|".join(str(c) for c in pool.children())
-    return rf"ROOT\|(?!ctl-start\|)[a-z-]+\|child=(?:{children})(?:\||\r|$)"
+    words = "|".join(re.escape(w) for w in allowed)
+    return rf"ROOT\|(?!(?:{words})\|)[a-z-]+\|child=(?:{children})(?:\||\r|$)"
 
 
 async def run_pool_readiness(ctx: Context, m: Machine) -> None:
@@ -363,3 +366,75 @@ async def pool_busy_negative(ctx: Context) -> None:
     if re.search(required, got) is None:
         raise ScenarioFailure(f"pool-image without a tick did not fail as predicted: {got}")
     ctx.record("pool-busy-negative", predicted=required, got=got)
+
+
+#: The lifecycle probe's workload reference (any 64-bit value the worker sees).
+LIFECYCLE_REF = 4242
+
+
+async def run_pool_lifecycle(ctx: Context, m: Machine) -> None:
+    pool = ctx.abi.pool
+    if pool is None:
+        raise ScenarioFailure("the ABI names no pool")
+    async with ctx.step("fixture"), asyncio.timeout(400):
+        end = await m.console.wait(FIXTURE_END)
+        if "|done" not in end.text:
+            raise m.console.fail(f"the fixture stopped: {end.text}")
+    await booted(ctx, m)
+    small = pool.classes[0].count
+    large = pool.slots - small
+    starts_before = len(m.console.findall(r"ROOT\|ctl-start\|child="))
+    call = f"chryso_pool:lifecycle(life, {{{small}, {large}}}, {pool.child_base}, {LIFECYCLE_REF})."
+    async with ctx.step("lifecycle"), asyncio.timeout(readiness_deadline(pool) + 240):
+        result = await probes.run(m, call, "POOL.LIFE")
+        records = slot_records(result)
+        problems = judge_lifecycle(records)
+        if problems:
+            raise m.console.fail(f"the lifecycle broke a rule: {problems}")
+    assign = next(dict(r.fields) for r in records if r.kind == "assign")
+    child = pool.child_base + int(assign["slot"])
+    starts = m.console.findall(rf"ROOT\|ctl-start\|child={child}(?:\||\r|$)")
+    if len(m.console.findall(r"ROOT\|ctl-start\|child=")) <= starts_before or not starts:
+        raise m.console.fail(f"no ctl-start from the lifecycle for child {child}")
+    ready = next(dict(r.fields) for r in records if r.kind == "ready")
+    ctx.record("lifecycle", slot=assign["slot"], **ready)
+
+
+@registry.scenario("pool-lifecycle-smoke", group=GROUP, timeout=1500)
+async def pool_lifecycle(ctx: Context) -> None:
+    """The slot lifecycle commits and starts a slot itself, calls it ready only
+    once its worker is, and an echo goes end to end through the dispatcher."""
+    pool = ctx.abi.pool
+    if pool is None:
+        raise ScenarioFailure("the ABI names no pool")
+    failures = [*default_failures(ctx.abi), slot_events(pool, ("ctl-start", "ctl-stop"))]
+    async with ctx.boot("pool-image", failures=failures) as m:
+        await run_pool_lifecycle(ctx, m)
+
+
+@registry.scenario("pool-lifecycle-negative", group="isolated", timeout=1500)
+async def pool_lifecycle_negative(ctx: Context) -> None:
+    """A lifecycle that calls a slot ready when Root accepts its START (the
+    disk-nc-early-ready disk) must fail: the next snapshot contradicts the
+    early ready, so the slot faults into backoff and quarantine."""
+    pool = ctx.abi.pool
+    if pool is None:
+        raise ScenarioFailure("the ABI names no pool")
+    # An early ready lasts only until the next snapshot, which still shows
+    # Root's row below the new generation: the slot reads as faulted, backs
+    # off, and after repeated early readies is quarantined. That fault loop
+    # is what the guest shows (FINDINGS: the first prediction, a ready slot
+    # seen with a booting worker, never occurs, since the polls miss it).
+    required = r"ready: phase is (?:backoff|quarantined), expected ready"
+    got = "passed"
+    failures = [*default_failures(ctx.abi), slot_events(pool, ("ctl-start", "ctl-stop"))]
+    async with ctx.boot(
+        "pool-image", disk=ctx.settings.disks["nc-early-ready"], failures=failures
+    ) as m:
+        try:
+            await run_pool_lifecycle(ctx, m)
+        except ScenarioFailure as failure:
+            got = str(failure).split("\n", 1)[0]
+    if re.search(required, got) is None:
+        raise ScenarioFailure(f"the early-ready lifecycle did not fail as predicted: {got}")
+    ctx.record("pool-lifecycle-negative", predicted=required, got=got)

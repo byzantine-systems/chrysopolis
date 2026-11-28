@@ -9,7 +9,9 @@ crash. Waits poll Root a bounded number of times, since Root publishes no
 completion notification.
 """.
 
--export([want/3, rewant/2, absorb/3, held_want/2, look/2, replay/1, ensure/0, load_modules/0]).
+-export([
+    want/3, rewant/2, absorb/3, held_want/2, look/2, replay/1, ensure/0, ensure/1, load_modules/0
+]).
 
 -define(APPS, [
     {chryso_core, "/lib/chryso_core/ebin"},
@@ -217,6 +219,14 @@ applied and the probes' bounded waits cover the defaults.
 """.
 -spec ensure() -> ok.
 ensure() ->
+    ensure([]).
+
+-doc """
+`ensure/0` with `Extra` settings applied on top of the probe's own before
+the application starts (the pool, for `chryso_pool:lifecycle/4`).
+""".
+-spec ensure([{atom(), term()}]) -> ok.
+ensure(Extra) ->
     ok = load_modules(),
     ok = quiet_domain(),
     case lists:keymember(chryso_orchestrator, 1, application:which_applications()) of
@@ -224,7 +234,8 @@ ensure() ->
             ok;
         false ->
             lists:foreach(
-                fun({K, V}) -> ok = application:set_env(chryso_orchestrator, K, V) end, ?ENV
+                fun({K, V}) -> ok = application:set_env(chryso_orchestrator, K, V) end,
+                ?ENV ++ Extra
             ),
             {ok, _Started} = application:ensure_all_started(chryso_orchestrator),
             ok

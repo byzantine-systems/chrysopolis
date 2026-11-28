@@ -16,6 +16,7 @@
         chryso_slot_sup,
         chryso_slot_keeper,
         chryso_pool_operator,
+        chryso_pool_fleet,
         chryso_dispatch
     ]},
     {applications, [kernel, stdlib, chryso_core, chryso_abi]},
@@ -35,6 +36,7 @@
         chryso_orchestrator_sup,
         chryso_pool_device,
         chryso_pool_files,
+        chryso_pool_identity,
         chryso_pool_page,
         chryso_pool_port,
         chryso_pool_sup,
@@ -43,6 +45,7 @@
         chryso_root_page,
         chryso_root_port,
         chryso_slot_adapter,
+        chryso_slot_fleet_adapter,
         chryso_slot_keeper,
         chryso_slot_sup,
         chryso_slots

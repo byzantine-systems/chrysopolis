@@ -15,11 +15,16 @@ Calls time out after 5 seconds. A slot whose controller is down answers
 `unknown` to `status/0` and `describe/1`, and `false` to `deployed/2`.
 """.
 
--export([start_slot/2, slot_spec/2, operator_spec/1, name/1, slots/1]).
+-export([start_slot/2, slot_spec/2, operator_spec/1, fleet_spec/1, name/1, slots/1]).
 -export([status/0, describe/1, want/3, revive/1, deployed/2]).
--export_type([config/0]).
+-export([assign/2, release/1, reclaim/1, fleet/0, fleet_replay/0, ready_routes/1]).
+-export_type([config/0, fleet_config/0]).
 
 -define(OPERATOR, chryso_pool_operator).
+-define(FLEET, chryso_pool_fleet).
+%% How long one START, STOP or commit may take before its outcome is
+%% settled by the next snapshot.
+-define(COMMAND_MS, 2000).
 -define(TIMEOUT, 5000).
 -define(READ_DEADLINE_MS, 2000).
 -define(RING, 64).
@@ -42,9 +47,22 @@ the pool degraded.
     scan_ms => non_neg_integer(),
     %% Overrides of the dispatcher's defaults (chryso_pool_sup).
     dispatch => map(),
+    %% The slot lifecycle's disruption budgets (chryso_budget), default one
+    %% release at a time.
+    disruption => [map()],
     start_deadline_ms := pos_integer(),
     backoff := chryso_backoff:config(),
     degraded_percent := 0..100
+}.
+
+-doc "The part of the pool's config the slot lifecycle reads.".
+-type fleet_config() :: #{
+    layout := chryso_pool_page:layout(),
+    start_deadline_ms := pos_integer(),
+    backoff := chryso_backoff:config(),
+    resync_ms := pos_integer(),
+    disruption => [map()],
+    atom() => term()
 }.
 
 -doc "Slot `K`'s controller, for the slot supervisor.".
@@ -91,6 +109,86 @@ operator_spec(Config) ->
         ring => ?RING,
         intent_key => none
     }.
+
+-doc """
+The engine spec of the slot lifecycle (`chryso_slot_fleet`), registered as
+`chryso_pool_fleet`: the layout's classes, the start deadline and the
+backoff the operator uses, and the disruption budgets.
+""".
+-spec fleet_spec(Config :: fleet_config()) -> chryso_controller:spec().
+fleet_spec(#{layout := #{classes := Classes, child_base := Base}} = Config) ->
+    #{
+        mod => chryso_slot_fleet,
+        params => #{
+            classes => Classes,
+            life => #{
+                start_deadline_ms => maps:get(start_deadline_ms, Config),
+                command_ms => ?COMMAND_MS,
+                backoff => maps:get(backoff, Config)
+            },
+            budgets => maps:get(disruption, Config, [#{limit => {count, 1}, window => always}])
+        },
+        adapter => chryso_slot_fleet_adapter,
+        adapter_params => #{classes => Classes, child_base => Base},
+        resync_ms => maps:get(resync_ms, Config),
+        read_deadline_ms => ?READ_DEADLINE_MS,
+        ring => ?RING,
+        intent_key => none
+    }.
+
+-doc """
+Place workload `Ref` (a 64-bit reference the worker sees) on the lowest
+unassigned slot of `Class`: `{assigned, K}`, or `{error, no_slot | conflict}`.
+The slot is ready only once Root runs it and its worker reports the
+identity committed for it (`fleet/0` shows when).
+""".
+-spec assign(Ref :: non_neg_integer(), Class :: non_neg_integer()) ->
+    {assigned, non_neg_integer()} | {error, atom()}.
+assign(Ref, Class) ->
+    chryso_controller:intent(?FLEET, {assign, Ref, Class}, ?TIMEOUT).
+
+-doc "Release workload `Ref`'s slot to draining, within the disruption budget.".
+-spec release(Ref :: non_neg_integer()) -> {released, non_neg_integer()} | {error, atom()}.
+release(Ref) ->
+    chryso_controller:intent(?FLEET, {release, Ref}, ?TIMEOUT).
+
+-doc "Return quarantined slot `K` to unassigned.".
+-spec reclaim(K :: non_neg_integer()) -> {reclaimed, non_neg_integer()} | {error, atom()}.
+reclaim(K) ->
+    chryso_controller:intent(?FLEET, {reclaim, K}, ?TIMEOUT).
+
+-doc "Every slot's lifecycle view, or `unknown` when the fleet is down.".
+-spec fleet() -> #{non_neg_integer() => map()} | unknown.
+fleet() ->
+    try
+        chryso_slot_fleet:view(chryso_controller:model(?FLEET, ?TIMEOUT))
+    catch
+        exit:_ -> unknown
+    end.
+
+-doc "Refold the fleet's decision log through its pure step.".
+-spec fleet_replay() -> term().
+fleet_replay() ->
+    chryso_controller:replay(?FLEET, ?TIMEOUT).
+
+-doc """
+The slots the lifecycle has ready, as `chryso_route` routes them, given
+each slot's class: none when the fleet is down.
+""".
+-spec ready_routes(Classes :: [non_neg_integer()]) -> [chryso_route:route()].
+ready_routes(Classes) ->
+    case report(?FLEET) of
+        #{conditions := Conds} ->
+            lists:sort([
+                #{slot => K, class => lists:nth(K + 1, Classes), generation => G}
+             || K := C <- Conds,
+                is_integer(K),
+                #{status := true, observed_generation := G} <- [chryso_cond:get(ready, C)],
+                G > 0
+            ]);
+        unknown ->
+            []
+    end.
 
 -doc """
 The registered name of slot `K`'s controller. Slots come from a validated

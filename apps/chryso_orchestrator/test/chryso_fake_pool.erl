@@ -299,7 +299,14 @@ command(?CHRYSO_POOL_OP_COMMIT_IDENTITY, K, G, Body, _Now, #{slots := Slots} = S
             {stale, 0, 0, 0, S};
         true ->
             Slot1 = Slot#{
-                identity := #{generation => G, crc => Ref, round => 0, valid => true},
+                %% Sealed as beam_server seals it, so a lifecycle's readiness
+                %% join sees the CRC it committed.
+                identity := #{
+                    generation => G,
+                    crc => chryso_pool_identity:crc(K, maps:get(class, Slot), G, Ref),
+                    round => 0,
+                    valid => true
+                },
                 requests := chryso_journal:new(G, ?CAPACITY, ?RESERVE),
                 bodies := #{},
                 request_ack := 0

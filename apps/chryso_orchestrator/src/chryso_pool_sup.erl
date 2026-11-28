@@ -6,7 +6,10 @@ The pool, `rest_for_one`, in dependency order:
 2. `chryso_slot_sup`, the slot controllers, which read and bump through it.
 3. `chryso_slot_keeper`, which starts and watches them.
 4. `chryso_pool_operator`, which keeps one controller per slot through it.
-5. `chryso_dispatch`, which routes work to deployed slots through the port.
+5. `chryso_pool_fleet`, the slot lifecycle (`chryso_slot_fleet`): which
+   workload runs where, committed and started through the ports.
+6. `chryso_dispatch`, which routes work to the slots the lifecycle has
+   ready.
 
 A port crash restarts everything after it, each controller starting again
 from what it reads. A keeper crash restarts the keeper and the operator, and
@@ -58,6 +61,14 @@ init(#{device := Device, layout := Layout} = Config) ->
             shutdown => 2000
         },
         #{
+            id => chryso_pool_fleet,
+            start =>
+                {chryso_controller, start_link, [
+                    chryso_pool_fleet, chryso_slots:fleet_spec(Config)
+                ]},
+            shutdown => 2000
+        },
+        #{
             id => chryso_dispatch,
             start => {chryso_dispatch, start_link, [dispatch(Config)]},
             shutdown => 2000
@@ -78,6 +89,6 @@ dispatch(#{layout := #{classes := Classes}} = Config) ->
         max_pending => 256,
         drain_ms => 20,
         routes_ms => 250,
-        routes => fun() -> chryso_dispatch:deployed_routes(Classes) end
+        routes => fun() -> chryso_slots:ready_routes(Classes) end
     },
     maps:merge(Defaults, maps:get(dispatch, Config, #{})).
