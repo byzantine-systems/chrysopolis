@@ -9,8 +9,10 @@ restart path is reached often.
 -export([
     prop_fenced_idempotence/0,
     prop_stale_has_no_effect/0,
-    prop_only_accepted_restarts_act/0,
-    prop_tallies_add_up/0
+    prop_only_accepted_commands_act/0,
+    prop_tallies_add_up/0,
+    prop_one_generation_one_start/0,
+    prop_stop_names_the_incarnation/0
 ]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
@@ -18,6 +20,10 @@ restart path is reached often.
 -define(RESTART, 2).
 -define(PRESENT, 16#2f).
 -define(DRIVERS, 16#0f).
+-define(START, 3).
+-define(STOP, 4).
+%% Slots 6..9, present only in slot_view/0.
+-define(SLOTS, 16#3c0).
 
 %% After complete/2, the same opcode and words get already_done with the
 %% stored values and no second action.
@@ -58,17 +64,69 @@ prop_stale_has_no_effect() ->
         end
     ).
 
-%% Only an accepted restart_child carries an action.
-prop_only_accepted_restarts_act() ->
+%% Only an accepted restart_child, start_slot or stop_child carries an
+%% action, and the action matches its opcode.
+prop_only_accepted_commands_act() ->
     ?FORALL(
         {View, Op, Args},
-        {view(any), opcode(), args()},
+        {oneof([view(any), slot_view()]), opcode(), args()},
         begin
             {D, _} = chryso_root_command:decide(
                 chryso_root_command:new(bucket()), View, Op, Args, 1000, true
             ),
             #{action := Action, result := Result} = D,
-            collect(Result, Action =:= none orelse (Op =:= ?RESTART andalso Result =:= ok))
+            Matches =
+                case Action of
+                    none -> true;
+                    {restart, _} -> Op =:= ?RESTART;
+                    {start_slot, _, _} -> Op =:= ?START;
+                    {stop_slot, _} -> Op =:= ?STOP
+                end,
+            collect(Result, Matches andalso (Action =:= none orelse Result =:= ok))
+        end
+    ).
+
+%% A start acts only on a stopped slot at a generation newer than the
+%% slot's. Folding accepted starts and stops over a slot's record, the
+%% generations of the accepted starts strictly increase, so none repeats.
+prop_one_generation_one_start() ->
+    ?FORALL(
+        Calls,
+        list({oneof([?START, ?STOP]), integer(6, 10), generation_menu()}),
+        begin
+            {_, _, Starts} = lists:foldl(fun slot_call/2, {slot_view(), 1000, []}, Calls),
+            PerSlot = maps:groups_from_list(
+                fun({C, _}) -> C end, fun({_, G}) -> G end, lists:reverse(Starts)
+            ),
+            aggregate(
+                [length(Starts) > 0],
+                lists:all(fun(Gens) -> increasing(Gens) end, maps:values(PerSlot))
+            )
+        end
+    ).
+
+%% A stop acts only on a running slot and only at its own generation.
+prop_stop_names_the_incarnation() ->
+    ?FORALL(
+        {Slot, Started, Asked},
+        {integer(6, 9), integer(1, 5), generation_menu()},
+        begin
+            View0 = slot_view(),
+            View = put_record(View0, Slot, #{
+                state => live, lifetime => 0, slot_generation => Started
+            }),
+            {D, _} = chryso_root_command:decide(
+                chryso_root_command:new(bucket()),
+                View,
+                ?STOP,
+                slot_args(View, Slot, Asked),
+                1000,
+                true
+            ),
+            case Asked =:= Started of
+                true -> maps:get(action, D) =:= {stop_slot, Slot};
+                false -> maps:with([result, action], D) =:= #{result => stale, action => none}
+            end
         end
     ).
 
@@ -96,6 +154,37 @@ prop_tallies_add_up() ->
             A + L + R =:= length(Calls)
         end
     ).
+
+%% --- slot helpers -----------------------------------------------------------------
+
+slot_call({Op, Slot, Gen}, {View, Now, Starts}) ->
+    {D, _} = chryso_root_command:decide(
+        chryso_root_command:new(bucket()), View, Op, slot_args(View, Slot, Gen), Now, true
+    ),
+    case maps:get(action, D) of
+        {start_slot, C, G} ->
+            #{lifetime := L} = maps:get(C, maps:get(records, View)),
+            View1 = put_record(View, C, #{state => live, lifetime => L, slot_generation => G}),
+            {bump(View1), Now + 1, [{C, G} | Starts]};
+        {stop_slot, C} ->
+            Record = maps:get(C, maps:get(records, View)),
+            {bump(put_record(View, C, Record#{state := stopped})), Now + 1, Starts};
+        none ->
+            {View, Now + 1, Starts}
+    end.
+
+slot_args(#{generation := G, seq := Seq}, Slot, Gen) ->
+    [Slot, G, Seq, Gen].
+
+put_record(#{records := Records} = View, Slot, Record) ->
+    View#{records := Records#{Slot => Record}}.
+
+%% Every completed command publishes, so the next observation is newer.
+bump(#{seq := Seq} = View) ->
+    View#{seq := Seq + 2}.
+
+increasing([A, B | Rest]) -> A < B andalso increasing([B | Rest]);
+increasing(_) -> true.
 
 %% --- generators -----------------------------------------------------------------
 
@@ -125,6 +214,37 @@ view(Liveness) ->
             ])
         }
     ).
+
+%% Boundary values around the generations a slot reaches here.
+generation_menu() ->
+    frequency([{3, integer(0, 6)}, {1, 16#FFFFFFFFFFFFFFFF}]).
+
+%% The base view plus slots 6..9, all stopped at generation 0.
+slot_view() ->
+    #{records := Records} = View = base_view(),
+    Slots = maps:from_list([
+        {C, #{state => stopped, lifetime => 0, slot_generation => 0}}
+     || C <- lists:seq(6, 9)
+    ]),
+    View#{
+        present := ?PRESENT bor ?SLOTS,
+        records := maps:merge(Records, Slots),
+        slots => ?SLOTS,
+        slot_entry => 16#200000
+    }.
+
+base_view() ->
+    #{
+        abi => 1,
+        generation => 1,
+        incarnation => 1,
+        cntfrq => 62500000,
+        seq => 2,
+        publishing => true,
+        present => ?PRESENT,
+        drivers => ?DRIVERS,
+        records => maps:from_list([{C, #{state => live, lifetime => 0}} || C <- lists:seq(0, 5)])
+    }.
 
 state(live) -> live;
 state(any) -> frequency([{4, live}, {1, gone}]).

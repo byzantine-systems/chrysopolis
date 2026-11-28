@@ -17,8 +17,10 @@ typedef enum : uint8_t {
   class_handshake,
   class_barrier,
   class_preconditioned,
-  /* Refused until B6 declares pool slots; a placeholder grants nothing. */
-  class_slot,
+  class_slot_start,
+  class_slot_stop,
+  /* Declared but not served yet (resume, reclaim): refused, grants nothing. */
+  class_refused,
 } opcode_class;
 
 typedef struct {
@@ -33,10 +35,10 @@ static constexpr size_t opcode_count = chryso_pp_opcode_sync + 1;
 static constexpr opcode_row opcode_rows[opcode_count] = {
     [chryso_pp_opcode_hello] = {class_handshake, 0xe},
     [chryso_pp_opcode_restart_child] = {class_preconditioned, 0},
-    [chryso_pp_opcode_start_slot] = {class_slot, 0},
-    [chryso_pp_opcode_stop_child] = {class_slot, 0},
-    [chryso_pp_opcode_resume_child] = {class_slot, 0},
-    [chryso_pp_opcode_reclaim_slot] = {class_slot, 0},
+    [chryso_pp_opcode_start_slot] = {class_slot_start, 0},
+    [chryso_pp_opcode_stop_child] = {class_slot_stop, 0},
+    [chryso_pp_opcode_resume_child] = {class_refused, 0},
+    [chryso_pp_opcode_reclaim_slot] = {class_refused, 0},
     [chryso_pp_opcode_sync] = {class_barrier, 0xf},
 };
 
@@ -167,6 +169,92 @@ static void decide_restart(const root_command_state *state,
   d->child = child;
 }
 
+/* The stale reply of a slot command: what the caller must observe anew. */
+static void stale_slot(const root_command_view *view,
+                       const root_child_record *record,
+                       root_command_decision *d) {
+  d->result = chryso_ctl_result_stale;
+  d->values[0] = view->root_generation;
+  d->values[1] = view->seq;
+  d->values[2] = record->slot_generation;
+}
+
+/* The checks START_SLOT and STOP_CHILD share, in order: an identical retry,
+ * then the slot id, then publication, then the observed fence. Returns the
+ * slot's record when the opcode's own checks should run, else null with
+ * d->result set. */
+static const root_child_record *
+slot_preconditions(const root_command_state *state,
+                   const root_command_view *view, root_command_decision *d) {
+  if (fence_repeats(state, d->opcode, d->args)) {
+    d->result = chryso_ctl_result_already_done;
+    copy_words(d->values, state->memo_values);
+    return nullptr;
+  }
+  root_child child = {};
+  if (d->args[0] > UINT32_MAX ||
+      !root_child_from_raw((unsigned int)d->args[0], view->child_count,
+                           view->present_mask & view->slot_mask, &child)) {
+    d->result = chryso_ctl_result_bad_arg;
+    return nullptr;
+  }
+  const root_child_record *record = &view->records[child.value];
+  if (!view->publishing || record->state == root_child_gone) {
+    d->result = chryso_ctl_result_refused;
+    return nullptr;
+  }
+  if (d->args[1] != view->root_generation || d->args[2] != view->seq) {
+    stale_slot(view, record, d);
+    return nullptr;
+  }
+  d->child = child;
+  return record;
+}
+
+static void decide_start(const root_command_state *state,
+                         const root_command_view *view,
+                         root_command_decision *d) {
+  const root_child_record *record = slot_preconditions(state, view, d);
+  if (record == nullptr) {
+    return;
+  }
+  /* No entry: resuming at address 0 would fault at once and spend a charge,
+   * as root_restart_decide refuses a driver restart without one. */
+  if (record->state != root_child_stopped || view->slot_entry == 0) {
+    d->result = chryso_ctl_result_refused;
+    return;
+  }
+  /* Strictly newer, so a generation names one incarnation. Generation 0 is
+   * never newer, which keeps it meaning "never started". */
+  if (d->args[3] <= record->slot_generation) {
+    stale_slot(view, record, d);
+    return;
+  }
+  d->result = chryso_ctl_result_ok;
+  d->action = root_command_start_slot;
+}
+
+static void decide_stop(const root_command_state *state,
+                        const root_command_view *view,
+                        root_command_decision *d) {
+  const root_child_record *record = slot_preconditions(state, view, d);
+  if (record == nullptr) {
+    return;
+  }
+  if (record->state != root_child_live) {
+    d->result = chryso_ctl_result_refused;
+    return;
+  }
+  /* Only the incarnation the caller observed: a late STOP meant for an
+   * older generation must not stop a newer one. */
+  if (d->args[3] != record->slot_generation) {
+    stale_slot(view, record, d);
+    return;
+  }
+  d->result = chryso_ctl_result_ok;
+  d->action = root_command_stop_slot;
+}
+
 static void tally(root_command_state *state, chryso_ctl_result result) {
   switch (result) {
   case chryso_ctl_result_ok:
@@ -234,7 +322,13 @@ root_command_decide(root_command_state *state, const root_command_view *view,
   case class_preconditioned:
     decide_restart(state, view, &d);
     break;
-  case class_slot:
+  case class_slot_start:
+    decide_start(state, view, &d);
+    break;
+  case class_slot_stop:
+    decide_stop(state, view, &d);
+    break;
+  case class_refused:
   case class_invalid:
     d.result = chryso_ctl_result_refused;
     break;
@@ -249,6 +343,8 @@ void root_command_complete(root_command_state *state,
   case root_command_none:
     return;
   case root_command_restart:
+  case root_command_start_slot:
+  case root_command_stop_slot:
     break;
   }
   state->fence = root_command_fence_completed;

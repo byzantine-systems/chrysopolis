@@ -88,6 +88,7 @@ pub const traces = [_]Trace{
     .{ .name = "spec_header", .protocol = .spec_bank, .checker = "spec_header", .steps = bank_rewrite, .expect = &.{ .ok, .ok, .ok, .ok, .ok, .ok } },
     // A full ring overwrites its oldest live slot before the head moves past it.
     .{ .name = "journal_full", .protocol = .journal, .checker = "request_journal", .steps = append, .expect = &.{ .ok, .torn, .ok } },
+    .{ .name = "completion_full", .protocol = .journal, .checker = "completion_journal", .steps = append, .expect = &.{ .ok, .torn, .ok } },
     // Below capacity the new slot is outside the window until the head advances.
     .{ .name = "journal_empty", .protocol = .journal, .checker = "request_journal", .start = .empty_journal, .steps = append ++ append, .expect = &.{ .ok, .ok, .ok, .ok, .ok } },
 };
@@ -195,7 +196,9 @@ pub fn apply(protocol: Protocol, page: []u8, step: Step) Error!void {
                     entry.generation = load(u64, page, at(P, "header.generation"));
                     entry.sequence = next;
                     entry.request_id = next;
-                    entry.kind = @intFromEnum(abi.RequestKind.work);
+                    // The journal's own kind: its magic says which side writes it.
+                    const completion = load(u64, page, at(P, "header.magic")) == abi.magic.completion;
+                    entry.kind = if (completion) @intFromEnum(abi.CompletionKind.work) else @intFromEnum(abi.RequestKind.work);
                     entry.payload_length = 3;
                     entry.payload[0..3].* = .{ 1, 2, 3 };
                     @memcpy(page[at(P, "entries") + slot * @sizeOf(E) ..][0..@sizeOf(E)], std.mem.asBytes(&entry));

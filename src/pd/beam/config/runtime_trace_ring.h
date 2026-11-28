@@ -33,6 +33,10 @@ typedef enum : uint8_t {
   runtime_trace_epoll_exit,
   runtime_trace_notified,
   runtime_trace_drain_rearm,
+  runtime_trace_mem_brk,
+  runtime_trace_mem_mmap,
+  runtime_trace_mem_munmap,
+  runtime_trace_mem_mprotect,
   runtime_trace_event_count,
 } runtime_trace_event;
 

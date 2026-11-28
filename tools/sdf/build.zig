@@ -102,6 +102,40 @@ pub fn build(b: *std.Build) void {
         abi.pool.transport.completion.size,
     });
 
+    abi_options.addOption(u8, "pool_child_base", abi.pool.child_base);
+    abi_options.addOption(u8, "pool_beam_channel_base", abi.pool.transport.beam_channel_base);
+    abi_options.addOption([2]u64, "pool_class_counts", .{ abi.pool.classes[0].count, abi.pool.classes[1].count });
+    abi_options.addOption([2]u64, "pool_class_heaps", .{ abi.pool.classes[0].heap_size, abi.pool.classes[1].heap_size });
+    abi_options.addOption([2]u64, "pool_class_stacks", .{ abi.pool.classes[0].stack_size, abi.pool.classes[1].stack_size });
+    abi_options.addOption([2]u8, "pool_class_priorities", .{ abi.pool.classes[0].priority, abi.pool.classes[1].priority });
+    abi_options.addOption([2]u32, "pool_class_budgets", .{ abi.pool.classes[0].budget, abi.pool.classes[1].budget });
+    abi_options.addOption([2]u32, "pool_class_periods", .{ abi.pool.classes[0].period, abi.pool.classes[1].period });
+    abi_options.addOption(u8, "pool_utilisation_max_percent", abi.pool.utilisation_max_percent);
+    abi_options.addOption([]const u8, "pool_elf", abi.pool.elf);
+    abi_options.addOption(u8, "pool_worker_channel", abi.pool.transport.worker_channel);
+    // identity, status, request, completion: the order of pool_beam_base_vaddrs.
+    abi_options.addOption([4]u64, "pool_worker_vaddrs", .{
+        abi.pool.identity.worker_vaddr,
+        abi.pool.status.worker_vaddr,
+        abi.pool.transport.request.worker_vaddr,
+        abi.pool.transport.completion.worker_vaddr,
+    });
+    abi_options.addOption([4][]const u8, "pool_worker_setvars", .{
+        abi.pool.identity.worker_setvar,
+        abi.pool.status.worker_setvar,
+        abi.pool.transport.request.worker_setvar,
+        abi.pool.transport.completion.worker_setvar,
+    });
+    abi_options.addOption(u64, "pool_heap_vaddr", abi.pool.heap.worker_vaddr);
+    abi_options.addOption([]const u8, "pool_heap_setvar", abi.pool.heap.setvar);
+    abi_options.addOption([]const u8, "pool_beam_status_setvar", abi.pool.beam_status_setvar);
+
+    // Test-only: builds whose topology must fail the capacity check. The
+    // shipped generator is built with none, which adds nothing.
+    const CapacityTest = enum { none, overflow, collision };
+    const tool_options = b.addOptions();
+    tool_options.addOption(CapacityTest, "capacity_test", b.option(CapacityTest, "capacity-test", "Plant a capacity violation (tests only)") orelse .none);
+
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("system.zig"),
         .target = target,
@@ -109,6 +143,19 @@ pub fn build(b: *std.Build) void {
     });
     exe_mod.addImport("sdf", sdfgen.module("sdf"));
     exe_mod.addOptions("runtime_abi", abi_options);
+    exe_mod.addOptions("options", tool_options);
+
+    // The pure core's laws. Neither file imports sdfgen, so they also run
+    // under plain `zig test`, which is how the tools-sdf-test check runs them.
+    const test_step = b.step("test", "Run the capacity and profile laws");
+    for ([_][]const u8{ "capacity_test.zig", "profiles.zig" }) |root_file| {
+        const tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path(root_file),
+            .target = target,
+            .optimize = optimize,
+        }) });
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
 
     const exe = b.addExecutable(.{
         .name = "gen-sdf",

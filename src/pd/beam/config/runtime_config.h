@@ -66,6 +66,7 @@ extern uintptr_t beam_heap_start;
  * consumers must treat that as absent rather than dereference it.
  */
 extern uintptr_t root_status_view;
+extern uintptr_t pool_status_view;
 extern uintptr_t orchestrator_spec_start;
 
 /*

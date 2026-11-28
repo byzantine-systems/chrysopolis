@@ -36,6 +36,10 @@ extern void root_status_probe(void) __attribute__((weak));
 extern void spec_fixture_run(void) __attribute__((weak));
 /* Also test-image only: drives Root's PPC commands before ERTS starts. */
 extern void command_fixture_run(void) __attribute__((weak));
+/* Also test-image only: assigns and starts pool slots before ERTS starts. */
+extern void pool_fixture_run(void) __attribute__((weak));
+/* Also test-image only: probes calloc's zero-fill after libc, before ERTS. */
+extern void arena_fixture_run(void) __attribute__((weak));
 
 /* Leftover ready cothreads resume on the next timer tick. */
 static void drain_cothreads(void) {
@@ -54,7 +58,10 @@ static void runtime_libc_init(bool network_enabled) {
     beam_socket_config.tcp_socket_hup = NULL;
     config = &beam_socket_config;
   }
-  libc_init(config, (void *)beam_heap_start, BEAM_HEAP_SIZE);
+  /* No heap: runtime_syscalls_register_memory already gave the arena brk,
+   * mmap, munmap and mprotect, and a heap here would install LionsOS mem.c
+   * over beam_heap instead. */
+  libc_init(config, NULL, 0);
 }
 
 runtime_status_t runtime_lifecycle_start(void) {
@@ -77,11 +84,17 @@ runtime_status_t runtime_lifecycle_start(void) {
   if (command_fixture_run != NULL) {
     command_fixture_run();
   }
+  if (pool_fixture_run != NULL) {
+    pool_fixture_run();
+  }
 
   /* Binding the filesystem precedes libc because libc_init_file installs its
    * syscall path from these globals. Active filesystem work needs cothreads
    * and therefore happens only after thread_init below. */
   runtime_fs_bind();
+  if (!runtime_syscalls_register_memory()) {
+    return RUNTIME_STATUS_CONFIG_HEAP;
+  }
   runtime_libc_init(network_enabled);
   runtime_syscalls_register();
   rng_init();
@@ -107,6 +120,10 @@ runtime_status_t runtime_lifecycle_start(void) {
   /* lwIP comes last among services. Its callbacks need libc and its periodic
    * work needs both the timer and the Microkit event lifecycle. */
   runtime_network_init(network_enabled);
+  /* After libc, cothreads and the filesystem, so calloc works. */
+  if (arena_fixture_run != NULL) {
+    arena_fixture_run();
+  }
   status = runtime_payload_start(network_enabled);
   if (status != RUNTIME_STATUS_OK) {
     return status;

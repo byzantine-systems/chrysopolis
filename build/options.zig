@@ -1,5 +1,17 @@
 const std = @import("std");
 
+/// A worker.elf built wrong on purpose, for a smoke's negative control. No
+/// shipped image stages one.
+pub const WorkerDefect = enum {
+    none,
+    /// accepts an identity naming another slot (WORKER_SKIP_SLOT_CHECK)
+    slot,
+    /// answers rounds during a stall (WORKER_DEFECT_STALL_ECHO)
+    stall_echo,
+    /// never answers while idle (WORKER_DEFECT_IDLE_SILENT)
+    idle_silent,
+};
+
 pub const Options = struct {
     board_dir: []const u8,
     board: []const u8,
@@ -20,6 +32,10 @@ pub const Options = struct {
     tcp_debug: bool,
     diagnostic: bool,
     trace: bool,
+    arena_bump: bool,
+    pool_skip_generation: bool,
+    pool_quiet_publish: bool,
+    worker_defect: WorkerDefect,
 
     pub fn init(b: *std.Build) Options {
         return .{
@@ -42,6 +58,10 @@ pub const Options = struct {
             .tcp_debug = b.option(bool, "tcp-debug", "trace socket state transitions in tcp.c (TCP_DEBUG)") orelse false,
             .diagnostic = b.option(bool, "diagnostic", "build first-party C with ReleaseSafe and warnings as errors") orelse false,
             .trace = b.option(bool, "trace", "build the beam_server wake-path trace and /dev/chrysotrace (CHRYSO_TRACE)") orelse false,
+            .arena_bump = b.option(bool, "arena-bump", "negative control: the beam arena never reuses freed pages (CHRYSO_ARENA_BUMP)") orelse false,
+            .pool_skip_generation = b.option(bool, "pool-skip-generation-check", "negative control: /dev/chrysopool publishes to a slot whatever generation the command names (CHRYSO_POOL_SKIP_GENERATION)") orelse false,
+            .pool_quiet_publish = b.option(bool, "pool-quiet-publish", "fault injector: /dev/chrysopool's publish skips its notification (CHRYSO_POOL_QUIET_PUBLISH)") orelse false,
+            .worker_defect = b.option(WorkerDefect, "worker-defect", "negative control: a worker.elf built wrong on purpose") orelse .none,
         };
     }
 };

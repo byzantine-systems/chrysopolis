@@ -7,7 +7,7 @@
  * VM's hot path. The script walks a fixed step table; each step is one PPC
  * with the result it must get, and a step's precondition words come from the
  * status page or an earlier reply. */
-#include "root_status_reader.h"
+#include "fixture_ppc.h"
 
 #include <chrysopolis/system_abi.h>
 #include <runtime_abi.h>
@@ -24,20 +24,14 @@ static constexpr uint64_t command_fixture_magic = UINT64_C(0x3130584946444d43);
 __attribute__((__section__(".command_fixture_config"),
                used)) volatile uint64_t command_fixture_config = 0;
 
-extern uintptr_t root_status_view;
-
-static chryso_root_status_page fixture_scratch;
 static chryso_root_status_page fixture_status;
 
-static constexpr size_t words = 4;
+static constexpr size_t words = fixture_ppc_words;
 static constexpr unsigned int target = ROOT_CHILD_TIMER;
 
 void command_fixture_run(void);
 
-typedef struct {
-  chryso_ctl_result result;
-  uint64_t values[words];
-} reply;
+typedef fixture_reply reply;
 
 typedef enum : uint8_t {
   /* Argument words as written. */
@@ -91,12 +85,14 @@ static const step script[] = {
      args_literal,
      {ROOT_CHILD_BEAM, 1},
      chryso_ctl_result_refused},
+    /* This image declares no pool, so child_base is not a present slot,
+     * which Root answers as it does any undeclared child. */
     {"slot",
      chryso_pp_opcode_stop_child,
      4,
      args_literal,
      {chryso_pool_child_base, 1},
-     chryso_ctl_result_refused},
+     chryso_ctl_result_bad_arg},
     {"stale",
      chryso_pp_opcode_restart_child,
      4,
@@ -124,45 +120,21 @@ static constexpr uint64_t script_rejected = 7;
 /* More than the bucket holds, so the flood must reach rate_limited. */
 static constexpr size_t flood_limit = 2 * chryso_control_command_rate_tokens;
 
-static void put_dec(uint64_t v) {
-  char buf[21];
-  size_t i = sizeof(buf);
-  buf[--i] = '\0';
-  do {
-    buf[--i] = (char)('0' + v % 10);
-    v /= 10;
-  } while (v != 0);
-  microkit_dbg_puts(&buf[i]);
-}
-
-static void report(const char *name, chryso_ctl_result result, bool ok) {
+static void report(const char *name, uint64_t label, bool ok) {
   microkit_dbg_puts("CMD_FIXTURE|");
   microkit_dbg_puts(name);
   microkit_dbg_puts("|result=");
-  put_dec(result);
+  fixture_put_dec(label);
   microkit_dbg_puts(ok ? "|ok\n" : "|unexpected\n");
 }
 
 static reply call(uint16_t opcode, uint16_t count,
                   const uint64_t args[static words]) {
-  for (size_t i = 0; i < words; i++) {
-    microkit_mr_set((uint8_t)i, args[i]);
-  }
-  const microkit_msginfo info = microkit_ppcall(
-      chryso_control_pp_channel_beam, microkit_msginfo_new(opcode, count));
-  reply r = {.result = (chryso_ctl_result)microkit_msginfo_get_label(info)};
-  if (microkit_msginfo_get_count(info) == words) {
-    for (size_t i = 0; i < words; i++) {
-      r.values[i] = microkit_mr_get((uint8_t)i);
-    }
-  }
-  return r;
+  return fixture_call(opcode, count, args);
 }
 
 static bool read_status(void) {
-  return root_status_read((const chryso_root_status_page *)root_status_view,
-                          &fixture_scratch, &fixture_status,
-                          sizeof(fixture_status), 3) == root_status_read_ok;
+  return fixture_read_status(&fixture_status) == fixture_status_ok;
 }
 
 static void observed(uint64_t args[static words]) {
@@ -179,8 +151,8 @@ static bool values_hold(const step *s, const reply *r, const reply *accepted,
   case args_literal:
     /* Only a HELLO that passed the frame check carries Root's version. */
     if (s->opcode != chryso_pp_opcode_hello ||
-        (r->result != chryso_ctl_result_ok &&
-         r->result != chryso_ctl_result_bad_version)) {
+        (!fixture_result_is(r, chryso_ctl_result_ok) &&
+         !fixture_result_is(r, chryso_ctl_result_bad_version))) {
       return true;
     }
     return r->values[0] == chryso_abi_version &&
@@ -229,9 +201,9 @@ static bool run_script(reply *accepted) {
         fixture_status.children[target].lifetime_count;
     const uint64_t observed_seq = fixture_status.header.seq;
     const reply r = call(s->opcode, s->count, args);
-    const bool ok = r.result == s->expect &&
+    const bool ok = fixture_result_is(&r, s->expect) &&
                     values_hold(s, &r, accepted, observed_count, observed_seq);
-    report(s->name, r.result, ok);
+    report(s->name, r.label, ok);
     if (!ok) {
       return false;
     }
@@ -262,17 +234,17 @@ static void flood(void) {
   reply last = {};
   for (size_t i = 0; i < flood_limit; i++) {
     const reply r = call(chryso_pp_opcode_sync, words, zero);
-    if (r.result == chryso_ctl_result_rate_limited) {
+    if (fixture_result_is(&r, chryso_ctl_result_rate_limited)) {
       const bool ok = syncs > 0 && last.values[1] == script_accepted + syncs &&
                       last.values[2] == 0 && last.values[3] == script_rejected;
-      report("flood", r.result, ok);
+      report("flood", r.label, ok);
       microkit_dbg_puts("CMD_FIXTURE|syncs=");
-      put_dec(syncs);
+      fixture_put_dec(syncs);
       microkit_dbg_puts("\n");
       return;
     }
-    if (r.result != chryso_ctl_result_ok) {
-      report("flood-sync", r.result, false);
+    if (!fixture_result_is(&r, chryso_ctl_result_ok)) {
+      report("flood-sync", r.label, false);
       return;
     }
     syncs++;
@@ -285,11 +257,13 @@ void command_fixture_run(void) {
   if (command_fixture_config != command_fixture_magic) {
     return;
   }
-  if (root_status_view != chryso_control_status_beam_vaddr) {
+  switch (fixture_read_status(&fixture_status)) {
+  case fixture_status_ok:
+    break;
+  case fixture_status_unmapped:
     microkit_dbg_puts("CMD_FIXTURE|invalid-map\n");
     return;
-  }
-  if (!read_status()) {
+  case fixture_status_unreadable:
     microkit_dbg_puts("CMD_FIXTURE|status-unreadable\n");
     return;
   }

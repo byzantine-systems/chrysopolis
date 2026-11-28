@@ -158,6 +158,13 @@ pub const Pool = struct {
     child_base: u8,
     slots: u8,
     beam_window_stride: u64,
+    // The most CPU the whole pool may claim, as a percentage of the one core:
+    // the sum over slots of budget over period. Workers run above beam_server,
+    // so a pool that could claim the whole core would starve its controller.
+    utilisation_max_percent: u8,
+    // beam_server's symbol for slot 0's status page. The other slots sit at
+    // the ABI stride from it, and a zero value means the image has no pool.
+    beam_status_setvar: []const u8,
     classes: [2]WorkerClass,
     identity: WorkerRegion,
     status: WorkerRegion,
@@ -257,9 +264,12 @@ pub const values: Contract = .{
         .child_base = 6,
         .slots = 16,
         .beam_window_stride = 0x10000,
+        .utilisation_max_percent = 50,
+        .beam_status_setvar = "pool_status_view",
+        // 12 x 80/4000 + 4 x 250/4000 is 49% of the core.
         .classes = .{
-            .{ .name = "small", .count = 12, .priority = 40, .budget = 1000, .period = 4000, .heap_size = 4194304, .stack_size = 65536 },
-            .{ .name = "large", .count = 4, .priority = 60, .budget = 2000, .period = 4000, .heap_size = 16777216, .stack_size = 131072 },
+            .{ .name = "small", .count = 12, .priority = 40, .budget = 80, .period = 4000, .heap_size = 4194304, .stack_size = 65536 },
+            .{ .name = "large", .count = 4, .priority = 60, .budget = 250, .period = 4000, .heap_size = 16777216, .stack_size = 131072 },
         },
         .identity = .{
             .size = 4096,
@@ -530,6 +540,19 @@ fn checkVSpace(mappings: []const Mapping, diagnostic: *Diagnostic) !void {
 
 // These declarations describe VSpaces, not SDF mappings. Inspect the generated
 // SDF and Microkit report before using the regions.
+/// The pool's claim on the core in basis points (1/100 of a percent), each
+/// class rounded up so the bound is never understated. Needs every period
+/// nonzero, which validateSemantics checks first. The widest term,
+/// 255 x maxInt(u32) x 10000, fits u64.
+pub fn poolUtilisationBasisPoints(pool: Pool) u64 {
+    var total: u64 = 0;
+    for (pool.classes) |class| {
+        const claimed = @as(u64, class.count) * class.budget * 10_000;
+        total += (claimed + class.period - 1) / class.period;
+    }
+    return total;
+}
+
 pub fn validateSemantics(contract: Contract, diagnostic: *Diagnostic) !void {
     diagnostic.* = .{};
     const pool = contract.pool;
@@ -667,6 +690,10 @@ pub fn validateSemantics(contract: Contract, diagnostic: *Diagnostic) !void {
     }
     if (class_total != pool.slots)
         return reject(diagnostic, "pool.classes", "sum of class counts equals slots");
+    if (pool.utilisation_max_percent == 0 or pool.utilisation_max_percent > 100)
+        return reject(diagnostic, "pool.utilisation_max_percent", "a percentage of one core");
+    if (poolUtilisationBasisPoints(pool) > @as(u64, pool.utilisation_max_percent) * 100)
+        return reject(diagnostic, "pool.classes", "pool utilisation fits utilisation_max_percent");
     if (pool.runtime_profile.wamr_slots == 0 or pool.runtime_profile.wamr_slots > pool.slots)
         return reject(diagnostic, "pool.runtime_profile.wamr_slots", "WAMR slots fit worker pool");
 
@@ -752,4 +779,37 @@ test "new control and pool geometry is required" {
     bad = values;
     bad.pool.transport.journal_entries = 16;
     try std.testing.expectError(error.InvalidJournalGeometry, validate(bad));
+}
+
+test "the pool may not claim the core its controller runs on" {
+    // 12 x 80/4000 + 4 x 250/4000.
+    try std.testing.expectEqual(@as(u64, 4900), poolUtilisationBasisPoints(values.pool));
+    var diagnostic: Diagnostic = .{};
+    try validateSemantics(values, &diagnostic);
+
+    // The budgets this pool had before the bound existed claimed 500% of the core.
+    var bad = values;
+    bad.pool.classes[0].budget = 1000;
+    bad.pool.classes[1].budget = 2000;
+    try std.testing.expectEqual(@as(u64, 50_000), poolUtilisationBasisPoints(bad.pool));
+    try std.testing.expectError(error.InvalidSemanticAbi, validateSemantics(bad, &diagnostic));
+    try std.testing.expectEqualStrings("pool utilisation fits utilisation_max_percent", diagnostic.invariant);
+
+    // The boundary: 260 per large slot is exactly 50%, 261 is over.
+    var edge = values;
+    edge.pool.classes[1].budget = 260;
+    try std.testing.expectEqual(@as(u64, 5000), poolUtilisationBasisPoints(edge.pool));
+    try validateSemantics(edge, &diagnostic);
+    edge.pool.classes[1].budget = 261;
+    try std.testing.expectError(error.InvalidSemanticAbi, validateSemantics(edge, &diagnostic));
+
+    // A share that is not a whole basis point rounds up, never down.
+    edge = values;
+    edge.pool.classes[1] = .{ .name = "large", .count = 1, .priority = 60, .budget = 1, .period = 3, .heap_size = 16777216, .stack_size = 131072 };
+    edge.pool.classes[0].count = 15;
+    try std.testing.expectEqual(@as(u64, 15 * 200 + 3334), poolUtilisationBasisPoints(edge.pool));
+
+    bad = values;
+    bad.pool.utilisation_max_percent = 0;
+    try std.testing.expectError(error.InvalidSemanticAbi, validateSemantics(bad, &diagnostic));
 }

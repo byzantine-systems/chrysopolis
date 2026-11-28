@@ -61,6 +61,20 @@ pub const headers = [_]Header{
         .summary = "Control plane and worker pool topology from the typed system ABI.\n * runtime_abi.h keeps the pre-orchestration constants; nothing here repeats them.",
         .kind = .system,
     },
+    .{
+        .name = "beam_memory.h",
+        .guard = "CHRYSOPOLIS_BEAM_MEMORY_H",
+        .summary = "beam_server's arena counters, read by BEAM through /dev/chrysomem, and\n * the extra ERTS flags a test image patches into beam_server.",
+        .records = &.{ "ArenaStatus", "ErtsArg", "ErtsArgs" },
+        .checkers = &.{ "arena_status", "erts_args" },
+    },
+    .{
+        .name = "pool_control.h",
+        .guard = "CHRYSOPOLIS_POOL_CONTROL_H",
+        .summary = "Pool commands and replies, written and read by BEAM through\n * /dev/chrysopool and decided inside beam_server.",
+        .records = &.{ "PoolCommand", "PoolReply", "PoolEmptyBody", "PoolCommitBody", "PoolAckBody" },
+        .checkers = &.{ "pool_command", "pool_reply", "pool_empty_body", "pool_commit_body", "pool_ack_body", "pool_publish_body" },
+    },
 };
 
 comptime {
@@ -161,7 +175,9 @@ fn writeCommon(w: *Writer) Writer.Error!void {
 
     for (d.enums) |enumeration| {
         if (!enumeration.wire and !std.mem.eql(u8, enumeration.name, "AbiReject") and
-            !std.mem.eql(u8, enumeration.name, "SlotEvent")) continue;
+            !std.mem.eql(u8, enumeration.name, "SlotEvent") and
+            !std.mem.eql(u8, enumeration.name, "RequestState") and
+            !std.mem.eql(u8, enumeration.name, "RequestEvent")) continue;
         if (std.mem.eql(u8, enumeration.name, "AbiReject"))
             try w.writeAll("/* A decoder verdict, never a byte in a wire record. */\n")
         else if (!enumeration.wire)
@@ -209,6 +225,23 @@ fn writeCommon(w: *Writer) Writer.Error!void {
     , .{d.transitions.len});
     for (d.transitions) |transition| {
         try w.print("    {{.from = chryso_slot_phase_{s}, .to = chryso_slot_phase_{s}, .event = chryso_slot_event_{s}}},\n", .{ transition.from, transition.to, transition.event });
+    }
+    try w.print(
+        \\}};
+        \\
+        \\typedef struct chryso_request_transition {{
+        \\  chryso_request_state from;
+        \\  chryso_request_state to;
+        \\  chryso_request_event event;
+        \\}} chryso_request_transition;
+        \\
+        \\/* Every legal request edge; (from, event) is unique and no row leaves a
+        \\ * terminal state (completed, cancelled, expired, unknown). */
+        \\static const chryso_request_transition chryso_request_transitions[{d}] = {{
+        \\
+    , .{d.request_transitions.len});
+    for (d.request_transitions) |transition| {
+        try w.print("    {{.from = chryso_request_state_{s}, .to = chryso_request_state_{s}, .event = chryso_request_event_{s}}},\n", .{ transition.from, transition.to, transition.event });
     }
     try w.writeAll(
         \\};
@@ -529,6 +562,50 @@ fn writeChecker(w: *Writer, checker: checks.Checker) Writer.Error!void {
         start = end;
     }
     try w.writeAll("  return chryso_abi_reject_ok;\n}\n\n");
+    if (journalWindow(checker)) |window| try writeJournalParts(w, checker, window);
+}
+
+/// The journal window a checker walks, or null for any other checker.
+fn journalWindow(checker: checks.Checker) ?checks.Window {
+    for (checker.rules) |rule| switch (rule.scope) {
+        .window => |window| if (window.mode == .journal) return window,
+        else => {},
+    };
+    return null;
+}
+
+/// A journal checker split in two, from the same rules: the header alone,
+/// and one entry by sequence. A consumer checks the header and exactly the
+/// entries it takes, never the older live slots a producer may legally be
+/// overwriting once they are acknowledged.
+fn writeJournalParts(w: *Writer, checker: checks.Checker, window: checks.Window) Writer.Error!void {
+    try w.print(
+        \\/* The whole-page rules of chryso_check_{s}, without its window. */
+        \\[[__nodiscard__]] static inline chryso_abi_reject
+        \\chryso_check_{s}_header(const uint8_t *bytes, size_t len) {{
+        \\  if (bytes == nullptr || len != {d}u) {{
+        \\    return chryso_abi_reject_size;
+        \\  }}
+        \\
+    , .{ checker.name, checker.name, checker.size });
+    for (checker.rules) |rule| if (rule.scope == .whole) try writeCheck(w, rule.check, "bytes", rule.class, "  ");
+    try w.writeAll("  return chryso_abi_reject_ok;\n}\n\n");
+    try w.print(
+        \\/* The window rules of chryso_check_{s} for the entry of one sequence,
+        \\ * in their precedence order, against the header's generation. */
+        \\[[__nodiscard__]] static inline chryso_abi_reject
+        \\chryso_check_{s}_entry(const uint8_t *bytes, size_t len, uint64_t sequence) {{
+        \\  if (bytes == nullptr || len != {d}u) {{
+        \\    return chryso_abi_reject_size;
+        \\  }}
+        \\  if (sequence == 0u) {{
+        \\    return chryso_abi_reject_torn;
+        \\  }}
+        \\  const uint8_t *const at = bytes + {d}u + (size_t)((sequence - 1u) % {d}u) * {d}u;
+        \\
+    , .{ checker.name, checker.name, checker.size, window.base, window.capacity, window.stride });
+    for (checker.rules) |rule| if (rule.scope == .window) try writeCheck(w, rule.check, "at", rule.class, "  ");
+    try w.writeAll("  return chryso_abi_reject_ok;\n}\n\n");
 }
 
 const status_copy =
@@ -682,6 +759,7 @@ test "rendering is deterministic and carries the pinned layout" {
             "typedef enum chryso_pp_opcode : uint16_t {\n  chryso_pp_opcode_unset = 0u,",
             "typedef enum chryso_completion_kind : uint32_t {\n  chryso_completion_kind_work = 0x8001u,",
             "static const chryso_slot_transition chryso_slot_transitions[17]",
+            "static const chryso_request_transition chryso_request_transitions[11]",
         } },
         .{ .header = 1, .snippets = &.{
             "  _Atomic(uint64_t) seq;",
@@ -702,6 +780,20 @@ test "rendering is deterministic and carries the pinned layout" {
             "static constexpr uint64_t chryso_control_status_root_vaddr = UINT64_C(0x40000000);",
             "static constexpr uint8_t chryso_pool_slots = 16u;",
             "static const chryso_pool_class chryso_pool_classes[2]",
+        } },
+        .{ .header = 6, .snippets = &.{
+            "static_assert(sizeof(chryso_arena_status) == 256);",
+            "static_assert(offsetof(chryso_arena_status, reserved) == 208);",
+            "chryso_check_arena_status(const uint8_t *bytes, size_t len)",
+            "static_assert(sizeof(chryso_erts_args) == 128);",
+            "chryso_check_erts_args(const uint8_t *bytes, size_t len)",
+        } },
+        .{ .header = 7, .snippets = &.{
+            "static_assert(sizeof(chryso_pool_command) == 320);",
+            "static_assert(offsetof(chryso_pool_command, body) == 64);",
+            "static_assert(sizeof(chryso_pool_reply) == 64);",
+            "chryso_check_pool_command(const uint8_t *bytes, size_t len)",
+            "chryso_check_pool_reply(const uint8_t *bytes, size_t len)",
         } },
     };
     for (expected) |case| {

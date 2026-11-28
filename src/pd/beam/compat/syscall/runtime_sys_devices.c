@@ -10,7 +10,8 @@
  * getrandom fills from the DRBG, replacing LionsOS's unseeded rand() loop.
  *
  * openat intercepts /dev/urandom and /dev/random with DRBG-backed descriptors,
- * Root's /dev/chrysostat and /dev/chrysoctl (runtime_control_dev.c) and, in
+ * the arena's /dev/chrysomem (runtime_sys_mem.c), Root's /dev/chrysostat and
+ * /dev/chrysoctl (runtime_control_dev.c) and, in
  * the restart image, the /dev/pd-restart trigger. Every other path
  * chains to the libc filesystem path (file.c sys_openat, then the FAT
  * fs_server). The disk image deliberately omits ::/dev/urandom, so without the
@@ -20,6 +21,8 @@
 #include "runtime_control_dev.h"
 #include "runtime_fd.h"
 #include "runtime_pd_restart.h"
+#include "runtime_pool_dev.h"
+#include "runtime_sys_mem.h"
 #include "runtime_syscall_handlers.h"
 #include "runtime_trace.h"
 
@@ -92,9 +95,19 @@ long runtime_sys_openat(va_list ap) {
     return runtime_trace_open(flags);
   }
 
+  if (runtime_mem_dev_handles_path(path)) {
+    va_end(copy);
+    return runtime_mem_dev_open(flags);
+  }
+
   if (path != nullptr && runtime_control_dev_handles_path(path)) {
     va_end(copy);
     return runtime_control_dev_open(path, flags);
+  }
+
+  if (path != nullptr && runtime_pool_dev_handles_path(path)) {
+    va_end(copy);
+    return runtime_pool_dev_open(flags);
   }
 
   /* In a production image this is false for every path, which then falls

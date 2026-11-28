@@ -1,0 +1,51 @@
+%% The inputs the umbrella's builds and properties read from the environment:
+%% the generated ABI codec (chryso_abi's rebar.config.script) and the C trace
+%% corpora the replay properties hold the Erlang models to. The dev shell's
+%% chryso-rebar3 and the Nix checks (modules/checks.nix) set all four. A bare
+%% rebar3 run (an editor, a hook, a plain shell) gets the ones it lacks from
+%% this flake with one nix build, so it builds and tests what chryso-rebar3
+%% would. Nothing is built when all four are set, and a failed build only
+%% warns, leaving the variable unset as before.
+Wanted = [
+    {"CHRYSO_ABI_GENERATED", "orchestrator-abi"},
+    {"CHRYSO_ROOT_TRACES", "root-traces"},
+    {"CHRYSO_JOURNAL_TRACES", "journal-traces"},
+    {"CHRYSO_LIVENESS_TRACES", "liveness-traces"}
+],
+Missing = [{Var, Attr} || {Var, Attr} <- Wanted, os:getenv(Var) =:= false],
+Flake = filename:dirname(filename:dirname(filename:absname(SCRIPT))),
+case {Missing, os:find_executable("nix")} of
+    {[], _} ->
+        ok;
+    {_, false} ->
+        io:format(standard_error, "apps: nix not found; unset: ~p~n", [[V || {V, _} <- Missing]]);
+    {_, Nix} ->
+        Port = open_port({spawn_executable, Nix}, [
+            {args,
+                ["build", "--no-link", "--print-out-paths"] ++
+                    [Flake ++ "#" ++ Attr || {_, Attr} <- Missing]},
+            exit_status,
+            stderr_to_stdout,
+            {line, 4096}
+        ]),
+        Collect = fun Loop(Acc) ->
+            receive
+                {Port, {data, {eol, Line}}} -> Loop([Line | Acc]);
+                {Port, {data, {noeol, Line}}} -> Loop([Line | Acc]);
+                {Port, {exit_status, Status}} -> {Status, lists:reverse(Acc)}
+            end
+        end,
+        case Collect([]) of
+            {0, Lines} ->
+                %% nix prints one store path per installable, in order.
+                Paths = [L || L <- Lines, lists:prefix("/nix/store/", L)],
+                length(Paths) =:= length(Missing) orelse error({nix_build_paths, Lines}),
+                [true = os:putenv(Var, Path) || {{Var, _}, Path} <- lists:zip(Missing, Paths)],
+                ok;
+            {Status, Lines} ->
+                io:format(standard_error, "apps: nix build exited ~b:~n~s~n", [
+                    Status, lists:join("\n", Lines)
+                ])
+        end
+end,
+CONFIG.

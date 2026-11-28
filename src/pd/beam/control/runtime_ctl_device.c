@@ -1,7 +1,6 @@
-/* Table-driven: gate[] is the transition table from the header. An admitted
- * event runs its action, which applies the record guards and sets the next
- * phase. Records are copied with memcpy because the caller's buffer has no
- * alignment guarantee. */
+/* Table-driven: runtime_owner.c holds the gate. An admitted event runs its
+ * action, which applies the record guards and sets the next phase. Records are
+ * copied with memcpy because the caller's buffer has no alignment guarantee. */
 #include "runtime_ctl_device.h"
 
 #include <string.h>
@@ -11,69 +10,26 @@ static_assert(sizeof((chryso_ctl_command){}.args) ==
               runtime_ctl_words * sizeof(uint64_t));
 static_assert(chryso_abi_version <= UINT16_MAX);
 
-typedef enum : uint8_t {
-  event_open,
-  event_write,
-  event_reply,
-  event_read,
-  event_close,
-  event_count,
-} event;
-
-static constexpr size_t phase_count = runtime_ctl_reply_ready + 1;
-
-/* ok admits the event; anything else is the rejection, state kept. */
-static const runtime_ctl_status gate[phase_count][event_count] = {
-    [runtime_ctl_closed] =
-        {
-            [event_open] = runtime_ctl_ok,
-            [event_write] = runtime_ctl_not_owner,
-            [event_reply] = runtime_ctl_not_owner,
-            [event_read] = runtime_ctl_not_owner,
-            [event_close] = runtime_ctl_not_owner,
-        },
-    [runtime_ctl_idle] =
-        {
-            [event_open] = runtime_ctl_busy,
-            [event_write] = runtime_ctl_ok,
-            [event_reply] = runtime_ctl_out_of_order,
-            [event_read] = runtime_ctl_no_reply,
-            [event_close] = runtime_ctl_ok,
-        },
-    [runtime_ctl_calling] =
-        {
-            [event_open] = runtime_ctl_busy,
-            [event_write] = runtime_ctl_busy,
-            [event_reply] = runtime_ctl_ok,
-            [event_read] = runtime_ctl_busy,
-            [event_close] = runtime_ctl_ok,
-        },
-    [runtime_ctl_reply_ready] =
-        {
-            [event_open] = runtime_ctl_busy,
-            [event_write] = runtime_ctl_busy,
-            [event_reply] = runtime_ctl_out_of_order,
-            [event_read] = runtime_ctl_ok,
-            [event_close] = runtime_ctl_ok,
-        },
-};
-
-/* Ownership first: outside closed, only the owner's fd may act, and open
- * is the one event that names a new fd. */
+/* The shared table's verdict as this device's status. */
 static runtime_ctl_status admit(const runtime_ctl_owner *owner, int fd,
-                                event ev) {
-  if (owner->phase >= phase_count) {
+                                runtime_owner_event ev) {
+  switch (runtime_owner_admit(owner->phase, owner->fd, fd, ev)) {
+  case runtime_owner_admitted:
+    return runtime_ctl_ok;
+  case runtime_owner_busy:
+    return runtime_ctl_busy;
+  case runtime_owner_no_reply:
+    return runtime_ctl_no_reply;
+  case runtime_owner_not_owner:
+    return runtime_ctl_not_owner;
+  case runtime_owner_out_of_order:
     return runtime_ctl_out_of_order;
   }
-  if (owner->phase != runtime_ctl_closed && ev != event_open &&
-      owner->fd != fd) {
-    return runtime_ctl_not_owner;
-  }
-  return gate[owner->phase][ev];
+  return runtime_ctl_out_of_order;
 }
 
 runtime_ctl_status runtime_ctl_open(runtime_ctl_owner *owner, int fd) {
-  const runtime_ctl_status admitted = admit(owner, fd, event_open);
+  const runtime_ctl_status admitted = admit(owner, fd, runtime_owner_ev_open);
   if (admitted != runtime_ctl_ok) {
     return admitted;
   }
@@ -84,7 +40,7 @@ runtime_ctl_status runtime_ctl_open(runtime_ctl_owner *owner, int fd) {
 runtime_ctl_status runtime_ctl_write(runtime_ctl_owner *owner, int fd,
                                      const void *buf, size_t count,
                                      runtime_ctl_call *call) {
-  const runtime_ctl_status admitted = admit(owner, fd, event_write);
+  const runtime_ctl_status admitted = admit(owner, fd, runtime_owner_ev_write);
   if (admitted != runtime_ctl_ok) {
     return admitted;
   }
@@ -113,7 +69,7 @@ runtime_ctl_status
 runtime_ctl_reply(runtime_ctl_owner *owner, int fd, uint64_t label,
                   uint64_t count,
                   const uint64_t values[static runtime_ctl_words]) {
-  const runtime_ctl_status admitted = admit(owner, fd, event_reply);
+  const runtime_ctl_status admitted = admit(owner, fd, runtime_owner_ev_reply);
   if (admitted != runtime_ctl_ok) {
     return admitted;
   }
@@ -134,7 +90,7 @@ runtime_ctl_reply(runtime_ctl_owner *owner, int fd, uint64_t label,
 
 runtime_ctl_status runtime_ctl_read(runtime_ctl_owner *owner, int fd, void *buf,
                                     size_t count) {
-  const runtime_ctl_status admitted = admit(owner, fd, event_read);
+  const runtime_ctl_status admitted = admit(owner, fd, runtime_owner_ev_read);
   if (admitted != runtime_ctl_ok) {
     return admitted;
   }
@@ -148,7 +104,7 @@ runtime_ctl_status runtime_ctl_read(runtime_ctl_owner *owner, int fd, void *buf,
 }
 
 runtime_ctl_status runtime_ctl_close(runtime_ctl_owner *owner, int fd) {
-  const runtime_ctl_status admitted = admit(owner, fd, event_close);
+  const runtime_ctl_status admitted = admit(owner, fd, runtime_owner_ev_close);
   if (admitted != runtime_ctl_ok) {
     return admitted;
   }

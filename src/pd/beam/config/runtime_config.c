@@ -31,6 +31,10 @@ uintptr_t beam_heap_start;
  * that as absent rather than following address 0.
  */
 uintptr_t root_status_view;
+/* Slot 0's worker status page in a pool image, patched like root_status_view
+ * (setvar beam_status_setvar in the system ABI). The other slots sit at the
+ * ABI stride from it. Zero means the image has no pool. */
+uintptr_t pool_status_view;
 uintptr_t orchestrator_spec_start;
 
 static bool bytes_are_zero(const void *object, size_t size) {

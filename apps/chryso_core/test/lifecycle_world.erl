@@ -5,6 +5,11 @@ The SUT for `prop_lifecycle`: `chryso_lifecycle` driven against the shipped
 Every call is total, so a shrunk command sequence never makes an illegal call.
 Ticks are milliseconds (`cntfrq` 1000): Root and the controller share a clock.
 
+Reads are numbered as the engine numbers them: each scan is the next read,
+and each command carries the number of reads made when it was sent, given
+back with its reply or deadline. A stale scan delivers an old page again
+under the number it was read with, as a duplicated reply would.
+
 Each event returns what it caused: commands emitted, restarts Root accepted
 from commands (with the want each was for), commands Root cannot have acted
 on (deadline fired with no reply, or `rate_limited`),
@@ -13,7 +18,7 @@ whether the controller got a known page, and the drivers it showed gone.
 
 -export([reset/0, fault/1, want/1, scan/0, stale_scan/0, unknown_scan/0]).
 -export([deliver/0, lose/0, drop/0, deadline/0, tick/1, restart_ctl/0, flood/1]).
--export([open_wants/0, page/0, controller/0, last_restarts/0, params/0]).
+-export([open_wants/0, page/0, controller/0, last_restarts/0, params/0, reads/0]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
 -define(KEY, '$lifecycle_world').
@@ -42,6 +47,8 @@ reset() ->
         pending => [],
         armed => [],
         sent => #{},
+        reads => 0,
+        marks => #{},
         history => []
     }),
     ok.
@@ -61,18 +68,23 @@ want(C) ->
 
 scan() ->
     Page = page(),
-    W = get(?KEY),
-    put(?KEY, W#{history := [Page | maps:get(history, W)]}),
-    feed([{observed, Page}], #{known => true, gone => gone_on(Page)}).
+    W = #{reads := R} = get(?KEY),
+    put(?KEY, W#{history := [{R + 1, Page} | maps:get(history, W)], reads := R + 1}),
+    feed([{observed, #{read => R + 1, knowledge => Page}}], #{known => true, gone => gone_on(Page)}).
 
 stale_scan() ->
     case maps:get(history, get(?KEY)) of
-        [] -> caused([], []);
-        History -> feed([{observed, lists:last(History)}], #{known => true})
+        [] ->
+            caused([], []);
+        History ->
+            {N, Page} = lists:last(History),
+            feed([{observed, #{read => N, knowledge => Page}}], #{known => true})
     end.
 
 unknown_scan() ->
-    feed([{observed, chryso_observe:unknown()}], #{}).
+    W = #{reads := R} = get(?KEY),
+    put(?KEY, W#{reads := R + 1}),
+    feed([{observed, #{read => R + 1, knowledge => chryso_observe:unknown()}}], #{}).
 
 deliver() ->
     perform(reply).
@@ -96,7 +108,7 @@ deadline() ->
         [Ref | Rest] ->
             put(?KEY, W#{armed := Rest}),
             Late = [maps:get(Ref, maps:get(sent, W))],
-            feed([{deadline, Ref}], #{resendable => Late})
+            feed([{deadline, Ref, mark(Ref, W)}], #{resendable => Late})
     end.
 
 tick(Dt) ->
@@ -108,7 +120,14 @@ tick(Dt) ->
 %% port held. The committed wants survive.
 restart_ctl() ->
     W = #{spec := Spec, now := Now} = get(?KEY),
-    put(?KEY, W#{ctl := chryso_lifecycle:new(params()), pending := [], armed := [], history := []}),
+    put(?KEY, W#{
+        ctl := chryso_lifecycle:new(params()),
+        pending := [],
+        armed := [],
+        history := [],
+        reads := 0,
+        marks := #{}
+    }),
     feed([{tick, Now} | [{want, C, T} || C := T <- Spec]], #{}).
 
 flood(N) ->
@@ -130,7 +149,7 @@ open_wants() ->
     lists:foreach(
         fun(_) ->
             _ = tick(500),
-            [_ = deadline() || _ <- maps:get(armed, get(?KEY))],
+            _ = [deadline() || _ <- maps:get(armed, get(?KEY))],
             _ = scan(),
             deliver_all()
         end,
@@ -207,7 +226,10 @@ perform(Mode) ->
                 reply ->
                     Result = maps:get(result, Reply),
                     Limited = [{C, Fence} || Result =:= rate_limited],
-                    add_accepted(Accepted, feed([{reply, Ref, Result}], #{resendable => Limited}));
+                    add_accepted(
+                        Accepted,
+                        feed([{reply, Ref, Result, mark(Ref, W)}], #{resendable => Limited})
+                    );
                 lost ->
                     caused([], Accepted)
             end
@@ -228,8 +250,19 @@ feed(Inputs, Extra) ->
     New = [{Ref, C, F, maps:get(C, Spec, 0)} || {command, Ref, C, F} <- Effects],
     Armed = [Ref || {arm, Ref, _} <- Effects],
     Sent = maps:merge(maps:get(sent, W), maps:from_list([{Ref, {C, F}} || {Ref, C, F, _} <- New])),
-    put(?KEY, W#{ctl := Ctl1, pending := P ++ New, armed := A ++ Armed, sent := Sent}),
+    %% A command is sent after every read made so far.
+    Marks = maps:merge(maps:get(marks, W), #{Ref => maps:get(reads, W) || {Ref, _, _, _} <- New}),
+    put(?KEY, W#{
+        ctl := Ctl1, pending := P ++ New, armed := A ++ Armed, sent := Sent, marks := Marks
+    }),
     maps:merge(caused([{C, F} || {_, C, F, _} <- New], []), Extra).
+
+%% How many reads the world has made in this controller incarnation.
+reads() ->
+    maps:get(reads, get(?KEY)).
+
+mark(Ref, #{marks := Marks}) ->
+    maps:get(Ref, Marks).
 
 caused(Emitted, Accepted) ->
     #{emitted => Emitted, accepted => Accepted, known => false, gone => [], resendable => []}.

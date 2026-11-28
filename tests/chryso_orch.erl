@@ -9,7 +9,9 @@ crash. Waits poll Root a bounded number of times, since Root publishes no
 completion notification.
 """.
 
--export([want/3, rewant/2, absorb/3, held_want/2, look/2, replay/1, ensure/0]).
+-export([
+    want/3, rewant/2, absorb/3, held_want/2, look/2, replay/1, ensure/0, ensure/1, load_modules/0
+]).
 
 -define(APPS, [
     {chryso_core, "/lib/chryso_core/ebin"},
@@ -147,20 +149,62 @@ look(Tag, Child) ->
 -doc """
 Replay the decision log through the pure step. `verdict` is `match` or
 `mismatch` (at `index`), `dropped` counts entries the bound let go, and
-`limited` counts the `rate_limited` replies the log still holds.
+`limited` counts the `rate_limited` replies the log still holds. `table` is
+`ok` when every kept move is in the controller's transition table, else the
+index of the first that is not, `checked` how many moves the audit checked
+and `kept` how many entries the log holds. `decided` and `sent` count the
+commands the controller decided and those the root port was handed.
+`ready`, `not_ready`, `unknown` and `total` count the drivers by their
+published `ready` condition, and `c_ready`, `c_not_ready` and `c_unknown`
+count the same drivers by the conditions `status/0` serves, so the two
+views of one classification are compared on every boot.
 """.
 -spec replay(atom()) -> ok.
 replay(Tag) ->
     ok = ensure(),
-    {Entries, Dropped} = chryso_orchestrator:decisions(),
+    %% One snapshot: replies and scans keep arriving, so separate calls
+    %% could each see a different log.
+    #{
+        entries := Entries,
+        dropped := Dropped,
+        replay := Replay,
+        audit := {Checked, Bad},
+        decided := Decided,
+        sent := Sent,
+        counts := #{total := Total, ready := Ready, not_ready := NotReady, unknown := Unknown},
+        conditions := Conditions
+    } = chryso_orchestrator:snapshot(),
     {Verdict, Index} =
-        case chryso_orchestrator:replay() of
+        case Replay of
             match -> {match, 0};
             {mismatch, I} -> {mismatch, I}
         end,
-    Limited = length([R || {{reply, _, rate_limited} = R, _} <- Entries]),
+    Limited = length([R || {{reply, _, rate_limited, _} = R, _} <- Entries]),
+    Served = [C || _ := {C, _} <- Conditions],
+    Table =
+        case Bad of
+            [] -> ok;
+            [{First, _} | _] -> First
+        end,
     emit("ORCH_REPLAY.", Tag, [
-        {replay, [{verdict, Verdict}, {index, Index}, {dropped, Dropped}, {limited, Limited}]}
+        {replay, [
+            {verdict, Verdict},
+            {index, Index},
+            {dropped, Dropped},
+            {limited, Limited},
+            {table, Table},
+            {checked, Checked},
+            {kept, length(Entries)},
+            {decided, Decided},
+            {sent, Sent},
+            {total, Total},
+            {ready, Ready},
+            {not_ready, NotReady},
+            {unknown, Unknown},
+            {c_ready, length([x || ready <- Served])},
+            {c_not_ready, length([C || C <- Served, C =/= ready, C =/= unknown])},
+            {c_unknown, length([x || unknown <- Served])}
+        ]}
     ]).
 
 -doc """
@@ -175,18 +219,36 @@ applied and the probes' bounded waits cover the defaults.
 """.
 -spec ensure() -> ok.
 ensure() ->
-    lists:foreach(fun load_app/1, ?APPS),
+    ensure([]).
+
+-doc """
+`ensure/0` with `Extra` settings applied on top of the probe's own before
+the application starts (the pool, for `chryso_pool:lifecycle/4`).
+""".
+-spec ensure([{atom(), term()}]) -> ok.
+ensure(Extra) ->
+    ok = load_modules(),
     ok = quiet_domain(),
     case lists:keymember(chryso_orchestrator, 1, application:which_applications()) of
         true ->
             ok;
         false ->
             lists:foreach(
-                fun({K, V}) -> ok = application:set_env(chryso_orchestrator, K, V) end, ?ENV
+                fun({K, V}) -> ok = application:set_env(chryso_orchestrator, K, V) end,
+                ?ENV ++ Extra
             ),
             {ok, _Started} = application:ensure_all_started(chryso_orchestrator),
             ok
     end.
+
+-doc """
+Load the orchestrator's applications and their listed modules without
+starting anything, for a probe that only decodes (`chryso_pool`). Embedded
+mode loads nothing on demand. Idempotent.
+""".
+-spec load_modules() -> ok.
+load_modules() ->
+    lists:foreach(fun load_app/1, ?APPS).
 
 %% --- internals ------------------------------------------------------------------
 

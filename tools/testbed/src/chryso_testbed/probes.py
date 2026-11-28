@@ -50,6 +50,25 @@ async def call(machine: Machine, expression: str, expect: str) -> Hit:
     return await machine.console.wait(expect, since=mark)
 
 
+async def settle(machine: Machine, seconds: float) -> None:
+    """Let `seconds` pass with every failure pattern and QMP event still
+    armed: a wait that cannot match, bounded by the window. A failure during
+    it raises here, and the window passing is the only normal return."""
+    with contextlib.suppress(TimeoutError):
+        async with asyncio.timeout(seconds):
+            await machine.console.wait(r"(?!)")
+
+
+async def running(machine: Machine) -> bool:
+    """QEMU's own run state, read over QMP rather than inferred."""
+    status = await machine.qmp.execute("query-status")
+    return (
+        isinstance(status, dict)
+        and status.get("running") is True
+        and status.get("status") == "running"
+    )
+
+
 def require_absent(machine: Machine, pattern: str, why: str) -> None:
     if (hit := machine.console.search(pattern)) is not None:
         raise machine.console.fail(f"{why}: {hit.text}")

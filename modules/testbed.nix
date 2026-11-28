@@ -30,6 +30,15 @@
         "orch-image-nc"
         "fallback-image"
         "fallback-nomap-image"
+        "arena-zero-image"
+        "arena-dump-image"
+        "arena-mcs0-image"
+        "arena-sbc-image"
+        "arena-bump-image"
+        "pool-image"
+        "pool-image-nc"
+        "pool-request-image-nc"
+        "pool-quiet-image"
       ];
 
       manifest = pkgs.writeText "testbed-manifest.json" (
@@ -39,6 +48,7 @@
           disks = {
             nc-gone = "${config.packages.disk-nc-gone}";
             nc-twice = "${config.packages.disk-nc-twice}";
+            nc-early-ready = "${config.packages.disk-nc-early-ready}";
           };
           abi = "${../interfaces/generated/system-abi.json}";
           qemu = "${pkgs.qemu}/bin/qemu-system-aarch64";
@@ -50,6 +60,24 @@
       );
 
       runner = python.withPackages (_: [ config.packages.testbed ]);
+
+      # The interpreter testbed-unit runs: the testbed's dependencies plus its
+      # test and lint tools. The dev shell puts the same one on PATH, so a bare
+      # `python3 -m pytest` in tools/testbed runs as the gate does.
+      testPython = python.withPackages (p: [
+        p.pytest
+        p.pytest-xdist
+        p.hypothesis
+        p.hypothesis-jsonschema
+        p.pytest-asyncio
+        p.pydantic
+        p.qemu-qmp
+        p.typer
+        p.mypy
+        p.pyfatfs
+        p.python-statemachine
+        p.structlog
+      ]);
 
       # One derivation per group. Scenarios run concurrently up to the build's
       # cores. Reports land in the build directory first, so a failed run
@@ -85,20 +113,7 @@
           ];
         };
         nativeBuildInputs = [
-          (python.withPackages (p: [
-            p.pytest
-            p.pytest-xdist
-            p.hypothesis
-            p.hypothesis-jsonschema
-            p.pytest-asyncio
-            p.pydantic
-            p.qemu-qmp
-            p.typer
-            p.mypy
-            p.pyfatfs
-            p.python-statemachine
-            p.structlog
-          ]))
+          testPython
           pkgs.ruff
           # Build FAT32 volumes for the layout reader's oracle.
           pkgs.dosfstools
@@ -108,6 +123,8 @@
         dontInstall = true;
         env.CHRYSO_FRAME_VECTORS = "${config.packages.frame-vectors}";
         env.CHRYSO_CONDITION_VECTORS = "${config.packages.condition-vectors}";
+        env.CHRYSO_SLOT_VECTORS = "${config.packages.slot-vectors}";
+        env.CHRYSO_LIVE_VECTORS = "${config.packages.live-vectors}";
         buildPhase = ''
           runHook preBuild
           export HOME=$TMPDIR PYTHONPATH=$PWD/src
@@ -119,9 +136,47 @@
           runHook postBuild
         '';
       };
+
+      # A vectors package: the named core modules and the writer, compiled
+      # deterministically, written twice (the second time under another
+      # umask and time zone) and compared, so nondeterminism fails the build.
+      vectors =
+        {
+          name,
+          modules,
+          writer,
+        }:
+        pkgs.stdenvNoCC.mkDerivation {
+          name = "chrysopolis-${name}-vectors";
+          src = lib.fileset.toSource {
+            root = ../apps/chryso_core;
+            fileset = lib.fileset.unions (
+              map (m: ../apps/chryso_core/src + "/${m}.erl") modules
+              ++ [ (../apps/chryso_core/test + "/${writer}.erl") ]
+            );
+          };
+          nativeBuildInputs = [ pkgs.beamPackages.erlang ];
+          dontConfigure = true;
+          buildPhase = ''
+            runHook preBuild
+            mkdir ebin first second
+            erlc -o ebin +deterministic +warnings_as_errors src/*.erl test/${writer}.erl
+            erl -noshell -pa ebin -eval 'ok = ${writer}:write("first"), halt().'
+            (cd second && umask 077 && TZ=Pacific/Kiritimati \
+              erl -noshell -pa ../ebin -eval 'ok = ${writer}:write("."), halt().')
+            diff -r first second
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            cp -r first $out
+            runHook postInstall
+          '';
+        };
     in
     {
       packages.testbed-manifest = manifest;
+      packages.testbed-python = testPython;
 
       # nix run .#testbed -- shell test-image, or -- run -k <scenario>.
       apps.testbed = {
@@ -209,6 +264,7 @@
           fileset = pkgs.lib.fileset.unions [
             ../apps/chryso_core/src/chryso_condition.erl
             ../apps/chryso_core/src/chryso_observe.erl
+            ../apps/chryso_core/src/chryso_stamp.erl
             ../apps/chryso_core/test/chryso_condition_vectors.erl
           ];
         };
@@ -218,7 +274,8 @@
           runHook preBuild
           mkdir ebin first second
           erlc -o ebin +deterministic +warnings_as_errors \
-            src/chryso_observe.erl src/chryso_condition.erl test/chryso_condition_vectors.erl
+            src/chryso_stamp.erl src/chryso_observe.erl src/chryso_condition.erl \
+            test/chryso_condition_vectors.erl
           erl -noshell -pa ebin -eval 'ok = chryso_condition_vectors:write("first"), halt().'
           (cd second && umask 077 && TZ=Pacific/Kiritimati \
             erl -noshell -pa ../ebin -eval 'ok = chryso_condition_vectors:write("."), halt().')
@@ -230,6 +287,22 @@
           cp -r first $out
           runHook postInstall
         '';
+      };
+
+      # Slot conditions from chryso_slot_observe, as chryso_pool_page prints
+      # them, for pool.derive. Generated twice and compared.
+      packages.slot-vectors = vectors {
+        name = "slot";
+        modules = [ "chryso_slot_observe" ];
+        writer = "chryso_slot_vectors";
+      };
+
+      # Seeded chryso_heartbeat traces with the report after every step, for
+      # pool.live_reports. Generated twice and compared.
+      packages.live-vectors = vectors {
+        name = "live";
+        modules = [ "chryso_heartbeat" ];
+        writer = "chryso_live_vectors";
       };
 
       # Console-frame vectors from the Erlang reader. Generated twice and

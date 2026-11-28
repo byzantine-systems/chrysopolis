@@ -36,6 +36,10 @@
         {
           diagnostic ? false,
           trace ? false,
+          arenaBump ? false,
+          poolSkipGeneration ? false,
+          poolQuietPublish ? false,
+          workerDefect ? "none",
         }:
         pkgs.stdenvNoCC.mkDerivation {
           name =
@@ -43,6 +47,16 @@
               "beam-zig-diagnostic"
             else if trace then
               "beam-zig-trace"
+            else if arenaBump then
+              "beam-zig-arena-bump"
+            else if poolSkipGeneration then
+              "beam-zig-pool-request-nc"
+            else if poolQuietPublish then
+              "beam-zig-pool-quiet"
+            else if workerDefect == "slot" then
+              "beam-zig-pool-nc"
+            else if workerDefect != "none" then
+              "beam-zig-worker-${workerDefect}"
             else
               "beam-zig";
           # Built only after the committed system JSON matches its generator.
@@ -57,6 +71,7 @@
               ../src/pd/beam
               ../src/pd/root
               ../src/pd/test_support
+              ../src/pd/worker
               ../src/lib
               ../interfaces/system_abi.zig
               ../interfaces/orchestrator_abi.zig
@@ -131,6 +146,10 @@
             ln -s ${beamZigDeps} "$ZIG_GLOBAL_CACHE_DIR"/p
             zig build --prefix $out ${pkgs.lib.optionalString diagnostic "-Ddiagnostic=true"} \
               ${pkgs.lib.optionalString trace "-Dtrace=true"} \
+              ${pkgs.lib.optionalString arenaBump "-Darena-bump=true"} \
+              ${pkgs.lib.optionalString poolSkipGeneration "-Dpool-skip-generation-check=true"} \
+              ${pkgs.lib.optionalString poolQuietPublish "-Dpool-quiet-publish=true"} \
+              -Dworker-defect=${workerDefect} \
               -Dboard-dir=${chryso.boardDir} \
               -Dboard=${chryso.microkitBoard} \
               -Dsddf=${config.packages.lionsos-src}/dep/sddf \
@@ -253,7 +272,9 @@
           buildPhase = ''
             runHook preBuild
             mkdir ebin
-            erlc -o ebin +deterministic +warnings_as_errors src/*.erl
+            # Behaviours first: a callback module checks its -behaviour at compile time.
+            erlc -o ebin +deterministic +warnings_as_errors $(grep -l '^-callback' src/*.erl)
+            erlc -o ebin -pa ebin +deterministic +warnings_as_errors src/*.erl
             erl -noshell -eval '
               [Src, Ebin] = init:get_plain_arguments(),
               {ok, [{application, Name, Props}]} = file:consult(Src),
@@ -322,6 +343,17 @@
               -pa ebin -pa ${config.packages.core-modules}/ebin -pa ${config.packages.abi-modules}/ebin \
               src/*.erl
             cp src/chryso_orchestrator.app.src ebin/chryso_orchestrator.app
+            # The release and chryso_orch:ensure/0 load only listed modules, and
+            # the guest boots embedded, so an unlisted one is an undef at run time.
+            erl -noshell -eval '
+              {ok, [{application, _, Props}]} = file:consult("ebin/chryso_orchestrator.app"),
+              Listed = lists:sort(proplists:get_value(modules, Props)),
+              Built = lists:sort([list_to_atom(filename:basename(F, ".beam"))
+                                  || F <- filelib:wildcard("ebin/*.beam")]),
+              case Listed =:= Built of
+                  true -> halt(0);
+                  false -> io:format("modules list ~p, built ~p~n", [Listed -- Built, Built -- Listed]), halt(1)
+              end.'
             runHook postBuild
           '';
           installPhase = ''
@@ -340,8 +372,12 @@
         # Root's differential traces from the fallback suite's harness, the
         # input of apps/chryso_core's trace replay. Generated twice with
         # separate Zig caches and compared, so nondeterminism fails here.
-        root-traces = config.packages.runtime-host-tests.overrideAttrs (_: {
-          name = "chrysopolis-root-traces";
+        # Every suite's differential traces, emitted twice from separate
+        # caches and diffed, so a trace that depends on anything but its seed
+        # fails here. root-traces, journal-traces and liveness-traces are its
+        # parts.
+        host-traces = config.packages.runtime-host-tests.overrideAttrs (_: {
+          name = "chrysopolis-host-traces";
           buildPhase = ''
             runHook preBuild
             export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache"
@@ -350,8 +386,29 @@
             zig build traces --prefix "$TMPDIR/second" --cache-dir "$TMPDIR/cache-second"
             diff -r "$TMPDIR/first" "$TMPDIR/second"
             mkdir -p $out
-            cp -r "$TMPDIR/first/root-traces/." $out/
+            cp -r "$TMPDIR/first/." $out/
             runHook postBuild
+          '';
+        });
+        root-traces = pkgs.runCommand "chrysopolis-root-traces" { } ''
+          cp -r ${config.packages.host-traces}/root-traces $out
+        '';
+        journal-traces = pkgs.runCommand "chrysopolis-journal-traces" { } ''
+          cp -r ${config.packages.host-traces}/journal-traces $out
+        '';
+        # One slot's rounds, from the BEAM's bump to the worker's answer
+        # (suite_liveness.c), replayed by prop_liveness_traces.
+        liveness-traces = pkgs.runCommand "chrysopolis-liveness-traces" { } ''
+          cp -r ${config.packages.host-traces}/liveness-traces $out
+        '';
+
+        # Hegel's engine, from source: the flake's builder installs the cdylib
+        # and hegel.h, and the staticlib is added here so the host suites link
+        # the engine into themselves. It targets glibc, so those suites run
+        # through glibc's loader (tests/host/build.zig).
+        libhegel = (inputs.hegel.lib.mkLibhegel { inherit pkgs; }).overrideAttrs (old: {
+          postInstall = old.postInstall + ''
+            cp "$(find target -name libhegel_c.a -path '*/release/*' | head -n1)" $out/lib/libhegel_c.a
           '';
         });
 
@@ -363,6 +420,7 @@
             fileset = pkgs.lib.fileset.unions [
               ../tests/host
               ../src/pd/beam
+              ../src/pd/worker
               ../src/pd/root/policy
               ../src/pd/root/status.c
               ../src/pd/root/status.h
@@ -376,6 +434,12 @@
               ../src/lib/abi/spec_writer.h
               ../src/lib/abi/root_status_reader.c
               ../src/lib/abi/root_status_reader.h
+              ../src/lib/abi/exit_cause.h
+              ../src/lib/abi/worker_status_reader.c
+              ../src/lib/abi/worker_status_reader.h
+              ../src/lib/abi/identity_writer.c
+              ../src/lib/abi/identity_writer.h
+              ../src/lib/journal
               abiGeneratorFiles
             ];
           };
@@ -387,8 +451,10 @@
             runHook preBuild
             export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache"
             cd tests/host
-            # The pinned LionsOS tree, for the suites over its pure FAT headers
-            zig build test --summary all -Dlionsos-src=${config.packages.lionsos-src}
+            # The pinned LionsOS tree, for the suites over its pure FAT headers,
+            # and libhegel with the glibc whose loader runs the Hegel suites.
+            zig build test --summary all -Dlionsos-src=${config.packages.lionsos-src} \
+              -Dhegel=${config.packages.libhegel} -Dglibc=${pkgs.glibc}
             touch $out
             runHook postBuild
           '';
@@ -406,6 +472,25 @@
         # The wake-path trace and /dev/chrysotrace (runtime_trace.h); never
         # shipped, built in CI so the hooks cannot rot.
         beam-zig-trace = mkBeamZig { trace = true; };
+        # The arena's negative control (runtime_arena.h, CHRYSO_ARENA_BUMP):
+        # freed pages are never reused. Only arena-bump-image uses it.
+        beam-zig-arena-bump = mkBeamZig { arenaBump = true; };
+        # The readiness smoke's negative control (WORKER_SKIP_SLOT_CHECK): a
+        # worker.elf that accepts an identity naming another slot. Only
+        # pool-image-nc stages it.
+        beam-zig-pool-nc = mkBeamZig { workerDefect = "slot"; };
+        # The request smoke's negative control (CHRYSO_POOL_SKIP_GENERATION):
+        # a beam_server whose /dev/chrysopool publishes to a slot whatever
+        # generation the command names. Only pool-request-image-nc stages it.
+        beam-zig-pool-request-nc = mkBeamZig { poolSkipGeneration = true; };
+        # The notification smoke's fault injector (CHRYSO_POOL_QUIET_PUBLISH):
+        # a beam_server whose publish skips its notification, so only the
+        # port's scan tick wakes the worker. Only pool-quiet-image stages it.
+        beam-zig-pool-quiet = mkBeamZig { poolQuietPublish = true; };
+        # The liveness smoke's negative controls (liveness.c): a worker.elf
+        # that answers through a stall, and one that never answers while idle.
+        beam-zig-worker-stall_echo = mkBeamZig { workerDefect = "stall_echo"; };
+        beam-zig-worker-idle_silent = mkBeamZig { workerDefect = "idle_silent"; };
 
         # Aliases kept so existing `nix build .#<attr>` invocations resolve.
         elf = config.packages.beam-zig;

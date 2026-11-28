@@ -2,6 +2,8 @@
  * suite_abi_vectors.c. */
 #include "abi_shim.h"
 
+#include <chrysopolis/beam_memory.h>
+#include <chrysopolis/pool_control.h>
 #include <chrysopolis/root_control.h>
 #include <chrysopolis/worker_identity.h>
 #include <chrysopolis/worker_protocol.h>
@@ -29,6 +31,30 @@ uint8_t abi_shim_check(const char *name, size_t name_len, const uint8_t *bytes,
   }
   if (name_is(name, name_len, "ctl_reply")) {
     return chryso_check_ctl_reply(bytes, len);
+  }
+  if (name_is(name, name_len, "pool_command")) {
+    return chryso_check_pool_command(bytes, len);
+  }
+  if (name_is(name, name_len, "pool_reply")) {
+    return chryso_check_pool_reply(bytes, len);
+  }
+  if (name_is(name, name_len, "pool_empty_body")) {
+    return chryso_check_pool_empty_body(bytes, len);
+  }
+  if (name_is(name, name_len, "pool_commit_body")) {
+    return chryso_check_pool_commit_body(bytes, len);
+  }
+  if (name_is(name, name_len, "pool_ack_body")) {
+    return chryso_check_pool_ack_body(bytes, len);
+  }
+  if (name_is(name, name_len, "pool_publish_body")) {
+    return chryso_check_pool_publish_body(bytes, len);
+  }
+  if (name_is(name, name_len, "arena_status")) {
+    return chryso_check_arena_status(bytes, len);
+  }
+  if (name_is(name, name_len, "erts_args")) {
+    return chryso_check_erts_args(bytes, len);
   }
   if (name_is(name, name_len, "worker_identity")) {
     return chryso_check_worker_identity(bytes, len);

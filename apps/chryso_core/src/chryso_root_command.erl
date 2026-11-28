@@ -13,8 +13,12 @@ Laws, observed through the reply and the restart action:
 - **fenced idempotence**: after `complete/2`, the same opcode and words get
   `already_done` with the stored values and no second action.
 - **stale has no effect**: a `stale` reply never carries an action.
-- **only accepted restarts act**: an action implies opcode `restart_child`
-  and result `ok`.
+- **only accepted commands act**: an action implies result `ok` and opcode
+  `restart_child`, `start_slot` or `stop_child`.
+- **one generation, one start**: `start_slot` acts only on a stopped slot
+  and only at a generation newer than the slot's, so no two starts share one.
+- **stop names the incarnation**: `stop_child` acts only on a running slot
+  and only at the slot's own generation.
 - **tallies add up**: every framed call adds exactly one to `accepted`,
   `rate_limited` or `rejected`.
 
@@ -50,19 +54,27 @@ idempotent only as reads.
     publishing := boolean(),
     present := non_neg_integer(),
     drivers := non_neg_integer(),
-    records := #{non_neg_integer() => chryso_root_policy:record()}
+    records := #{non_neg_integer() => chryso_root_policy:record()},
+    %% The pool slots and their shared entry; an image without slots omits
+    %% both, as Root's own view then holds a zero mask.
+    slots => non_neg_integer(),
+    slot_entry => non_neg_integer()
 }.
 
 -doc "One decided command.".
 -type decision() :: #{
     result := result(),
-    action := none | {restart, non_neg_integer()},
+    action :=
+        none
+        | {restart, non_neg_integer()}
+        | {start_slot, non_neg_integer(), pos_integer()}
+        | {stop_slot, non_neg_integer()},
     opcode := non_neg_integer(),
     args := [non_neg_integer()],
     values := [non_neg_integer()]
 }.
 
--type class() :: invalid | handshake | barrier | preconditioned | slot.
+-type class() :: invalid | handshake | barrier | preconditioned | slot_start | slot_stop | refused.
 
 -doc "Bucket, fence and tallies.".
 -opaque state() :: #{
@@ -149,8 +161,61 @@ by_class(barrier, D, State, #{seq := Seq}) ->
     {D#{result := ok, values := [Seq, A, L, R]}, State1};
 by_class(preconditioned, D, State, View) ->
     reply(restart(D, State, View), State);
-by_class(slot, D, State, _View) ->
+by_class(slot_start, D, State, View) ->
+    reply(slot(start, D, State, View), State);
+by_class(slot_stop, D, State, View) ->
+    reply(slot(stop, D, State, View), State);
+by_class(refused, D, State, _View) ->
     reply(D#{result := refused}, State).
+
+%% START_SLOT and STOP_CHILD, in command.c's order: an identical retry, the
+%% slot id, publication and goneness, the observed fence, then each opcode's
+%% own checks.
+-spec slot(start | stop, decision(), state(), view()) -> decision().
+slot(_Kind, #{opcode := Op, args := Args} = D, #{fence := {completed, Op, Args, Values}}, _View) ->
+    D#{result := already_done, values := Values};
+slot(Kind, #{args := [Raw, Gen, Seq, SlotGen]} = D, _State, View) ->
+    #{present := Present, records := Records} = View,
+    Slots = maps:get(slots, View, 0),
+    case Raw =< ?U32_MAX andalso valid_child(Raw, Present band Slots) of
+        false ->
+            D#{result := bad_arg};
+        true ->
+            Record = maps:get(Raw, Records),
+            #{state := RecState} = Record,
+            Current = maps:get(slot_generation, Record, 0),
+            #{publishing := Publishing, generation := RootGen, seq := RootSeq} = View,
+            Stale = D#{result := stale, values := [RootGen, RootSeq, Current, 0]},
+            if
+                not Publishing; RecState =:= gone -> D#{result := refused};
+                Gen =/= RootGen; Seq =/= RootSeq -> Stale;
+                true -> slot_own(Kind, D, Stale, RecState, Current, SlotGen, View)
+            end
+    end.
+
+-spec slot_own(
+    start | stop,
+    decision(),
+    decision(),
+    live | stopped,
+    non_neg_integer(),
+    non_neg_integer(),
+    view()
+) -> decision().
+slot_own(start, #{args := [Raw | _]} = D, Stale, RecState, Current, SlotGen, View) ->
+    case RecState =:= stopped andalso maps:get(slot_entry, View, 0) =/= 0 of
+        false -> D#{result := refused};
+        %% Strictly newer, so a generation names one incarnation.
+        true when SlotGen =< Current -> Stale;
+        true -> D#{result := ok, action := {start_slot, Raw, SlotGen}}
+    end;
+slot_own(stop, #{args := [Raw | _]} = D, Stale, RecState, Current, SlotGen, _View) ->
+    case RecState =:= live of
+        false -> D#{result := refused};
+        %% Only the incarnation the caller observed.
+        true when SlotGen =/= Current -> Stale;
+        true -> D#{result := ok, action := {stop_slot, Raw}}
+    end.
 
 -spec restart(decision(), state(), view()) -> decision().
 restart(#{opcode := Op, args := Args} = D, #{fence := {completed, Op, Args, Values}}, _View) ->
@@ -188,7 +253,9 @@ tally(_, #{rejected := R} = S) ->
 -spec class(non_neg_integer()) -> class().
 class(1) -> handshake;
 class(2) -> preconditioned;
-class(Op) when Op >= 3, Op =< 6 -> slot;
+class(3) -> slot_start;
+class(4) -> slot_stop;
+class(Op) when Op =:= 5; Op =:= 6 -> refused;
 class(7) -> barrier;
 class(_) -> invalid.
 

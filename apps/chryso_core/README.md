@@ -22,11 +22,7 @@ The model is checked three ways:
 
 ```bash
 nix build .#checks.x86_64-linux.core-erlang -L   # everything above, plus Dialyzer and xref
-chryso-core-rebar3 dialyzer                      # from the dev shell
+chryso-rebar3 as test proper --dir chryso_core/test   # from the dev shell, in apps/
 ```
 
-Test dependencies are pinned for Nix in `rebar-deps.nix` by the rebar3_nix plugin. After changing the test profile, regenerate it:
-
-```bash
-rebar3 as test nix lock -o rebar-deps.nix
-```
+Test dependencies are pinned for the whole umbrella in `apps/rebar-deps.nix` (see `apps/rebar.config`).

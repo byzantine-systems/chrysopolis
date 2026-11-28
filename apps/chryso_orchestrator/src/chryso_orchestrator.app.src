@@ -1,25 +1,54 @@
-%% The driver orchestrator: observes Root, reports driver conditions and issues
-%% fenced restarts. The modules list is explicit so the file is also the .app
+%% The orchestrator: observes Root, reports driver conditions and issues
+%% fenced restarts, and, with the pool on, keeps one liveness controller per
+%% pool slot. The modules list is explicit so the file is also the .app
 %% the Nix build installs.
 {application, chryso_orchestrator, [
-    {description, "Chrysopolis driver orchestrator"},
+    {description, "Chrysopolis orchestrator"},
     {vsn, "0.1.0"},
     {registered, [
-        chryso_orchestrator_sup, chryso_controller_sup, chryso_root_port, chryso_lifecycle_ctl
+        chryso_orchestrator_sup,
+        chryso_driver_sup,
+        chryso_controller_sup,
+        chryso_root_port,
+        chryso_lifecycle_ctl,
+        chryso_pool_sup,
+        chryso_pool_port,
+        chryso_slot_sup,
+        chryso_slot_keeper,
+        chryso_pool_operator,
+        chryso_pool_fleet,
+        chryso_dispatch
     ]},
     {applications, [kernel, stdlib, chryso_core, chryso_abi]},
     {mod, {chryso_orchestrator_app, []}},
     {modules, [
+        chryso_controller,
+        chryso_controller_adapter,
         chryso_controller_sup,
         chryso_decisions,
+        chryso_dispatch,
+        chryso_driver_adapter,
+        chryso_driver_sup,
         chryso_lifecycle_ctl,
+        chryso_operator_adapter,
         chryso_orchestrator,
         chryso_orchestrator_app,
         chryso_orchestrator_sup,
+        chryso_pool_device,
+        chryso_pool_files,
+        chryso_pool_identity,
+        chryso_pool_page,
+        chryso_pool_port,
+        chryso_pool_sup,
         chryso_root_device,
         chryso_root_files,
         chryso_root_page,
-        chryso_root_port
+        chryso_root_port,
+        chryso_slot_adapter,
+        chryso_slot_fleet_adapter,
+        chryso_slot_keeper,
+        chryso_slot_sup,
+        chryso_slots
     ]},
     {env, []},
     {licenses, ["Apache-2.0"]}

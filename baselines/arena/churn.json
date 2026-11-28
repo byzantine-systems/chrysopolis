@@ -1,0 +1,155 @@
+{
+  "note": "Measured by every arena scenario, 5 runs each (ARENA_ITERATION 1 to 5), under the testbed's QEMU command (TCG, cortex-a53, 2 GiB). Bytes and pages only: TCG timing is not evidence. 40 cycles per workload in chunks of 5. footprint is the address span ever handed out (map_start - map_low plus brk_high - base). live is the pages mapped now plus the break, and live_net_none subtracts the PROT_NONE pages ERTS reserves for its literal super carrier, which stay reserved by design. bump_arena is the B5.1 record, before beam_server owned its arena.",
+  "arena_bytes": 536870912,
+  "page_bytes": 4096,
+  "runs": 5,
+  "zero_probe": {
+    "verdict": "refuted",
+    "runs_refuted": 5,
+    "warm_nonzero_bytes": 0,
+    "same_address": true,
+    "reuse_same_address_zeroed": true
+  },
+  "map_fixed": {
+    "relocated_requests": 0,
+    "relocated_pages": 0
+  },
+  "idle_after_boot": {
+    "default": {
+      "footprint_mib": 337,
+      "live_mib": 336,
+      "none_mib": 252,
+      "live_net_none_mib": 84,
+      "erlang_memory_total_mib": 33
+    },
+    "mcs0": {
+      "footprint_mib": 336,
+      "live_mib": 328,
+      "none_mib": 252,
+      "live_net_none_mib": 76,
+      "erlang_memory_total_mib": 33
+    },
+    "sbc": {
+      "footprint_mib": 337,
+      "live_mib": 335,
+      "none_mib": 252,
+      "live_net_none_mib": 83,
+      "erlang_memory_total_mib": 33
+    }
+  },
+  "net_bytes_per_cycle": {
+    "default": {
+      "heap": 0,
+      "ets": 0,
+      "binary_mbc": 0,
+      "literal": 0,
+      "binary_sbc": 0
+    },
+    "mcs0": {
+      "heap": 0,
+      "ets": 0,
+      "binary_mbc": 0,
+      "literal": 0,
+      "binary_sbc": 0
+    },
+    "sbc": {
+      "heap": 0,
+      "ets": 0,
+      "binary_mbc": 0,
+      "literal": 0,
+      "binary_sbc": 0
+    }
+  },
+  "exhausted_in": {
+    "default": null,
+    "mcs0": null,
+    "sbc": null
+  },
+  "churn_smoke": {
+    "image": "arena-sbc-image",
+    "runs_passed": 5,
+    "chunks": 8,
+    "held": "ok",
+    "footprint_mib": 351,
+    "live_mib": 344,
+    "none_pages": 64517,
+    "zeroed_pages": 110436
+  },
+  "churn_negative": {
+    "image": "arena-bump-image",
+    "runs_exhausted": 5,
+    "exhausted_after_chunks": 2
+  },
+  "exhaust_smoke": {
+    "runs_passed": 5,
+    "refused": 5,
+    "last_errno": 12,
+    "crash_dump": false
+  },
+  "exhaust_negative": {
+    "runs_dump_started": 5
+  },
+  "bump_arena": {
+    "note": "Measured by arena-zero-probe, arena-exhaust-smoke, arena-exhaust-negative and arena-churn-measure, 5 runs each (ARENA_ITERATION 1 to 5), under the testbed's QEMU command (TCG, cortex-a53, 2 GiB). Bytes and pages only: TCG timing is not evidence. 40 cycles per workload in chunks of 5. Consumption is the arena handed out since the observer started: map_start - map_low plus brk_high - base.",
+    "arena_bytes": 536870912,
+    "page_bytes": 4096,
+    "runs": 5,
+    "zero_probe": {
+      "verdict": "confirmed",
+      "runs_confirmed": 5,
+      "warm_nonzero_bytes": 1048576,
+      "block_bytes": 1048576,
+      "same_address": true
+    },
+    "map_fixed": {
+      "relocated_requests": 4,
+      "relocated_pages": 1019,
+      "grows_with_literal_churn": false
+    },
+    "idle_after_boot": {
+      "default": {
+        "consumption_mib": 406,
+        "erlang_memory_total_mib": 33
+      },
+      "mcs0": {
+        "consumption_mib_min": 480,
+        "consumption_mib_max": 486,
+        "erlang_memory_total_mib": 33
+      },
+      "sbc": {
+        "consumption_mib_min": 401,
+        "consumption_mib_max": 403,
+        "erlang_memory_total_mib": 33
+      }
+    },
+    "net_bytes_per_cycle": {
+      "default": {
+        "heap": 0,
+        "ets": 0,
+        "binary_mbc": 0,
+        "literal": 0,
+        "binary_sbc": {
+          "run_1": 294748,
+          "runs_2_to_5": 210534
+        }
+      }
+    },
+    "literal_one_time_mib": 12,
+    "exhausted_in": {
+      "default": null,
+      "mcs0": "heap (first chunk, every run)",
+      "sbc": "binary_sbc (chunk 2 of 8, every run, 40 MiB in two chunks)"
+    },
+    "exhaust_smoke": {
+      "runs_passed": 5,
+      "refused": 5,
+      "last_errno": 12,
+      "mapped_pages_at_exhaustion_min": 130528,
+      "mapped_pages_at_exhaustion_max": 130530,
+      "crash_dump": false
+    },
+    "exhaust_negative": {
+      "runs_dump_started": 5
+    }
+  }
+}

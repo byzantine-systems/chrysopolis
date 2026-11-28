@@ -316,7 +316,7 @@ def testbed(tmp_path_factory: pytest.TempPathFactory) -> Settings:
         ),
     )
 )
-# A fault inside a want, then the want held (W13).
+# A fault inside a want, then the want held.
 @example(
     run=Run(
         (), "pinned", (Absorb(kind="absorb", driver="blk"), Rewant(kind="rewant", driver="blk"))

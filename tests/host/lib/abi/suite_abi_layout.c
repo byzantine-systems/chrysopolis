@@ -4,7 +4,9 @@
  * abi_differential.zig. */
 #include "check.h"
 
+#include <chrysopolis/beam_memory.h>
 #include <chrysopolis/orchestrator_abi.h>
+#include <chrysopolis/pool_control.h>
 #include <chrysopolis/root_control.h>
 #include <chrysopolis/system_abi.h>
 #include <chrysopolis/worker_identity.h>
@@ -13,13 +15,17 @@
 
 /* Second inclusions go through macros so include sorting keeps them; each
  * must be a no-op behind its guard. */
+#define ABI_HEADER_MEMORY <chrysopolis/beam_memory.h>
 #define ABI_HEADER_ORCHESTRATOR <chrysopolis/orchestrator_abi.h>
+#define ABI_HEADER_POOL <chrysopolis/pool_control.h>
 #define ABI_HEADER_ROOT_CONTROL <chrysopolis/root_control.h>
 #define ABI_HEADER_SYSTEM <chrysopolis/system_abi.h>
 #define ABI_HEADER_IDENTITY <chrysopolis/worker_identity.h>
 #define ABI_HEADER_PROTOCOL <chrysopolis/worker_protocol.h>
 #define ABI_HEADER_STATUS <chrysopolis/worker_status.h>
+#include ABI_HEADER_MEMORY
 #include ABI_HEADER_ORCHESTRATOR
+#include ABI_HEADER_POOL
 #include ABI_HEADER_ROOT_CONTROL
 #include ABI_HEADER_SYSTEM
 #include ABI_HEADER_IDENTITY
@@ -33,6 +39,32 @@ static_assert(sizeof(chryso_root_status_header) == 88);
 static_assert(sizeof(chryso_root_child_status) == 80);
 static_assert(sizeof(chryso_root_event) == 32);
 static_assert(sizeof(chryso_root_status_page) == 16384);
+static_assert(sizeof(chryso_arena_status) == 256);
+static_assert(offsetof(chryso_arena_status, seq) == 16);
+static_assert(offsetof(chryso_arena_status, calls) == 40);
+static_assert(offsetof(chryso_arena_status, mapped_pages) == 136);
+static_assert(offsetof(chryso_arena_status, map_start) == 160);
+static_assert(offsetof(chryso_arena_status, map_top) == 168);
+static_assert(offsetof(chryso_arena_status, zeroed_pages) == 200);
+static_assert(offsetof(chryso_arena_status, reserved) == 208);
+static_assert(sizeof(chryso_pool_command) == 320);
+static_assert(offsetof(chryso_pool_command, slot) == 12);
+static_assert(offsetof(chryso_pool_command, generation) == 16);
+static_assert(offsetof(chryso_pool_command, reserved1) == 24);
+static_assert(offsetof(chryso_pool_command, body) == 64);
+static_assert(sizeof(chryso_pool_reply) == 64);
+static_assert(offsetof(chryso_pool_reply, generation) == 16);
+static_assert(offsetof(chryso_pool_reply, round) == 24);
+static_assert(offsetof(chryso_pool_reply, ticks) == 32);
+static_assert(offsetof(chryso_pool_reply, value) == 40);
+static_assert(offsetof(chryso_pool_reply, reserved) == 48);
+static_assert(sizeof(chryso_pool_empty_body) == 256);
+static_assert(sizeof(chryso_pool_commit_body) == 256);
+static_assert(sizeof(chryso_pool_ack_body) == 256);
+static_assert(sizeof(chryso_erts_arg) == 16);
+static_assert(sizeof(chryso_erts_args) == 128);
+static_assert(offsetof(chryso_erts_args, entries) == 16);
+static_assert(offsetof(chryso_erts_args, reserved) == 80);
 static_assert(offsetof(chryso_root_status_page, events) == 5048);
 static_assert(offsetof(chryso_root_status_header, applied_spec_generation) ==
               72);

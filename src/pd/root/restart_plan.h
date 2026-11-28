@@ -12,6 +12,8 @@
  *   cap         the effective budget is min(spec ?: compiled, hard_max)
  *   absorption  a gone record yields ignore_gone and stays unchanged
  *   monotone    lifetime_count never decreases
+ *   held        a slot never yields resume: within budget it is charged and
+ *               held stopped, past it it is gone (suite_root_policy)
  * A spec may raise a budget up to hard_max, so it does not only lower one. */
 
 #include "root_policy.h"
@@ -35,6 +37,9 @@ typedef struct {
   unsigned int compiled;
   unsigned int hard_max;
   uint64_t entry;
+  /* A pool slot: a fault within budget holds it stopped instead of
+   * restarting it. */
+  bool slot;
   root_restart_timed timed;
   /* The clock after the adapter's observation of now_ticks. */
   bool clock_available;
@@ -43,8 +48,8 @@ typedef struct {
 
 typedef struct {
   root_restart_action action;
-  /* The record to commit before acting: charged on resume, gone on a
-   * give-up, unchanged otherwise. */
+  /* The record to commit before acting: charged on resume, charged and
+   * stopped on hold, gone on a give-up, unchanged otherwise. */
   root_child_record next;
   /* The timed selector rejected the record or policy. The adapter turns the
    * clock off for good; the action is already a give-up. */

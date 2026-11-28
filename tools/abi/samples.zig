@@ -49,15 +49,69 @@ pub fn ctlReply() abi.CtlReply {
     return .{ .magic = abi.magic.reply, .version = abi.abi_version, .result = @intFromEnum(abi.CtlResult.ok), .values = .{ 5, 6, 7, 8 } };
 }
 
+pub fn arenaStatus() abi.ArenaStatus {
+    return .{ .magic = abi.magic.arena, .version = abi.abi_version, .last_refused_call = @intFromEnum(abi.ArenaCall.mmap), .last_refused_errno = 12, .seq = 9, .arena_base = 0x4000_0000, .arena_size = 0x2000_0000, .calls = .{ 3, 4, 1, 1 }, .refused = 1, .fixed = 1, .fixed_relocated = 1, .mapped_bytes = 0x1_0000, .unmapped_bytes = 0x1000, .brk_high = 0x4001_0000, .map_low = 0x5fff_0000, .last_refused_len = 0x4000_0000, .mapped_pages = 16, .incarnation = 2, .relocated_pages = 1, .map_start = 0x6000_0000, .map_top = 0x5fff_0000, .live_pages = 15, .hole_pages = 1, .none_pages = 4, .zeroed_pages = 12 };
+}
+
+pub fn poolCommand() abi.PoolCommand {
+    return .{ .magic = abi.magic.pool_command, .version = abi.abi_version, .op = @intFromEnum(abi.PoolOp.bump_round), .slot = 3, .generation = 7 };
+}
+
+pub fn poolReply() abi.PoolReply {
+    return .{ .magic = abi.magic.pool_reply, .version = abi.abi_version, .result = @intFromEnum(abi.PoolResult.ok), .slot = 3, .generation = 7, .round = 12, .ticks = 0x1234_5678, .value = 5 };
+}
+
+pub fn poolEmptyBody() abi.PoolEmptyBody {
+    return .{};
+}
+
+pub fn poolCommitBody() abi.PoolCommitBody {
+    return .{ .workload_ref = 0x0123_4567_89ab_cdef };
+}
+
+pub fn poolAckBody() abi.PoolAckBody {
+    return .{ .ack = 3 };
+}
+
+/// A WORK request as the BEAM hands it to beam_server: no generation or
+/// sequence yet, four payload bytes.
+pub fn poolPublishBody() abi.JournalEntry {
+    var entry = std.mem.zeroes(abi.JournalEntry);
+    entry.request_id = 9;
+    entry.workload_id = @intFromEnum(abi.NativeWorkload.echo);
+    entry.deadline_ticks = 1000;
+    entry.kind = @intFromEnum(abi.RequestKind.work);
+    entry.payload_length = 4;
+    entry.payload[0] = 1;
+    entry.payload[1] = 2;
+    entry.payload[2] = 3;
+    entry.payload[3] = 4;
+    return entry;
+}
+
+/// One flag, the rest unused: the canonical form of the map {mm_mcs => 0}.
+pub fn ertsArgs() abi.ErtsArgs {
+    const unused: abi.ErtsArg = .{ .flag = @intFromEnum(abi.ErtsFlag.none), .value = 0 };
+    return .{ .magic = abi.magic.erts_args, .version = abi.abi_version, .entries = .{ .{ .flag = @intFromEnum(abi.ErtsFlag.mm_mcs), .value = 0 }, unused, unused, unused } };
+}
+
+/// CRC over the identity body, the bytes the BEAM writes only while the slot
+/// is stopped, with the CRC field read as zero.
+pub fn sealIdentity(page: *abi.WorkerIdentity) void {
+    page.header.crc32 = 0;
+    page.header.crc32 = std.hash.Crc32.hash(std.mem.asBytes(page)[0..abi.identity_body_size]);
+}
+
 pub fn workerIdentity() abi.WorkerIdentity {
     var page = std.mem.zeroes(abi.WorkerIdentity);
-    page.header = .{ .magic = abi.magic.worker_identity, .abi_version = abi.abi_version, .slot = 3, .class = 0, .generation = 7, .workload_ref = 11, .desired_phase = @intFromEnum(abi.SlotPhase.ready), .completion_ack = 4 };
+    page.header = .{ .magic = abi.magic.worker_identity, .abi_version = abi.abi_version, .slot = 3, .class = 0, .generation = 7, .workload_ref = 11, .desired = @intFromEnum(abi.SlotDesired.run), .crc32 = 0, .completion_ack = 4, .round = 9 };
+    sealIdentity(&page);
     return page;
 }
 
 pub fn workerStatus() abi.WorkerStatus {
     var page = std.mem.zeroes(abi.WorkerStatus);
-    page.header = .{ .magic = abi.magic.worker_status, .abi_version = abi.abi_version, .slot = 3, .class = 0, .generation = 7, .phase = @intFromEnum(abi.SlotPhase.ready), .health = @intFromEnum(abi.WorkerHealth.healthy), .request_ack = 4, .heartbeat_ticks = 100, .accepted_count = 4, .completed_count = 3, .queue_depth = 1, .failed_count = 0, .status_seq = 6 };
+    page.header = .{ .magic = abi.magic.worker_status, .abi_version = abi.abi_version, .slot = 3, .class = 0, .generation = 7, .phase = @intFromEnum(abi.WorkerPhase.ready), .health = @intFromEnum(abi.WorkerHealth.healthy), .request_ack = 4, .heartbeat_ticks = 100, .accepted_count = 4, .completed_count = 3, .queue_depth = 1, .failed_count = 0, .status_seq = 6, .round_echo = 9, .progress = 512, .fail_reason = @intFromEnum(abi.WorkerFailReason.none), .identity_crc32 = workerIdentity().header.crc32 };
     return page;
 }
 
@@ -105,6 +159,14 @@ pub fn image(allocator: std.mem.Allocator, checker: []const u8) error{ OutOfMemo
     if (eql(u8, checker, "spec_header") or eql(u8, checker, "spec_bank")) return allocator.dupe(u8, std.mem.asBytes(&spec()));
     if (eql(u8, checker, "ctl_command")) return allocator.dupe(u8, std.mem.asBytes(&ctlCommand()));
     if (eql(u8, checker, "ctl_reply")) return allocator.dupe(u8, std.mem.asBytes(&ctlReply()));
+    if (eql(u8, checker, "arena_status")) return allocator.dupe(u8, std.mem.asBytes(&arenaStatus()));
+    if (eql(u8, checker, "erts_args")) return allocator.dupe(u8, std.mem.asBytes(&ertsArgs()));
+    if (eql(u8, checker, "pool_command")) return allocator.dupe(u8, std.mem.asBytes(&poolCommand()));
+    if (eql(u8, checker, "pool_reply")) return allocator.dupe(u8, std.mem.asBytes(&poolReply()));
+    if (eql(u8, checker, "pool_empty_body")) return allocator.dupe(u8, std.mem.asBytes(&poolEmptyBody()));
+    if (eql(u8, checker, "pool_commit_body")) return allocator.dupe(u8, std.mem.asBytes(&poolCommitBody()));
+    if (eql(u8, checker, "pool_ack_body")) return allocator.dupe(u8, std.mem.asBytes(&poolAckBody()));
+    if (eql(u8, checker, "pool_publish_body")) return allocator.dupe(u8, std.mem.asBytes(&poolPublishBody()));
     if (eql(u8, checker, "worker_identity")) return allocator.dupe(u8, std.mem.asBytes(&workerIdentity()));
     if (eql(u8, checker, "worker_status")) return allocator.dupe(u8, std.mem.asBytes(&workerStatus()));
     if (eql(u8, checker, "request_journal")) return allocator.dupe(u8, std.mem.asBytes(&journal(false)));

@@ -22,7 +22,11 @@ Non-law: a spec may *raise* a budget, up to `hard_max`.
 -export_type([record/0, action/0]).
 
 -doc "One child's restart record.".
--type record() :: #{state := live | gone, lifetime := non_neg_integer()}.
+-type record() :: #{
+    state := live | gone | stopped,
+    lifetime := non_neg_integer(),
+    slot_generation => non_neg_integer()
+}.
 
 -doc "What Root does with a fault or an accepted restart request.".
 -type action() ::

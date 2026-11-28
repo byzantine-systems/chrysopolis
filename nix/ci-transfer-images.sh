@@ -29,6 +29,11 @@ attrs=(
   .#orch-image-nc
   .#fallback-image
   .#fallback-nomap-image
+  .#arena-zero-image
+  .#arena-dump-image
+  .#arena-mcs0-image
+  .#arena-sbc-image
+  .#arena-bump-image
 )
 
 case "$mode" in

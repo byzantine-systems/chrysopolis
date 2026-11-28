@@ -135,8 +135,12 @@ const beam_include_dirs = [_][]const u8{
     "src/pd/beam/restart",
     "src/pd/beam/security",
     "src/pd/beam/control",
-    // The shared status reader behind /dev/chrysostat.
+    "src/pd/beam/memory",
+    // The shared status reader behind /dev/chrysostat, and the identity
+    // writer behind /dev/chrysopool's COMMIT_IDENTITY.
     "src/lib/abi",
+    // The journal behind PUBLISH_REQUEST.
+    "src/lib/journal",
 };
 
 // Build + install one sDDF component PD: its sources, the shared sDDF includes,
@@ -425,7 +429,15 @@ pub fn build(b: *std.Build) void {
     const first_party_flags = cflags.firstParty(diagnostic);
     const runtime_flags = cflags.runtime(diagnostic);
     // The trace is beam_server-only, so only the glue sees CHRYSO_TRACE.
-    const glue_flags = if (opts.trace) cflags.withDefine(b, runtime_flags, "-DCHRYSO_TRACE=1") else runtime_flags;
+    const traced_flags = if (opts.trace) cflags.withDefine(b, runtime_flags, "-DCHRYSO_TRACE=1") else runtime_flags;
+    // The arena negative control, also glue-only. No shipped image sets it.
+    const bump_flags = if (opts.arena_bump) cflags.withDefine(b, traced_flags, "-DCHRYSO_ARENA_BUMP=1") else traced_flags;
+    // The request smoke's negative control, glue-only too. No shipped image
+    // sets it.
+    const skip_flags = if (opts.pool_skip_generation) cflags.withDefine(b, bump_flags, "-DCHRYSO_POOL_SKIP_GENERATION=1") else bump_flags;
+    // The notification smoke's fault injector, glue-only. No shipped image
+    // sets it.
+    const glue_flags = if (opts.pool_quiet_publish) cflags.withDefine(b, skip_flags, "-DCHRYSO_POOL_QUIET_PUBLISH=1") else skip_flags;
     const runtime_abi = abi_schema.load(b.allocator, "interfaces/generated/system-abi.json") catch |err| {
         std.debug.panic("invalid interfaces/generated/system-abi.json: {s}", .{@errorName(err)});
     };
@@ -556,6 +568,8 @@ pub fn build(b: *std.Build) void {
     root_pd.root_module.addCSourceFile(.{ .file = b.path("src/pd/root/restart_plan.c"), .flags = first_party_flags });
     root_pd.root_module.addIncludePath(b.path("src/pd/root"));
     root_pd.root_module.addIncludePath(b.path("src/pd/root/policy"));
+    // exit_cause.h: the BEAM's exit cause, encoded by beam_server and read here.
+    root_pd.root_module.addIncludePath(b.path("src/lib/abi"));
     if (diagnostic) {
         root_pd.root_module.addCSourceFile(.{
             .file = b.path("src/pd/root/policy/header_probe.c"),
@@ -570,6 +584,35 @@ pub fn build(b: *std.Build) void {
     // collected the section.
     root_pd.link_gc_sections = false;
     b.installArtifact(root_pd);
+
+    // worker.elf: one native pool slot, run as all 16 of a pool image's slots.
+    // Like Root it is no sDDF component and links no libc: memcpy-free C, the
+    // generated ABI headers and libmicrokit. It defines its own _start (see
+    // src/pd/worker/native/worker.c), so libmicrokit's crt0.o is never
+    // extracted. Built in every run, staged only by the pool profile.
+    const worker_pd = microkit.addPd(microkit_context, "worker.elf", target, first_party_optimize);
+    worker_pd.root_module.addCSourceFile(.{ .file = b.path("src/pd/worker/native/worker.c"), .flags = first_party_flags });
+    // Negative controls, worker-only, each in the one file it changes. No
+    // shipped image stages one.
+    const gate_flags = if (opts.worker_defect == .slot) cflags.withDefine(b, first_party_flags, "-DWORKER_SKIP_SLOT_CHECK=1") else first_party_flags;
+    const live_flags = switch (opts.worker_defect) {
+        .stall_echo => cflags.withDefine(b, first_party_flags, "-DWORKER_DEFECT_STALL_ECHO=1"),
+        .idle_silent => cflags.withDefine(b, first_party_flags, "-DWORKER_DEFECT_IDLE_SILENT=1"),
+        .none, .slot => first_party_flags,
+    };
+    worker_pd.root_module.addCSourceFile(.{ .file = b.path("src/pd/worker/native/identity_gate.c"), .flags = gate_flags });
+    worker_pd.root_module.addCSourceFile(.{ .file = b.path("src/pd/worker/native/boot_machine.c"), .flags = first_party_flags });
+    // The worker's half of a liveness round.
+    worker_pd.root_module.addCSourceFile(.{ .file = b.path("src/pd/worker/native/liveness.c"), .flags = live_flags });
+    // The execution machine the worker serves its request journal with.
+    worker_pd.root_module.addCSourceFile(.{ .file = b.path("src/pd/worker/native/exec.c"), .flags = first_party_flags });
+    // The one-writer journals, shared with beam_server and tests/host.
+    worker_pd.root_module.addCSourceFile(.{ .file = b.path("src/lib/journal/journal.c"), .flags = first_party_flags });
+    worker_pd.root_module.addIncludePath(b.path("src/lib/journal"));
+    worker_pd.root_module.addIncludePath(b.path("src/pd/worker/native"));
+    worker_pd.root_module.addConfigHeader(generated_abi);
+    abi_probes.addGenerated(b, worker_pd.root_module);
+    b.installArtifact(worker_pd);
 
     if (with_crasher) {
         // A separate ELF exercises the timed policy under QEMU. It is staged
@@ -587,6 +630,7 @@ pub fn build(b: *std.Build) void {
         test_root.root_module.addCSourceFile(.{ .file = b.path("src/pd/root/restart_plan.c"), .flags = test_root_flags });
         test_root.root_module.addIncludePath(b.path("src/pd/root"));
         test_root.root_module.addIncludePath(b.path("src/pd/root/policy"));
+        test_root.root_module.addIncludePath(b.path("src/lib/abi"));
         test_root.root_module.addConfigHeader(generated_abi);
         abi_probes.addGenerated(b, test_root.root_module);
         test_root.link_gc_sections = false;
@@ -651,6 +695,7 @@ pub fn build(b: *std.Build) void {
             "io/network/runtime_network.c",
             "payload/runtime_payload.c",
             "payload/runtime_boot_select.c",
+            "payload/runtime_erts_args.c",
             "compat/syscall/runtime_syscalls.c",
             "io/console/runtime_console.c",
             "compat/fd/runtime_fd.c",
@@ -663,10 +708,16 @@ pub fn build(b: *std.Build) void {
             "compat/syscall/runtime_sys_sync.c",
             "compat/syscall/runtime_sys_identity.c",
             "compat/syscall/runtime_sys_devices.c",
+            "compat/syscall/runtime_sys_mem.c",
             "restart/runtime_pd_restart.c",
             "restart/runtime_pd_restart_parse.c",
             "control/runtime_control_dev.c",
+            "control/runtime_pool_dev.c",
             "control/runtime_ctl_device.c",
+            "control/runtime_owner.c",
+            "control/runtime_pool_device.c",
+            "memory/runtime_mem_stats.c",
+            "memory/runtime_arena.c",
             "compat/pthread/runtime_cothread.c",
             "compat/pthread/runtime_stack.c",
             "compat/pthread/runtime_wait.c",
@@ -686,6 +737,12 @@ pub fn build(b: *std.Build) void {
     });
     // Root's status reader, shared with tests/host, backs /dev/chrysostat.
     glue.root_module.addCSourceFile(.{ .file = b.path("src/lib/abi/root_status_reader.c"), .flags = glue_flags });
+    // The worker status reader, shared with tests/host, backs /dev/chrysopool.
+    glue.root_module.addCSourceFile(.{ .file = b.path("src/lib/abi/worker_status_reader.c"), .flags = glue_flags });
+    // The identity writer and the journal, shared with the worker, the pool
+    // fixture and tests/host, back /dev/chrysopool's request ops.
+    glue.root_module.addCSourceFile(.{ .file = b.path("src/lib/abi/identity_writer.c"), .flags = glue_flags });
+    glue.root_module.addCSourceFile(.{ .file = b.path("src/lib/journal/journal.c"), .flags = glue_flags });
 
     if (diagnostic) {
         glue.root_module.addCSourceFile(.{
@@ -782,7 +839,12 @@ pub fn build(b: *std.Build) void {
         beam_test.root_module.addCSourceFile(.{ .file = b.path("src/pd/test_support/spec_fixture.c"), .flags = first_party_flags });
         beam_test.root_module.addCSourceFile(.{ .file = b.path("src/lib/abi/spec_writer.c"), .flags = first_party_flags });
         beam_test.root_module.addCSourceFile(.{ .file = b.path("src/pd/test_support/command_fixture.c"), .flags = first_party_flags });
+        beam_test.root_module.addCSourceFile(.{ .file = b.path("src/pd/test_support/arena_fixture.c"), .flags = first_party_flags });
+        beam_test.root_module.addCSourceFile(.{ .file = b.path("src/pd/test_support/pool_fixture.c"), .flags = first_party_flags });
+        beam_test.root_module.addCSourceFile(.{ .file = b.path("src/pd/test_support/fixture_ppc.c"), .flags = first_party_flags });
+        // The pool fixture's identity writer and journal come from the glue.
         beam_test.root_module.addIncludePath(b.path("src/lib/abi"));
+        beam_test.root_module.addIncludePath(b.path("src/lib/journal"));
         beam_test.root_module.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/include", .{board_dir}) });
         beam_test.root_module.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/include", .{lions_libc}) });
         abi_probes.addGenerated(b, beam_test.root_module);

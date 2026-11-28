@@ -2,9 +2,9 @@
 -moduledoc """
 What the orchestrator knows about Root: `unknown`, or the newest status page
 seen, stamped `{root_generation, seq}`. Input is a page `chryso_abi_codec`
-decoded, with states as atoms.
-
-Laws, through `view/1`:
+decoded, with states as atoms. It is a `chryso_stamp` register whose value
+is the page, so the laws below are that register's, held once by
+`prop_stamp` at every instance and here again through `view/1`:
 
 - **semilattice**: `merge` is associative, commutative and idempotent.
 - **identity**: `unknown()` is its identity, so a failed read loses nothing.
@@ -52,13 +52,13 @@ second.
 -type stamp() :: {non_neg_integer(), non_neg_integer()}.
 
 -doc "Nothing known, or the newest page seen.".
--opaque knowledge() :: unknown | {known, stamp(), page()}.
+-opaque knowledge() :: chryso_stamp:register(stamp(), page()).
 
 -doc "Knowing nothing: the merge identity.".
 -spec unknown() -> knowledge().
 %% Constructors: unknown/0 and from_page/1. Nothing else builds a knowledge().
 unknown() ->
-    unknown.
+    chryso_stamp:unknown().
 
 -doc """
 Knowledge of exactly one page, or `{error, invalid}` when the term is not a
@@ -85,7 +85,7 @@ from_page(
     is_map(Children)
 ->
     case lists:all(fun valid_child/1, maps:to_list(Children)) of
-        true -> {ok, {known, {G, S}, Page}};
+        true -> {ok, chryso_stamp:known({G, S}, Page)};
         false -> {error, invalid}
     end;
 from_page(_) ->
@@ -101,30 +101,26 @@ valid_child(_) ->
 
 -doc "The newer of two pieces of knowledge.".
 -spec merge(A :: knowledge(), B :: knowledge()) -> knowledge().
-merge(unknown, K) ->
-    K;
-merge(K, unknown) ->
-    K;
-merge({known, _, _} = A, {known, _, _} = B) ->
-    max(A, B).
+merge(A, B) ->
+    chryso_stamp:merge(A, B).
 
 -doc "The page known, or `unknown`.".
 -spec view(Knowledge :: knowledge()) -> unknown | page().
-view(unknown) ->
-    unknown;
-view({known, _, Page}) ->
-    Page.
+view(Knowledge) ->
+    case chryso_stamp:view(Knowledge) of
+        unknown -> unknown;
+        {_Stamp, Page} -> Page
+    end.
 
 -doc "One child's row, or `unknown` when nothing is known or the page lacks it.".
 -spec child(Knowledge :: knowledge(), Child :: non_neg_integer()) -> unknown | child_row().
-child(unknown, _Child) ->
-    unknown;
-child({known, _, #{children := Children}}, Child) ->
-    maps:get(Child, Children, unknown).
+child(Knowledge, Child) ->
+    case view(Knowledge) of
+        unknown -> unknown;
+        #{children := Children} -> maps:get(Child, Children, unknown)
+    end.
 
 -doc "The stamp known, or `unknown`.".
 -spec stamp(Knowledge :: knowledge()) -> unknown | stamp().
-stamp(unknown) ->
-    unknown;
-stamp({known, Stamp, _}) ->
-    Stamp.
+stamp(Knowledge) ->
+    chryso_stamp:stamp(Knowledge).

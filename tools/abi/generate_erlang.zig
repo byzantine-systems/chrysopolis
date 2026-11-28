@@ -12,7 +12,7 @@ const snake = naming.snake;
 const camel = naming.camel;
 const upper = naming.upper;
 
-pub const RenderError = Writer.Error || error{ UnknownRecord, UnknownChecker, UnknownField };
+pub const RenderError = Writer.Error || error{ UnknownRecord, UnknownChecker, UnknownField, UnsupportedRule };
 
 /// Nominal generation types: a spec generation and a slot generation must never be interchanged.
 const Nominal = struct { record: []const u8, field: []const u8, type_name: []const u8 };
@@ -400,6 +400,89 @@ fn writeChecker(w: *Writer, checker: checks.Checker) RenderError!void {
     } else {
         try w.print("check_{s}(_Bin) ->\n    {{error, size}}.\n\n", .{name});
     }
+    if (journalWindow(checker)) |window| try writeJournalParts(w, checker, window);
+}
+
+/// The journal window a checker walks, or null for any other checker.
+fn journalWindow(checker: checks.Checker) ?checks.Window {
+    for (checker.rules) |rule| switch (rule.scope) {
+        .window => |window| if (window.mode == .journal) return window,
+        else => {},
+    };
+    return null;
+}
+
+/// A journal checker split in two, from the same rules, as the C projection
+/// splits it: the header alone, and one entry by sequence. A consumer checks
+/// the header and exactly the entries it takes, never the older live slots a
+/// producer may legally be overwriting once they are acknowledged.
+fn writeJournalParts(w: *Writer, checker: checks.Checker, window: checks.Window) RenderError!void {
+    const name = checker.name;
+    try w.print(
+        \\-doc "The whole-page rules of `check_{s}/1`, without its window.".
+        \\-doc #{{group => ~"Checkers"}}.
+        \\-spec check_{s}_header(term()) -> ok | {{error, reject()}}.
+        \\check_{s}_header(Bin) when is_binary(Bin), byte_size(Bin) =:= {d} ->
+        \\    maybe
+        \\
+    , .{ name, name, name, checker.size });
+    var first = true;
+    var start: usize = 0;
+    while (start < checker.rules.len) {
+        var end = start + 1;
+        while (end < checker.rules.len and checker.rules[end].class == checker.rules[start].class and
+            std.meta.eql(checker.rules[end].scope, checker.rules[start].scope)) end += 1;
+        if (checker.rules[start].scope == .whole) {
+            if (!first) try w.writeAll(",\n");
+            first = false;
+            try writeGroup(w, checker.rules[start..end]);
+        }
+        start = end;
+    }
+    try w.print(
+        \\
+        \\    end;
+        \\check_{s}_header(_Bin) ->
+        \\    {{error, size}}.
+        \\
+        \\-doc """
+        \\The window rules of `check_{s}/1` for the entry of sequence `Seq`, in their
+        \\precedence order, against the header's generation. Sequence 0 is `torn`.
+        \\""".
+        \\-doc #{{group => ~"Checkers"}}.
+        \\-spec check_{s}_entry(term(), term()) -> ok | {{error, reject()}}.
+        \\check_{s}_entry(Bin, 0) when is_binary(Bin), byte_size(Bin) =:= {d} ->
+        \\    {{error, torn}};
+        \\check_{s}_entry(Bin, Seq) when
+        \\    is_binary(Bin), byte_size(Bin) =:= {d}, is_integer(Seq), Seq > 0, Seq =< 16#FFFFFFFFFFFFFFFF
+        \\->
+        \\    At = {d} + ((Seq - 1) rem {d}) * {d},
+        \\    maybe
+        \\
+    , .{ name, name, name, name, checker.size, name, checker.size, window.base, window.capacity, window.stride });
+    first = true;
+    start = 0;
+    while (start < checker.rules.len) {
+        var end = start + 1;
+        while (end < checker.rules.len and checker.rules[end].class == checker.rules[start].class and
+            std.meta.eql(checker.rules[end].scope, checker.rules[start].scope)) end += 1;
+        if (checker.rules[start].scope == .window) {
+            if (!first) try w.writeAll(",\n");
+            first = false;
+            try w.writeAll("        ok ?= expect(");
+            try writeConditions(w, checker.rules[start..end], "At");
+            try w.print(", {s})", .{@tagName(checker.rules[start].class)});
+        }
+        start = end;
+    }
+    try w.print(
+        \\
+        \\    end;
+        \\check_{s}_entry(_Bin, _Seq) ->
+        \\    {{error, size}}.
+        \\
+        \\
+    , .{name});
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -482,17 +565,27 @@ fn writeToBinary(w: *Writer, record: model.Record) Writer.Error!void {
     try w.writeAll(">>.\n\n");
 }
 
+/// The record a CRC rule seals: the row type of a row scope (a spec bank), the
+/// checker's own record for a whole-record scope (a worker identity).
+fn sealedRecord(checker: checks.Checker, scope: checks.Scope) RenderError!model.Record {
+    const page = try findRecord(checker.record);
+    return switch (scope) {
+        .whole => page,
+        .rows, .selected => |rows| try findRecord((try fieldAt(page, rows.base)).element),
+        .window => error.UnsupportedRule,
+    };
+}
+
 /// `seal_<record>/1` for each CRC rule: fills in the CRC, reading the zeroed spans as zero.
 fn writeSeal(w: *Writer, checker: checks.Checker) RenderError!void {
-    const page = try findRecord(checker.record);
     for (checker.rules) |rule| {
         if (rule.check != .crc32) continue;
         const crc = rule.check.crc32;
-        const rows = rule.scope.selected;
-        const bank = try findRecord((try fieldAt(page, rows.base)).element);
+        const bank = try sealedRecord(checker, rule.scope);
         const name = snake(bank.name);
         // Pieces between the stored CRC and the zeroed spans, in offset order.
-        const Piece = struct { offset: usize, len: usize, kind: enum { keep, crc, zeroed } };
+        // `tail` is the record past the CRC's span: kept, never covered.
+        const Piece = struct { offset: usize, len: usize, kind: enum { keep, crc, zeroed, tail } };
         var pieces: [8]Piece = undefined;
         var count: usize = 0;
         var cursor: usize = crc.span.offset;
@@ -513,6 +606,12 @@ fn writeSeal(w: *Writer, checker: checks.Checker) RenderError!void {
             pieces[count] = .{ .offset = cursor, .len = end - cursor, .kind = .keep };
             count += 1;
         }
+        // Bytes after the span are kept as they are, so the function takes the
+        // whole record even when the CRC covers only its prefix.
+        if (bank.size > end) {
+            pieces[count] = .{ .offset = end, .len = bank.size - end, .kind = .tail };
+            count += 1;
+        }
         try w.print("-doc \"Stores the CRC-32 of a `{s}`, computed with the CRC and zeroed fields read as zero.\".\n", .{bank.name});
         try w.writeAll("-doc #{group => ~\"Records\"}.\n");
         try w.print("-spec seal_{f}(binary()) -> binary().\nseal_{f}(<<", .{ name, name });
@@ -520,15 +619,19 @@ fn writeSeal(w: *Writer, checker: checks.Checker) RenderError!void {
             if (i != 0) try w.writeAll(", ");
             switch (piece.kind) {
                 .crc => try w.print("_:{d}", .{piece.len * 8}),
-                .keep, .zeroed => try w.print("P{d}:{d}/binary", .{ i, piece.len }),
+                .keep, .zeroed, .tail => try w.print("P{d}:{d}/binary", .{ i, piece.len }),
             }
         }
         try w.writeAll(">>) ->\n    Crc = erlang:crc32([");
+        var listed = false;
         for (pieces[0..count], 0..) |piece, i| {
-            if (i != 0) try w.writeAll(", ");
+            if (piece.kind == .tail) continue;
+            if (listed) try w.writeAll(", ");
+            listed = true;
             switch (piece.kind) {
                 .keep => try w.print("P{d}", .{i}),
                 .crc, .zeroed => try w.print("<<0:{d}>>", .{piece.len * 8}),
+                .tail => unreachable,
             }
         }
         try w.writeAll("]),\n    <<");
@@ -536,7 +639,7 @@ fn writeSeal(w: *Writer, checker: checks.Checker) RenderError!void {
             if (i != 0) try w.writeAll(", ");
             switch (piece.kind) {
                 .crc => try w.print("Crc:{d}/little", .{piece.len * 8}),
-                .keep, .zeroed => try w.print("P{d}/binary", .{i}),
+                .keep, .zeroed, .tail => try w.print("P{d}/binary", .{i}),
             }
         }
         try w.writeAll(">>.\n\n");
@@ -643,9 +746,26 @@ fn writeEnum(w: *Writer, enumeration: model.Enum) Writer.Error!void {
         try w.print("{f}_value({s}) -> {d}{s}\n", .{ name, value.name, value.value, if (i + 1 == enumeration.values.len) "." else ";" });
     }
     try w.writeByte('\n');
-    if (!enumeration.wire) return;
+    // The predicate exists only for an enum a checker tests, since the codec
+    // compiles with warnings as errors and an unused function is one.
+    if (!enumeration.wire or !checkedEnum(enumeration.name)) return;
     for (enumeration.values) |value| try w.print("is_{f}({d}) -> true;\n", .{ name, value.value });
     try w.print("is_{f}(_) -> false.\n\n", .{name});
+}
+
+/// True when some checker rule tests membership in the named enum.
+fn checkedEnum(name: []const u8) bool {
+    for (checks.checkers) |checker| {
+        for (checker.rules) |rule| {
+            const member: checks.Member = switch (rule.check) {
+                .member => |value| value,
+                .kind_member => |value| value.member,
+                else => continue,
+            };
+            if (std.mem.eql(u8, member.enumeration, name)) return true;
+        }
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -710,6 +830,7 @@ fn writeExports(w: *Writer) RenderError!void {
     try w.writeAll("-export([layout_digest/0, abi_version/0");
     for (checks.checkers) |checker| {
         try w.print(", check_{s}/{d}", .{ checker.name, @as(u8, if (checker.selector != null) 2 else 1) });
+        if (journalWindow(checker) != null) try w.print(", check_{s}_header/1, check_{s}_entry/2", .{ checker.name, checker.name });
         if (checker.selector != null) continue;
         if (hasSelectorSibling(checker)) {
             try w.print(", decode_{f}/1", .{snake(checker.record)});
@@ -719,12 +840,52 @@ fn writeExports(w: *Writer) RenderError!void {
     }
     for (checks.checkers) |checker| {
         for (checker.rules) |rule| {
-            if (rule.check == .crc32) try w.print(", seal_{f}/1", .{snake((try fieldAt(try findRecord(checker.record), rule.scope.selected.base)).element)});
+            if (rule.check == .crc32) try w.print(", seal_{f}/1", .{snake((try sealedRecord(checker, rule.scope)).name)});
         }
     }
     for (model.description.records) |record| try w.print(", {f}_from_binary/1, {f}_to_binary/1", .{ snake(record.name), snake(record.name) });
     for (model.description.enums) |enumeration| try w.print(", {f}_to_atom/1, {f}_value/1", .{ snake(enumeration.name), snake(enumeration.name) });
-    try w.writeAll("]).\n\n");
+    try w.writeAll(", request_transitions/0, slot_transitions/0]).\n\n");
+}
+
+/// The request lifecycle table as `{From, Event, To}` triples, the shape of
+/// the `transitions/0` tables in `chryso_core`, so a test can hold
+/// `chryso_request:transitions/0` to it.
+fn writeRequestTransitions(w: *Writer) Writer.Error!void {
+    try w.writeAll(
+        \\-doc """
+        \\Every legal request edge as `{From, Event, To}`: `(From, Event)` is
+        \\unique and no row leaves `completed`, `cancelled`, `expired` or
+        \\`unknown`, so an id reaches at most one terminal state.
+        \\""".
+        \\-spec request_transitions() -> [{request_state(), request_event(), request_state()}].
+        \\request_transitions() ->
+        \\    [
+        \\
+    );
+    for (model.description.request_transitions, 0..) |t, i| {
+        try w.print("        {{{s}, {s}, {s}}}{s}\n", .{ t.from, t.event, t.to, if (i + 1 == model.description.request_transitions.len) "" else "," });
+    }
+    try w.writeAll("    ].\n\n");
+}
+
+/// The slot lifecycle table as `{From, Event, To}` triples, so a test can
+/// hold `chryso_slot_life:transitions/0` to it.
+fn writeSlotTransitions(w: *Writer) Writer.Error!void {
+    try w.writeAll(
+        \\-doc """
+        \\Every legal slot edge as `{From, Event, To}`: `(From, Event)` is unique,
+        \\and no row leaves `gone`.
+        \\""".
+        \\-spec slot_transitions() -> [{slot_phase(), slot_event(), slot_phase()}].
+        \\slot_transitions() ->
+        \\    [
+        \\
+    );
+    for (model.description.transitions, 0..) |t, i| {
+        try w.print("        {{{s}, {s}, {s}}}{s}\n", .{ t.from, t.event, t.to, if (i + 1 == model.description.transitions.len) "" else "," });
+    }
+    try w.writeAll("    ].\n\n");
 }
 
 fn writeCodec(w: *Writer) RenderError!void {
@@ -768,6 +929,8 @@ fn writeCodec(w: *Writer) RenderError!void {
         try writeToBinary(w, record);
     }
     for (model.description.enums) |enumeration| try writeEnum(w, enumeration);
+    try writeRequestTransitions(w);
+    try writeSlotTransitions(w);
     try w.writeAll(helpers);
 }
 

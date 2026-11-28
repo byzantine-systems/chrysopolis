@@ -118,4 +118,8 @@ event(5) -> "epoll_enter";
 event(6) -> "epoll_exit";
 event(7) -> "notified";
 event(8) -> "drain_rearm";
+event(9) -> "mem_brk";
+event(10) -> "mem_mmap";
+event(11) -> "mem_munmap";
+event(12) -> "mem_mprotect";
 event(N) -> integer_to_list(N).

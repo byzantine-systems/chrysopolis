@@ -30,7 +30,8 @@ After the run, fair rounds must leave no open want (**converges**).
 -export([
     prop_lifecycle/0,
     prop_duplicate_reads_change_nothing/0,
-    prop_a_held_want_needs_no_command/0
+    prop_a_held_want_needs_no_command/0,
+    prop_a_blind_read_settles_nothing/0
 ]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
@@ -66,11 +67,39 @@ prop_duplicate_reads_change_nothing() ->
         begin
             ok = ?W:reset(),
             _ = run_commands(?MODULE, Cmds),
-            Page = ?W:page(),
-            {_, S1} = chryso_lifecycle:step({observed, Page}, ?W:controller()),
-            {E2, S2} = chryso_lifecycle:step({observed, Page}, S1),
-            {E3, S3} = chryso_lifecycle:step({observed, chryso_observe:unknown()}, S1),
+            %% The same reply delivered twice carries the same read number.
+            Read = #{read => ?W:reads() + 1, knowledge => ?W:page()},
+            {_, S1} = chryso_lifecycle:step({observed, Read}, ?W:controller()),
+            {E2, S2} = chryso_lifecycle:step({observed, Read}, S1),
+            Blind = #{read => ?W:reads() + 2, knowledge => chryso_observe:unknown()},
+            {E3, S3} = chryso_lifecycle:step({observed, Blind}, S1),
             E2 =:= [] andalso S2 =:= S1 andalso E3 =:= [] andalso S3 =:= S1
+        end
+    ).
+
+%% A read that saw nothing settles nothing: after a lost command, an unknown
+%% read numbered later leaves the command unsettled, so nothing is resent,
+%% and only a later read that sees the page releases it (Root did nothing,
+%% so the command goes out again). Judging by the merged page instead would
+%% resend on the blind read.
+prop_a_blind_read_settles_nothing() ->
+    ?FORALL(
+        {Child, Faults},
+        {oneof([0, 1, 2]), integer(0, 1)},
+        begin
+            ok = ?W:reset(),
+            _ = [?W:fault(Child) || _ <- lists:seq(1, Faults)],
+            _ = ?W:tick(10),
+            _ = ?W:scan(),
+            #{emitted := [_]} = ?W:want(Child),
+            #{emitted := []} = ?W:deadline(),
+            #{emitted := Blind} = ?W:unknown_scan(),
+            #{emitted := Stale} = ?W:stale_scan(),
+            #{emitted := Seen} = ?W:scan(),
+            ?WHENFAIL(
+                io:format("blind ~p stale ~p seen ~p~n", [Blind, Stale, Seen]),
+                Blind =:= [] andalso Stale =:= [] andalso length(Seen) =:= 1
+            )
         end
     ).
 
@@ -83,7 +112,10 @@ prop_a_held_want_needs_no_command() ->
             ok = ?W:reset(),
             _ = run_commands(?MODULE, Cmds),
             _ = ?W:open_wants(),
-            Inputs = [{observed, ?W:page()} | [{want, C, T} || C := T <- ?W:last_restarts()]],
+            Inputs = [
+                {observed, #{read => 1, knowledge => ?W:page()}}
+                | [{want, C, T} || C := T <- ?W:last_restarts()]
+            ],
             {Effects, _} = lists:foldl(
                 fun(I, {Acc, S}) ->
                     {E, S1} = chryso_lifecycle:step(I, S),

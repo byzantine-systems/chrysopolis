@@ -30,7 +30,7 @@ static bool page_valid(void) {
 
 static void start(uint64_t mask) {
   memset(&page, 0xa5, sizeof(page));
-  root_status_init(&state, &page, mask, 100, 62500000, budgets);
+  root_status_init(&state, &page, mask, 0, 100, 62500000, budgets);
   CHECK_EQ_U64(atomic_load(&page.header.seq), 2);
   CHECK_EQ_U64(page.header.event_head, 1);
   CHECK(page.events[0].kind == chryso_root_event_kind_boot);
@@ -233,7 +233,7 @@ static void test_exhaustion_and_misuse(void) {
 }
 
 static void test_unmapped_and_clock(void) {
-  root_status_init(&state, nullptr, production, 0, 0, budgets);
+  root_status_init(&state, nullptr, production, 0, 0, 0, budgets);
   CHECK(!state.enabled);
   CHECK(!root_status_publish(&state, nullptr, 5, &(root_child_record){}, 0,
                              false, nullptr, 0));
@@ -391,8 +391,8 @@ static size_t fuzz_below(uint64_t *seed, size_t bound) {
   return (size_t)(fuzz_next(seed) % bound);
 }
 
-/* Instants run P0, then for each publication i: odd with 0..n_i of its
- * changed bytes visible, then P(i+1). */
+/* Instants run the first publication, then for each publication i: odd
+ * with 0..n_i of its changed bytes visible, then publication i + 1. */
 static size_t fuzz_instants(void) {
   size_t total = 1;
   for (size_t i = 0; i < fuzz_publications; i++) {

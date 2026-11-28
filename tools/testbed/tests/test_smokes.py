@@ -10,7 +10,7 @@ from __future__ import annotations
 from chryso_testbed.allowed import Allowed
 from chryso_testbed.faults import Get, Halt, Model, Program, Put, Want, boot_profile, expect
 from chryso_testbed.outcomes import Booted, Condition, GaveUp, Outcome, Restarted, Seed, Status
-from chryso_testbed.scenarios.orch import ORCH_BOOT, orch_driver
+from chryso_testbed.scenarios.orch import ORCH_BOOT, orch_driver, replay_problem
 from chryso_testbed.scenarios.restart import AFTER_RECOVERY, LATENT_OVERWRITE, RENAME, UNLINK
 from chryso_testbed.steer import nominal
 
@@ -101,3 +101,54 @@ def test_orch_restart_smoke_halts_into_safe_mode() -> None:
         expect(Restarted("ctl-restart", 1)),
         expect(Booted("start")),
     ]
+
+
+GOOD_REPLAY = {
+    "verdict": "match",
+    "index": "0",
+    "dropped": "3",
+    "limited": "1",
+    "table": "ok",
+    "checked": "64",
+    "kept": "64",
+    "decided": "5",
+    "sent": "5",
+    "total": "4",
+    "ready": "3",
+    "not_ready": "1",
+    "unknown": "0",
+    "c_ready": "3",
+    "c_not_ready": "1",
+    "c_unknown": "0",
+}
+
+
+def test_a_faithful_replay_record_passes() -> None:
+    assert replay_problem("want", GOOD_REPLAY) is None
+
+
+def test_every_bad_replay_record_names_its_part() -> None:
+    """Records seen on bad consoles: a log that did not replay, a move outside
+    the table, an audit that checked fewer entries than the log holds, and a
+    probe from before the audit, with no table at all. Each must fail, naming
+    the part. A shell that sends a command twice shows `sent` above
+    `decided`, and a probe from before the accounting carries neither.
+    Planted on a copy and killed here: the table check accepting any index,
+    and the checked-equals-kept check removed."""
+    bad: list[tuple[dict[str, str | None], str]] = [
+        ({"verdict": "mismatch", "index": "7"}, "did not replay"),
+        ({"table": "12"}, "not in the transition table"),
+        ({"checked": "1"}, "did not check every kept entry"),
+        ({"table": None, "checked": None}, "did not check every kept entry"),
+        ({"sent": "10"}, "sent commands it never decided"),
+        ({"sent": None, "decided": None}, "sent commands it never decided"),
+        ({"ready": "4", "not_ready": "0"}, "disagree with the served conditions"),
+        ({"c_unknown": None}, "disagree with the served conditions"),
+        ({"total": "5"}, "do not add up to the drivers"),
+    ]
+    for change, reason in bad:
+        record = {k: v for k, v in {**GOOD_REPLAY, **change}.items() if v is not None}
+        problem = replay_problem("absorb", record)
+        assert problem is not None
+        assert problem.startswith("part absorb:")
+        assert reason in problem

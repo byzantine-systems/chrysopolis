@@ -12,6 +12,7 @@ const char *runtime_status_stage(runtime_status_t status) {
   case RUNTIME_STATUS_CONFIG_NET:
   case RUNTIME_STATUS_CONFIG_LWIP:
   case RUNTIME_STATUS_CONFIG_NET_PAIR:
+  case RUNTIME_STATUS_CONFIG_HEAP:
     return "config";
   case RUNTIME_STATUS_COTHREAD_ALLOC:
     return "cothread";
@@ -48,6 +49,8 @@ const char *runtime_status_name(runtime_status_t status) {
     return "config-lwip";
   case RUNTIME_STATUS_CONFIG_NET_PAIR:
     return "config-net-pair";
+  case RUNTIME_STATUS_CONFIG_HEAP:
+    return "config-heap";
   case RUNTIME_STATUS_COTHREAD_ALLOC:
     return "cothread-alloc";
   case RUNTIME_STATUS_FS_COMMAND:

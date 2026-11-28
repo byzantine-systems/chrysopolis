@@ -9,6 +9,13 @@ Laws, checked after every command:
 - **at most once**: Root accepts no more restarts of a driver from commands
   than wants were made for it.
 - **replay**: the decision log replays through the pure step.
+- **snapshot**: one `snapshot/0` is what the guest judge requires: it
+  replays, its audit checked every kept entry and allowed each move, the
+  port was handed what was decided, and its ready counts tally its served
+  conditions.
+- **sent as decided**: the root port was handed exactly the commands the
+  controller decided. The decision is logged before its effects, so a shell
+  that adds a command leaves a log that replays; this law catches it.
 - **fresh**: after a BEAM halt the new incarnation wants nothing. Wants are
   counted across incarnations, so a halt that resends breaks at most once.
 
@@ -16,7 +23,8 @@ After the run, with fair rounds, every want of a driver Root still runs holds.
 
 | Planted defect | Caught by |
 |---|---|
-| the controller sends every command twice | replay |
+| the controller sends every command twice | sent as decided |
+| the snapshot's audit covering one entry fewer than its log | snapshot |
 | wants not kept across a controller restart | converges |
 | the port makes up `refused` when another opener holds the channel | converges |
 | the controller re-asserts every driver at startup | fresh |
@@ -124,13 +132,57 @@ postcondition(#{wants := Wants}, {call, _, Name, _}, _Result) ->
             halt -> chryso_orchestrator:wanted() =:= #{};
             _ -> true
         end,
-    case [Law || {Law, false} <- [{at_most_once, Once}, {replay, Replay}, {fresh, Fresh}]] of
+    Sent =
+        case Name of
+            kill -> true;
+            _ -> sent_as_decided(chryso_orchestrator:accounting())
+        end,
+    Snapshot =
+        case Name of
+            kill -> true;
+            _ -> consistent(chryso_orchestrator:snapshot())
+        end,
+    Laws = [
+        {at_most_once, Once},
+        {replay, Replay},
+        {fresh, Fresh},
+        {sent_as_decided, Sent},
+        {snapshot, Snapshot}
+    ],
+    case [Law || {Law, false} <- Laws] of
         [] ->
             true;
         Broken ->
             io:format("broken: ~p~n", [Broken]),
             false
     end.
+
+sent_as_decided(#{decided := Decided, sent := Sent}) ->
+    Decided =:= Sent.
+
+%% What the guest judge requires of one snapshot: it replays, the audit
+%% checked every kept entry and found each move allowed, the port was handed
+%% what was decided, and the ready counts tally the served conditions.
+consistent(#{
+    entries := Entries,
+    replay := match,
+    audit := {Checked, []},
+    decided := Decided,
+    sent := Decided,
+    counts := Counts,
+    conditions := Conditions
+}) ->
+    Served = [C || _ := {C, _} <- Conditions],
+    Checked =:= length(Entries) andalso
+        Counts =:=
+            #{
+                total => length(Served),
+                ready => length([x || ready <- Served]),
+                not_ready => length([C || C <- Served, C =/= ready, C =/= unknown]),
+                unknown => length([x || unknown <- Served])
+            };
+consistent(_) ->
+    false.
 
 %% --- the system under test ------------------------------------------------------
 

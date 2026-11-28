@@ -56,5 +56,8 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# The package lives under src/, so a bare `python -m pytest` here imports it
+# without PYTHONPATH.
+pythonpath = ["src"]
 addopts = ["-ra", "--strict-markers", "-p", "no:cacheprovider"]
 xfail_strict = true

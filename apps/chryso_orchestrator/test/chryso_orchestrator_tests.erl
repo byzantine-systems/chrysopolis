@@ -2,11 +2,12 @@
 -moduledoc """
 The tree against `chryso_fake_root`. Scans are driven by hand (`scan/0`), so
 the only clock a test waits on is the command deadline. Every case ends with
-the decision log replaying through the pure step.
+the decision log replaying through the pure step, and the root port handed
+exactly the commands the controller decided.
 
 | Planted defect | Caught by |
 |---|---|
-| the controller sends every command twice | the replay in want_restarts_once and lost_reply_restarts_once. Root's fence makes the copy `already_done`, so the restart counts alone miss it |
+| the controller sends every command twice | the send accounting in want_restarts_once and lost_reply_restarts_once. Root's fence makes the copy `already_done`, so the restart counts alone miss it, and the log, written before the effects, still replays |
 """.
 -include_lib("eunit/include/eunit.hrl").
 
@@ -31,6 +32,7 @@ orchestrator_test_() ->
         fun port_crash_forgets_nothing/1,
         fun gone_is_never_commanded/1,
         fun busy_channel_restarts_once/1,
+        fun suspended_port_leaves_the_controller_answering/1,
         fun crash_looping_port_stops_the_tree/1
     ]}.
 
@@ -52,6 +54,11 @@ cleanup(Sup) ->
     _ = persistent_term:erase({chryso_orchestrator, wants}),
     ok.
 
+%% The root port was handed exactly the commands the controller decided.
+sent_as_decided() ->
+    #{decided := Decided, sent := Sent} = chryso_orchestrator:accounting(),
+    Decided =:= Sent.
+
 %% --- cases ----------------------------------------------------------------------
 
 every_driver_ready(_) ->
@@ -60,7 +67,8 @@ every_driver_ready(_) ->
     [
         ?_assertEqual(#{C => {ready, settled} || C <- [0, 1, 2, 3]}, Conditions),
         ?_assertMatch(#{root_generation := 1, beam_incarnation := 1}, Observed),
-        ?_assertEqual(match, chryso_orchestrator:replay())
+        ?_assertEqual(match, chryso_orchestrator:replay()),
+        ?_assertEqual(true, sent_as_decided())
     ].
 
 %% A torn read after a known page changes nothing. A controller whose first
@@ -84,7 +92,8 @@ torn_page_is_unknown(_) ->
         ?_assertEqual(unknown, Observed),
         ?_assertEqual({error, no_observation}, Want),
         ?_assertEqual([], chryso_fake_root:accepted()),
-        ?_assertEqual(match, chryso_orchestrator:replay())
+        ?_assertEqual(match, chryso_orchestrator:replay()),
+        ?_assertEqual(true, sent_as_decided())
     ].
 
 want_restarts_once(_) ->
@@ -98,7 +107,8 @@ want_restarts_once(_) ->
     [
         ?_assertMatch([{1, _}], chryso_fake_root:accepted()),
         ?_assertEqual({ready, settled}, Timer),
-        ?_assertEqual(match, chryso_orchestrator:replay())
+        ?_assertEqual(match, chryso_orchestrator:replay()),
+        ?_assertEqual(true, sent_as_decided())
     ].
 
 %% Root acts, the reply is lost, the deadline fires, and the next read shows
@@ -114,7 +124,8 @@ lost_reply_restarts_once(_) ->
     ok = rounds(3),
     [
         ?_assertMatch([{1, _}], chryso_fake_root:accepted()),
-        ?_assertEqual(match, chryso_orchestrator:replay())
+        ?_assertEqual(match, chryso_orchestrator:replay()),
+        ?_assertEqual(true, sent_as_decided())
     ].
 
 %% A port crash restarts the controller, which keeps the want and finds it
@@ -131,7 +142,8 @@ port_crash_forgets_nothing(_) ->
     [
         ?_assertEqual({ready, settled}, Timer),
         ?_assertMatch([{1, _}], chryso_fake_root:accepted()),
-        ?_assertEqual(match, chryso_orchestrator:replay())
+        ?_assertEqual(match, chryso_orchestrator:replay()),
+        ?_assertEqual(true, sent_as_decided())
     ].
 
 %% Driver 3 has a budget of 1: the second fault gives it up.
@@ -146,7 +158,8 @@ gone_is_never_commanded(_) ->
     [
         ?_assertEqual({gone, gave_up}, Eth),
         ?_assertEqual([], chryso_fake_root:accepted()),
-        ?_assertEqual(match, chryso_orchestrator:replay())
+        ?_assertEqual(match, chryso_orchestrator:replay()),
+        ?_assertEqual(true, sent_as_decided())
     ].
 
 %% Another opener holds the channel: the port's open gets ebusy, Root never
@@ -167,11 +180,12 @@ busy_channel_restarts_once(_) ->
         ?_assertEqual([], Refused),
         ?_assertMatch([{1, _}], chryso_fake_root:accepted()),
         ?_assertEqual(false, chryso_fake_root:held()),
-        ?_assertEqual(match, chryso_orchestrator:replay())
+        ?_assertEqual(match, chryso_orchestrator:replay()),
+        ?_assertEqual(true, sent_as_decided())
     ].
 
-%% The chosen failure: past the top supervisor's intensity (3 in 10 s) the tree
-%% shuts down instead of looping.
+%% The chosen failure: past the drivers' supervisor's intensity (3 in 10 s)
+%% the tree shuts down instead of looping, since the top restarts no half.
 crash_looping_port_stops_the_tree(Sup) ->
     Ref = monitor(process, Sup),
     lists:foreach(
@@ -193,6 +207,24 @@ crash_looping_port_stops_the_tree(Sup) ->
 
 %% The explicit event a lost command waits for: its deadline reached the
 %% controller, as the decision log shows.
+%% The controller never waits on the port: with the port suspended mid-run, a
+%% want still goes out as a request and every view still answers at once.
+suspended_port_leaves_the_controller_answering(_) ->
+    ok = chryso_orchestrator:scan(),
+    ok = sys:suspend(chryso_root_port),
+    Views = [
+        fun chryso_orchestrator:status/0,
+        fun() -> chryso_orchestrator:want(1) end,
+        fun chryso_orchestrator:decisions/0,
+        fun chryso_orchestrator:replay/0
+    ],
+    Took = [element(1, timer:tc(V, millisecond)) || V <- Views],
+    ok = sys:resume(chryso_root_port),
+    [
+        ?_assert(lists:all(fun(T) -> T < 100 end, Took)),
+        ?_assertEqual(match, chryso_orchestrator:replay())
+    ].
+
 deadline_fired() ->
     {Entries, _Dropped} = chryso_orchestrator:decisions(),
     lists:any(fun({Input, _}) -> element(1, Input) =:= deadline end, Entries).

@@ -25,6 +25,10 @@
         "system_abi.zig",
         "system-abi.json",
         "system.zig",
+        "capacity.zig",
+        "capacity_test.zig",
+        "profiles.zig",
+        "topology",
         "VERSION",
     },
 }

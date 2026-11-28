@@ -63,6 +63,7 @@ import pytest
 from hypothesis import event, find, given, settings
 from hypothesis import strategies as st
 from hypothesis_jsonschema import from_schema
+from pydantic import TypeAdapter
 
 from chryso_testbed.allowed import Allowed
 from chryso_testbed.blkdebug import PLAN, Expected
@@ -89,6 +90,8 @@ from chryso_testbed.faults import (
     Model,
     OrchModel,
     Overwrite,
+    Pause,
+    Ping,
     Program,
     Put,
     Remove,
@@ -97,6 +100,7 @@ from chryso_testbed.faults import (
     Restart,
     Rewant,
     Step,
+    Unplug,
     Want,
     boot_profile,
     expect,
@@ -226,8 +230,29 @@ def test_trim_keeps_serial_and_timer_within_budget(program: Program, budget: int
 # --- composition -------------------------------------------------------------------
 
 
-storage_steps = steps.filter(lambda s: owner(s) == "storage")
-net_steps = steps.filter(lambda s: owner(s) == "net")
+def of_class(cls: type[Step]) -> st.SearchStrategy[Step]:
+    """Steps of one class, from that class's own schema."""
+    adapter = TypeAdapter[Step](cls)
+    return from_schema(adapter.json_schema()).map(adapter.validate_python)
+
+
+# Built per class rather than filtered from `steps`: network steps are a
+# small share of all steps, so a filter rejected most draws.
+STORAGE_CLASSES: Final[tuple[type[Step], ...]] = (
+    Put, Overwrite, Get, Remove, Rename, Arm, Disarm, Corrupt,
+)  # fmt: skip
+NET_CLASSES: Final[tuple[type[Step], ...]] = (Ping, Unplug, Pause)
+storage_steps = st.one_of(*[of_class(c) for c in STORAGE_CLASSES])
+net_steps = st.one_of(*[of_class(c) for c in NET_CLASSES])
+STEP_CLASSES: Final = get_args(get_args(Step.__value__)[0])
+
+
+def test_component_step_lists_are_exact() -> None:
+    """Every step class owned by storage or the network is in its list, and
+    each listed class belongs to the list's component."""
+    owners = {cls: owner(find(of_class(cls), lambda _: True)) for cls in STEP_CLASSES}
+    assert {c for c, o in owners.items() if o == "storage"} == set(STORAGE_CLASSES)
+    assert {c for c, o in owners.items() if o == "net"} == set(NET_CLASSES)
 
 
 @given(

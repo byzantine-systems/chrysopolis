@@ -177,13 +177,42 @@ def nomap_cases(out: pathlib.Path, report: list[str], sdf: list[str]) -> None:
     write_case(out, "fail-nomap-control-map", report, case)
 
 
+def pool_cases(out: pathlib.Path, report: list[str], sdf: list[str]) -> None:
+    # Root's TCB cap for worker3 is gone from its CNode.
+    case = list(report)
+    start, end = cnode_block(case, "cnode_root")
+    held = [
+        i for i in range(start, end) if case[i] == "\t\t\t-> Object: 'tcb_worker3'\n"
+    ]
+    if len(held) != 1:
+        raise SystemExit(f"fixture: cnode_root holds tcb_worker3 {len(held)} times")
+    slot = int(case[held[0] - 1].split(": ")[1])
+    first, stop = slot_span(case, start, end, slot)
+    del case[first:stop]
+    write_case(out, "fail-pool-tcb-missing", case, sdf)
+
+    # worker3 declared at a child id the ABI does not give it.
+    case = list(sdf)
+    index = sdf_line(case, '<protection_domain name="worker3"', 'id="9"')
+    case[index] = case[index].replace('id="9"', 'id="40"')
+    write_case(out, "fail-pool-wrong-id", report, case)
+
+    # worker0 maps its own identity page writable.
+    case = list(sdf)
+    index = sdf_line(case, 'mr="worker0_identity"', 'perms="r"')
+    case[index] = case[index].replace('perms="r"', 'perms="rw"')
+    write_case(out, "fail-pool-identity-rw", report, case)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("report")
     parser.add_argument("sdf")
     parser.add_argument("out")
     parser.add_argument(
-        "--mode", choices=("production", "fallback", "nomap"), default="production"
+        "--mode",
+        choices=("production", "fallback", "nomap", "pool"),
+        default="production",
     )
     parser.add_argument("--ppc-slot", type=int, required=True)
     parser.add_argument("--ppc-badge", required=True)
@@ -204,6 +233,8 @@ def main() -> int:
         fallback_cases(out, args, report, sdf)
     elif args.mode == "nomap":
         nomap_cases(out, report, sdf)
+    elif args.mode == "pool":
+        pool_cases(out, report, sdf)
     else:
         production_cases(out, args, report, sdf)
 

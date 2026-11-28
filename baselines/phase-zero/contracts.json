@@ -83,7 +83,8 @@
       "the BEAM PPC endpoint badge and slot match the ABI without adding a Root-held capability",
       "control regions have only the two mapped aliases with one writer each",
       "each assembled production or restart image independently passes the topology report gate",
-      "the spec, command, fallback-peer and no-control-page images are checked in their own modes"
+      "the spec, command, fallback-peer and no-control-page images are checked in their own modes",
+      "every image that records a profile is checked in that profile's mode against the system.sdf it carries"
     ]
   },
   "restart-topology-negative": {
@@ -93,7 +94,8 @@
       "a signaling or PPC cap in Root's CNode and a second PPC caller are rejected",
       "map-right, cache-attribute, and control-window address mutations are rejected",
       "fallback controls pass, then a peer write map, a peer PPC cap, and a timer inject end left on beam_server are rejected",
-      "a nomap control passes, then a surviving control map is rejected"
+      "a nomap control passes, then a surviving control map is rejected",
+      "in pool mode, a slot's missing Root TCB cap, a slot at the wrong child id and a worker writing its own identity page each fail for their own reason, after a passing control"
     ]
   },
   "runtime-host-tests": {
@@ -102,7 +104,10 @@
       "pure runtime policies pass in Debug with UBSan trap mode",
       "pure runtime policies pass in ReleaseFast",
       "generated C checkers reach every shared golden vector's verdict at even and odd addresses",
-      "the wake pipe, trace ring and drain decisions match their transition tables and counter models"
+      "the wake pipe, trace ring and drain decisions match their transition tables and counter models",
+      "the Hegel harness reports, shrinks and replays a failure, fixes its draws by seed, and counts a spent choice budget as an overrun",
+      "the arena's model law holds on Hegel's engine as on prop.c",
+      "the /dev/chrysoctl owner machine holds its table, ownership, call, reply and single-delivery laws over swarmed boundary-value sequences on both engines, and every class those laws need is reached"
     ]
   },
   "test-modules": {
@@ -111,10 +116,33 @@
       "guest Erlang probes compile with warnings as errors"
     ]
   },
+  "tools-sdf-test": {
+    "kind": "host-test",
+    "protects": [
+      "capacity usage is a commutative monoid that fails on overflow, and fitting is downward closed",
+      "memory counts each region once at whole pages, MMIO is free, fixed RAM regions are contained and disjoint",
+      "ids, reserved blocks, the PD and child limits, budgets and the headroom are enforced at their edges",
+      "gen-sdf accepts exactly one named profile, one CPU, and production carries no test affordance"
+    ]
+  },
   "trace-absent": {
     "kind": "generated-artifact",
     "protects": [
       "shipped beam_server and beam_test ELFs carry no trace storage, checked against a traced control ELF"
+    ]
+  },
+  "arena-bump-absent": {
+    "kind": "generated-artifact",
+    "protects": [
+      "the arena's no-reuse control is built only into arena-bump-image, never into a shipped or traced beam_server, checked against the control ELF"
+    ]
+  },
+  "test-only-patches": {
+    "kind": "pure",
+    "protects": [
+      "ERTS flags and the arena zero fixture patch only beam_test.elf images, never a production image",
+      "each measurement arm changes exactly one ERTS flag",
+      "an image names its topology only by profile: an unknown profile, an old topology argument and a test Root outside the restart profile are refused"
     ]
   },
   "trace-build": {
@@ -333,10 +361,78 @@
       "unexpected PD fault"
     ]
   },
+  "check-capacity-manifest": {
+    "kind": "generated-artifact",
+    "protects": [
+      "every profile's capacity.json agrees with an independent parse of its system.sdf",
+      "a second generation in another directory, time zone, locale and umask is byte-identical",
+      "each test profile is production plus exactly its affordances",
+      "the board's memory is the SDK's platform_gen.json memory, the testbed's QEMU RAM covers it, and QEMU has no more CPUs than the board",
+      "old flags, an unknown profile, memory overflow and a reserved-id collision are refused for their own reasons"
+    ]
+  },
+  "image-gates-negative": {
+    "kind": "pure",
+    "protects": [
+      "each report law fails on its planted defect in a copy of a real image's report and manifest, after a passing control",
+      "each section law fails on a planted mistake in the real image assembly: a skipped, doubled, stale, foreign-profile or unrecorded patch",
+      "each pool law fails on a mutant of the real pool-image capDL or worker.elf, after a passing control, and malformed capDL is refused as malformed"
+    ]
+  },
+  "image-profiles": {
+    "kind": "generated-artifact",
+    "protects": [
+      "every image carries the profile it was built with, and its system.sdf and capacity.json are its profile's gen-sdf output",
+      "every profile is used by an image, and the default images are production",
+      "the measured capacity of every image is printed against its declared figures"
+    ]
+  },
   "check-contracts": {
     "kind": "pure",
     "protects": [
       "every current flake check has a documented contract naming what it protects"
+    ]
+  },
+  "pool-nc-absent": {
+    "kind": "generated-artifact",
+    "protects": [
+      "the readiness smoke's skipped slot check is built only into the control worker.elf, never into a shipped, traced or arena control one, checked against the control's marker"
+    ]
+  },
+  "pool-nc-equivalence": {
+    "kind": "generated-artifact",
+    "protects": [
+      "pool-image-nc differs from pool-image only by its worker: the same system.sdf, capacity.json and image record, and worker symbols that differ by the control's marker alone"
+    ]
+  },
+  "pool-request-nc-absent": {
+    "kind": "generated-artifact",
+    "protects": [
+      "the request smoke's skipped generation check is built only into the control beam_test, never into a shipped, traced or arena control beam_server or beam_test, checked against the control's marker"
+    ]
+  },
+  "pool-request-nc-equivalence": {
+    "kind": "generated-artifact",
+    "protects": [
+      "pool-request-image-nc differs from pool-image only by its beam_test: the same system.sdf and capacity.json, and beam_test symbols that differ by the control's marker alone"
+    ]
+  },
+  "pool-quiet-absent": {
+    "kind": "generated-artifact",
+    "protects": [
+      "the notification smoke's quiet publish is built only into the injector beam_test, never into a shipped, traced, arena or request control beam_server or beam_test, checked against the injector's marker"
+    ]
+  },
+  "pool-quiet-equivalence": {
+    "kind": "generated-artifact",
+    "protects": [
+      "pool-quiet-image differs from pool-image only by its beam_test: the same system.sdf and capacity.json, and beam_test symbols that differ by the injector's marker alone"
+    ]
+  },
+  "pool-gate-laws": {
+    "kind": "pure",
+    "protects": [
+      "every pool gate rule fails for every slot, page, mapper and allowlisted symbol it covers, on in-memory mutants of the real pool-image capDL and worker.elf, after the untouched files pass"
     ]
   }
 }

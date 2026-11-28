@@ -19,6 +19,9 @@ records() ->
         {spec_bank, ?CHRYSO_SPEC_BANK_SIZE},
         {ctl_command, ?CHRYSO_CTL_COMMAND_SIZE},
         {ctl_reply, ?CHRYSO_CTL_REPLY_SIZE},
+        {arena_status, ?CHRYSO_ARENA_STATUS_SIZE},
+        {erts_args, ?CHRYSO_ERTS_ARGS_SIZE},
+        {erts_arg, ?CHRYSO_ERTS_ARG_SIZE},
         {worker_identity_header, ?CHRYSO_WORKER_IDENTITY_HEADER_SIZE},
         {worker_status_header, ?CHRYSO_WORKER_STATUS_HEADER_SIZE},
         {journal_header, ?CHRYSO_JOURNAL_HEADER_SIZE},
@@ -83,6 +86,20 @@ prop_total_right_size() ->
 %% Reserved spans of each valid page, as {Offset, Length}.
 reserved_spans(ctl_command) ->
     [{?CHRYSO_CTL_COMMAND_RESERVED0_OFFSET, 4}, {?CHRYSO_CTL_COMMAND_RESERVED_OFFSET, 16}];
+%% The body is the op's record, held by its own checker.
+reserved_spans(pool_command) ->
+    [
+        {?CHRYSO_POOL_COMMAND_RESERVED0_OFFSET, 2},
+        {?CHRYSO_POOL_COMMAND_RESERVED1_OFFSET, 40}
+    ];
+reserved_spans(pool_reply) ->
+    [{?CHRYSO_POOL_REPLY_RESERVED0_OFFSET, 2}, {?CHRYSO_POOL_REPLY_RESERVED_OFFSET, 16}];
+reserved_spans(pool_empty_body) ->
+    [{?CHRYSO_POOL_EMPTY_BODY_RESERVED_OFFSET, 256}];
+reserved_spans(pool_commit_body) ->
+    [{?CHRYSO_POOL_COMMIT_BODY_RESERVED_OFFSET, 248}];
+reserved_spans(pool_ack_body) ->
+    [{?CHRYSO_POOL_ACK_BODY_RESERVED_OFFSET, 248}];
 reserved_spans(worker_status) ->
     [
         {?CHRYSO_WORKER_STATUS_HEADER_RESERVED0_OFFSET, 4},
@@ -105,7 +122,17 @@ prop_reserved_byte() ->
     ?FORALL(
         {Checker, Pick, Byte},
         {
-            oneof([ctl_command, worker_status, root_status_page, spec_bank]),
+            oneof([
+                ctl_command,
+                pool_command,
+                pool_reply,
+                pool_empty_body,
+                pool_commit_body,
+                pool_ack_body,
+                worker_status,
+                root_status_page,
+                spec_bank
+            ]),
             non_neg_integer(),
             range(1, 255)
         },

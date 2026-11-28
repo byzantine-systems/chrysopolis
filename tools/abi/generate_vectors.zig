@@ -163,7 +163,7 @@ pub fn validate(vector: Vector) Error!void {
         .hex => if (try hexLength(vector.hex) > checker.size) return error.BadHex,
     }
     if (vector.base != .hex and vector.hex.len != 0) return error.BadBase;
-    if (vector.reseal and !std.mem.eql(u8, checker.record, "SpecPage")) return error.BadBase;
+    if (vector.reseal and !sealed(checker)) return error.BadBase;
     for (vector.edits) |edit| switch (edit) {
         .set, .add => |set| {
             const location = try scalar(checker.record, set.field);
@@ -221,13 +221,57 @@ fn baseImage(arena: std.mem.Allocator, vector: Vector, checker: checks.Checker) 
     }
 }
 
-fn resealBanks(bytes: []u8) void {
-    const base = comptime checks.at(abi.SpecPage, "banks");
-    for (0..2) |i| {
-        const at = base + i * @sizeOf(abi.SpecBank);
-        var bank = std.mem.bytesToValue(abi.SpecBank, bytes[at..][0..@sizeOf(abi.SpecBank)]);
-        samples.sealBank(&bank);
-        @memcpy(bytes[at..][0..@sizeOf(abi.SpecBank)], std.mem.asBytes(&bank));
+/// True when the checker has a CRC rule, so an edit must reseal to reach the
+/// classes ranked after `checksum`.
+fn sealed(checker: checks.Checker) bool {
+    for (checker.rules) |item| {
+        if (item.check == .crc32) return true;
+    }
+    return false;
+}
+
+fn feedZeros(crc: *std.hash.Crc32, len: usize) void {
+    const zeros = [_]u8{0} ** 64;
+    var left = len;
+    while (left > 0) {
+        const n = @min(left, zeros.len);
+        crc.update(zeros[0..n]);
+        left -= n;
+    }
+}
+
+/// The CRC a `crc32` rule expects at `base`: its span with the CRC field and
+/// every zeroed span read as zero. `validateTable` orders them inside the span.
+fn crcAt(bytes: []const u8, base: usize, rule: checks.Crc) u32 {
+    var crc = std.hash.Crc32.init();
+    var at = base + rule.span.offset;
+    const holes = [_]checks.Span{.{ .offset = rule.crc.offset, .len = 4 }};
+    for ([_][]const checks.Span{ &holes, rule.zeroed }) |list| {
+        for (list) |hole| {
+            crc.update(bytes[at .. base + hole.offset]);
+            feedZeros(&crc, hole.len);
+            at = base + hole.offset + hole.len;
+        }
+    }
+    crc.update(bytes[at .. base + rule.span.offset + rule.span.len]);
+    return crc.final();
+}
+
+/// Recomputes every CRC the checker's rules name, so the rule table is the only
+/// statement of what each checksum covers.
+fn reseal(checker: checks.Checker, bytes: []u8) Error!void {
+    for (checker.rules) |item| {
+        if (item.check != .crc32) continue;
+        const rule = item.check.crc32;
+        const rows: checks.Rows = switch (item.scope) {
+            .whole => .{ .base = 0, .stride = 0, .count = 1 },
+            .rows, .selected => |rows| rows,
+            .window => return error.BadBase,
+        };
+        for (0..rows.count) |row| {
+            const base = rows.base + row * rows.stride;
+            store(bytes, base + rule.crc.offset, 4, crcAt(bytes, base, rule));
+        }
     }
 }
 
@@ -313,7 +357,7 @@ pub fn execute(arena: std.mem.Allocator, plan: Plan) (Error || std.mem.Allocator
         .byte => |byte| bytes[byte.offset] = byte.value,
         .resize => |delta| len = if (delta > 0) len + 1 else len - 1,
     };
-    if (plan.vector.reseal) resealBanks(bytes);
+    if (plan.vector.reseal) try reseal(plan.checker, bytes);
     if (len != bytes.len) {
         const old = bytes.len;
         bytes = try arena.realloc(bytes, len);
@@ -416,8 +460,8 @@ fn sweeps(arena: std.mem.Allocator, list: *std.ArrayList(Image), diagnostic: *ab
                 for (ends, [_][]const u8{ "first", "last" }) |at, which| {
                     const bytes = try arena.dupe(u8, valid);
                     bytes[at] = 1;
-                    // A spec bank's CRC covers its reserved tail; reseal so reserved is reached.
-                    if (std.mem.eql(u8, checker.record, "SpecPage")) resealBanks(bytes);
+                    // A CRC may cover the reserved byte; reseal so reserved is reached.
+                    try reseal(checker, bytes);
                     const name = try std.fmt.allocPrint(arena, "sweep_{s}_r{d}_reserved_{s}", .{ checker.name, index, which });
                     try list.append(arena, try finish(arena, checker, name, 0, .reserved, bytes, diagnostic));
                 }
@@ -580,6 +624,44 @@ test "pinned images equal the model's samples" {
     samples.sealBank(&bank);
     try std.testing.expectEqual(@as(u32, 0x19b0a44c), bank.crc32);
     try std.testing.expectEqual(@as(u32, 0xCBF43926), std.hash.Crc32.hash("123456789"));
+}
+
+test "resealing from the rule table equals each sample's own seal" {
+    // Two derivations of one checksum: the rule's span and holes, and the
+    // sample's struct-level seal. A rule that covers other bytes fails here.
+    // Each image has every row sealed, so resealing must change nothing.
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const cases = [_]struct { checker: []const u8, image: []const u8 }{
+        .{ .checker = "spec_bank", .image = std.mem.asBytes(&samples.specTwoBanks()) },
+        .{ .checker = "worker_identity", .image = std.mem.asBytes(&samples.workerIdentity()) },
+    };
+    var covered: usize = 0;
+    for (cases) |case| {
+        const checker = checks.findChecker(&checks.checkers, case.checker).?;
+        try std.testing.expect(sealed(checker));
+        const bytes = try arena.allocator().dupe(u8, case.image);
+        try reseal(checker, bytes);
+        try std.testing.expectEqualSlices(u8, case.image, bytes);
+        covered += 1;
+    }
+    // A new CRC rule needs a case here.
+    var with_crc: usize = 0;
+    for (checks.checkers) |checker| {
+        if (sealed(checker) and !std.mem.eql(u8, checker.name, "spec_header")) with_crc += 1;
+    }
+    try std.testing.expectEqual(with_crc, covered);
+    // The identity CRC covers the body and nothing the BEAM changes at run time.
+    const original = samples.workerIdentity();
+    var body = original;
+    body.header.workload_ref += 1;
+    samples.sealIdentity(&body);
+    try std.testing.expect(body.header.crc32 != original.header.crc32);
+    var runtime = original;
+    runtime.header.round += 1;
+    runtime.header.desired = @intFromEnum(abi.SlotDesired.drain);
+    samples.sealIdentity(&runtime);
+    try std.testing.expectEqual(original.header.crc32, runtime.header.crc32);
 }
 
 test "the manifest header carries the layout digest and the count" {

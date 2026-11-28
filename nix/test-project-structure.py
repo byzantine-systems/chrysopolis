@@ -38,6 +38,22 @@ class StructureFixtures(unittest.TestCase):
         self.append("src/pd/root/policy/root_policy.h", "\n#include <microkit.h>\n")
         self.reject("forbidden-include")
 
+    def test_worker_pure_unit_stays_off_microkit(self) -> None:
+        self.append("src/pd/worker/native/identity_gate.c", "\n#include <microkit.h>\n")
+        self.reject("forbidden-include")
+
+    def test_pool_pure_unit_stays_off_microkit(self) -> None:
+        self.append(
+            "src/pd/beam/control/runtime_pool_device.c", "\n#include <microkit.h>\n"
+        )
+        self.reject("forbidden-include")
+
+    def test_worker_reaches_no_root_private_header(self) -> None:
+        self.append(
+            "src/pd/worker/native/boot_machine.c", '\n#include "root_policy.h"\n'
+        )
+        self.reject("cross-pd-include")
+
     def test_cross_pd_private_include(self) -> None:
         self.append(
             "src/pd/beam/restart/beam_restart_layout.h", '\n#include "root_policy.h"\n'

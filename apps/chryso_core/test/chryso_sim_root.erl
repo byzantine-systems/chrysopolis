@@ -3,7 +3,9 @@
 Test-only simulated Root: a `gen_server` around the pure `chryso_root` model,
 so a host node (a `peer`, or later a braid node) can stand in for a guest's
 Root. `command/4` can drop its reply to model a lost PPC reply. The caller
-then sees a timeout although the effect happened.
+then gets `timeout` although the effect happened, and the late reply, if
+any, is abandoned by the request-id API rather than left in its mailbox.
+`reset/2` starts the model over, so one server serves many property runs.
 
 Trace points (Snabbkaffe): `sim_effect` for every command that reached the
 restart path, with the child and the action Root decided.
@@ -12,7 +14,7 @@ restart path, with the child and the action Root decided.
 
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
 
--export([start/1, stop/0, observe/1, command/4]).
+-export([start/1, stop/0, reset/2, observe/1, command/4]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
 -define(NAME, ?MODULE).
@@ -27,6 +29,11 @@ start(Config) ->
 stop() ->
     gen_server:stop(?NAME).
 
+-doc "Starts the model on `Node` over from `Config`, discarding all state.".
+-spec reset(node(), chryso_root:config()) -> ok.
+reset(Node, Config) ->
+    gen_server:call({?NAME, Node}, {reset, Config}, 1000).
+
 -doc "Root's observable state on `Node`: records, retained policy, `seq`.".
 -spec observe(node()) -> map().
 observe(Node) ->
@@ -34,12 +41,18 @@ observe(Node) ->
 
 -doc """
 One command to the simulated Root on `Node`. With `drop_reply`, the effect
-happens but no reply is sent, so the call exits with a timeout.
+happens but no reply is sent, so the answer is `timeout` after 300 ms. A
+server that is down or unreachable answers `{error, Reason}`.
 """.
 -spec command(node(), non_neg_integer(), [non_neg_integer()], #{drop_reply := boolean()}) ->
-    chryso_root:reply().
+    {ok, chryso_root:reply()} | timeout | {error, term()}.
 command(Node, Op, Args, #{drop_reply := Drop}) ->
-    gen_server:call({?NAME, Node}, {command, Op, Args, Drop}, 300).
+    Request = gen_server:send_request({?NAME, Node}, {command, Op, Args, Drop}),
+    case gen_server:receive_response(Request, 300) of
+        {reply, Reply} -> {ok, Reply};
+        timeout -> timeout;
+        {error, {Reason, _ServerRef}} -> {error, Reason}
+    end.
 
 -doc false.
 -spec init(chryso_root:config()) -> {ok, chryso_root:root()}.
@@ -49,6 +62,8 @@ init(Config) ->
 -doc false.
 -spec handle_call(term(), gen_server:from(), chryso_root:root()) ->
     {reply, term(), chryso_root:root()} | {noreply, chryso_root:root()}.
+handle_call({reset, Config}, _From, _Root) ->
+    {reply, ok, chryso_root:new(Config)};
 handle_call(observe, _From, Root) ->
     {reply, chryso_root:observe(Root), Root};
 handle_call({command, Op, Args, Drop}, _From, Root) ->

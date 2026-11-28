@@ -1,7 +1,16 @@
 /* Root's PPC command decisions without Microkit headers. A decision with no
  * action is what keeps the adapter away from every capability, so each
  * rejection below also checks action == root_command_none. command.h is
- * included twice to check its guard. */
+ * included twice to check its guard.
+ *
+ * Slot laws, each killed by the planted defect beside it on a copy:
+ * - START_SLOT runs only a present, stopped slot, with an entry, at a
+ *   generation newer than its own (start at the same generation; start of a
+ *   running slot; start without an entry; a driver accepted as a slot)
+ * - over seeded streams, a slot's generation only grows and no two
+ *   accepted starts share one (the START_SLOT defects also fail here)
+ * - STOP_CHILD stops only the running incarnation the caller observed
+ *   (stop at any generation) */
 #include "check.h"
 #include "command.h"
 
@@ -227,19 +236,243 @@ static void test_duplicate_survives_later_state(void) {
       chryso_ctl_result_already_done);
 }
 
+/* xorshift64: deterministic, no libc rand. */
+static uint64_t next(uint64_t *s) {
+  *s ^= *s << 13;
+  *s ^= *s >> 7;
+  *s ^= *s << 17;
+  return *s;
+}
+
+/* Without slots in the image, START_SLOT and STOP_CHILD address nothing
+ * (bad_arg for every id), and the opcodes not served yet stay refused. */
 static void test_slot_opcodes(void) {
   fresh();
-  const uint16_t slots[] = {
-      chryso_pp_opcode_start_slot, chryso_pp_opcode_stop_child,
-      chryso_pp_opcode_resume_child, chryso_pp_opcode_reclaim_slot};
   /* One interval per call keeps the bucket from limiting the sweep. */
   uint64_t now = 1000;
-  for (size_t i = 0; i < sizeof(slots) / sizeof(slots[0]); i++) {
-    for (uint64_t child = 0; child < chryso_child_count; child++) {
-      now += interval;
-      rejected_without_action(call(slots[i], child, 1, view.seq, 0, now),
-                              chryso_ctl_result_refused);
+  for (uint64_t child = 0; child < chryso_child_count; child++) {
+    now += interval;
+    rejected_without_action(
+        call(chryso_pp_opcode_start_slot, child, 1, view.seq, 1, now),
+        chryso_ctl_result_bad_arg);
+    now += interval;
+    rejected_without_action(
+        call(chryso_pp_opcode_stop_child, child, 1, view.seq, 0, now),
+        chryso_ctl_result_bad_arg);
+    now += interval;
+    rejected_without_action(
+        call(chryso_pp_opcode_resume_child, child, 1, view.seq, 0, now),
+        chryso_ctl_result_refused);
+    now += interval;
+    rejected_without_action(
+        call(chryso_pp_opcode_reclaim_slot, child, 1, view.seq, 0, now),
+        chryso_ctl_result_refused);
+  }
+}
+
+/* A pool image: slots 6..9 present and stopped, as Root's init leaves them. */
+static constexpr unsigned int slot = 6;
+static constexpr uint64_t slots = UINT64_C(0xf) << slot;
+
+static void fresh_pool(void) {
+  fresh();
+  view.present_mask = present | slots;
+  view.slot_mask = slots;
+  view.slot_entry = 0x200000;
+  for (unsigned int i = slot; i < slot + 4; i++) {
+    records[i].state = root_child_stopped;
+  }
+}
+
+static root_command_decision start_at(unsigned int child, uint64_t gen,
+                                      uint64_t now) {
+  return call(chryso_pp_opcode_start_slot, child, view.root_generation,
+              view.seq, gen, now);
+}
+
+static root_command_decision stop_at(unsigned int child, uint64_t gen,
+                                     uint64_t now) {
+  return call(chryso_pp_opcode_stop_child, child, view.root_generation,
+              view.seq, gen, now);
+}
+
+/* What the adapter does after an ok slot command: commit, publish, reply. */
+static void perform_slot(root_command_decision *d) {
+  root_child_record *r = &records[d->child.value];
+  if (d->action == root_command_start_slot) {
+    r->slot_generation = d->args[3];
+    r->state = root_child_live;
+  } else {
+    CHECK(d->action == root_command_stop_slot);
+    r->state = root_child_stopped;
+  }
+  view.seq += 2;
+  d->values[0] = r->slot_generation;
+  d->values[1] = view.seq;
+  d->values[2] = r->lifetime_count;
+  root_command_complete(&state, d);
+}
+
+static void expect_stale_slot(root_command_decision d, unsigned int child) {
+  rejected_without_action(d, chryso_ctl_result_stale);
+  CHECK_EQ_U64(d.values[0], view.root_generation);
+  CHECK_EQ_U64(d.values[1], view.seq);
+  CHECK_EQ_U64(d.values[2], records[child].slot_generation);
+}
+
+/* START_SLOT runs a stopped slot once per generation. A start of a
+ * non-slot, an absent or gone slot, a running slot, or at a generation not
+ * newer than the slot's has no effect. */
+static void test_start_slot(void) {
+  fresh_pool();
+  uint64_t now = 1000;
+  /* Generation 0 is never newer: it means "never started". */
+  expect_stale_slot(start_at(slot, 0, now += interval), slot);
+  root_command_decision d = start_at(slot, 1, now += interval);
+  CHECK_EQ_U64(d.result, chryso_ctl_result_ok);
+  CHECK(d.action == root_command_start_slot);
+  CHECK_EQ_U64(d.child.value, slot);
+  perform_slot(&d);
+  CHECK_EQ_U64(state.memo_values[0], 1);
+
+  /* A lost reply: the identical retry is already_done with the stored reply. */
+  const uint64_t observed = view.seq - 2;
+  const uint64_t args[root_command_words] = {slot, 1, observed, 1};
+  root_command_decision retry = root_command_decide(
+      &state, &view, chryso_pp_opcode_start_slot, args, now += interval, true);
+  rejected_without_action(retry, chryso_ctl_result_already_done);
+  CHECK_EQ_U64(retry.values[0], 1);
+
+  /* Running: refused, whatever the generation. */
+  rejected_without_action(start_at(slot, 2, now += interval),
+                          chryso_ctl_result_refused);
+  /* A driver, the BEAM and an id outside the image are not slots. */
+  rejected_without_action(start_at(timer, 1, now += interval),
+                          chryso_ctl_result_bad_arg);
+  rejected_without_action(start_at(beam, 1, now += interval),
+                          chryso_ctl_result_bad_arg);
+  rejected_without_action(start_at(slot + 4, 1, now += interval),
+                          chryso_ctl_result_bad_arg);
+  /* An observation from before the last publication is stale. */
+  const uint64_t old[root_command_words] = {slot + 1, 1, view.seq - 2, 1};
+  expect_stale_slot(root_command_decide(&state, &view,
+                                        chryso_pp_opcode_start_slot, old,
+                                        now += interval, true),
+                    slot + 1);
+  /* An image without an entry refuses every start. */
+  view.slot_entry = 0;
+  rejected_without_action(start_at(slot + 1, 1, now += interval),
+                          chryso_ctl_result_refused);
+  view.slot_entry = 0x200000;
+  /* A gone slot is refused, and no publication refuses every state change. */
+  records[slot + 2].state = root_child_gone;
+  rejected_without_action(start_at(slot + 2, 1, now += interval),
+                          chryso_ctl_result_refused);
+  view.publishing = false;
+  rejected_without_action(start_at(slot + 3, 1, now += interval),
+                          chryso_ctl_result_refused);
+}
+
+/* STOP_CHILD stops only the incarnation the caller observed. */
+static void test_stop_slot(void) {
+  fresh_pool();
+  uint64_t now = 1000;
+  root_command_decision d = start_at(slot, 4, now += interval);
+  perform_slot(&d);
+  /* A late stop meant for an older incarnation, or a future one, is stale. */
+  expect_stale_slot(stop_at(slot, 3, now += interval), slot);
+  expect_stale_slot(stop_at(slot, 5, now += interval), slot);
+  CHECK(records[slot].state == root_child_live);
+  d = stop_at(slot, 4, now += interval);
+  CHECK_EQ_U64(d.result, chryso_ctl_result_ok);
+  CHECK(d.action == root_command_stop_slot);
+  perform_slot(&d);
+  /* Stopped already: refused. A restart at the same generation is stale. */
+  rejected_without_action(stop_at(slot, 4, now += interval),
+                          chryso_ctl_result_refused);
+  expect_stale_slot(start_at(slot, 4, now += interval), slot);
+  d = start_at(slot, 5, now += interval);
+  CHECK_EQ_U64(d.result, chryso_ctl_result_ok);
+  /* RESTART_CHILD never reaches a slot, which is not a driver. */
+  perform_slot(&d);
+  rejected_without_action(restart(slot, now += interval),
+                          chryso_ctl_result_refused);
+}
+
+/* Over seeded streams of slot commands from menus of boundary values
+ * (generation 0, the slot's, one either side, far ahead; the current or an
+ * old seq; retries of earlier words): a slot's generation only grows, no two
+ * accepted starts share a generation, every accepted stop names the running
+ * incarnation, and no accepted command reuses an observed seq. */
+static void test_slot_streams(void) {
+  for (uint64_t seed = 1; seed <= 64; seed++) {
+    fresh_pool();
+    uint64_t s = seed * UINT64_C(0xd1b54a32d192ed03);
+    uint64_t history[32][root_command_words + 1] = {};
+    size_t kept = 0;
+    uint64_t started[4][64] = {};
+    size_t starts[4] = {};
+    uint64_t now = 1000;
+    size_t accepted = 0;
+    for (size_t step = 0; step < 400; step++) {
+      now += next(&s) % (2 * interval);
+      uint64_t args[root_command_words] = {};
+      uint16_t opcode = next(&s) % 2 == 0 ? chryso_pp_opcode_start_slot
+                                          : chryso_pp_opcode_stop_child;
+      const unsigned int child = slot + (unsigned int)(next(&s) % 5);
+      const uint64_t gen =
+          child < slot + 4 ? records[child].slot_generation : 0;
+      const uint64_t menu[] = {0,          gen,
+                               gen + 1,    gen > 0 ? gen - 1 : 0,
+                               gen + 1000, UINT64_MAX - 1,
+                               UINT64_MAX};
+      if (next(&s) % 4 == 0 && kept != 0) {
+        const size_t k = next(&s) % kept;
+        for (size_t w = 0; w < root_command_words; w++) {
+          args[w] = history[k][w];
+        }
+        opcode = (uint16_t)history[k][root_command_words];
+      } else {
+        args[0] = child;
+        args[1] = next(&s) % 8 == 0 ? 2 : 1;
+        args[2] = next(&s) % 4 == 0 ? view.seq - 2 : view.seq;
+        args[3] = menu[next(&s) % (sizeof menu / sizeof menu[0])];
+      }
+      if (kept < 32) {
+        for (size_t w = 0; w < root_command_words; w++) {
+          history[kept][w] = args[w];
+        }
+        history[kept][root_command_words] = opcode;
+        kept++;
+      }
+      root_command_decision d =
+          root_command_decide(&state, &view, opcode, args, now, true);
+      if (d.action == root_command_none) {
+        continue;
+      }
+      accepted++;
+      const unsigned int c = d.child.value;
+      CHECK(((slots >> c) & 1u) != 0);
+      CHECK_EQ_U64(args[1], view.root_generation);
+      CHECK_EQ_U64(args[2], view.seq);
+      if (d.action == root_command_start_slot) {
+        CHECK(records[c].state == root_child_stopped);
+        CHECK(args[3] > records[c].slot_generation);
+        for (size_t i = 0; i < starts[c - slot]; i++) {
+          CHECK(started[c - slot][i] != args[3]);
+        }
+        if (starts[c - slot] < 64) {
+          started[c - slot][starts[c - slot]++] = args[3];
+        }
+      } else {
+        CHECK(records[c].state == root_child_live);
+        CHECK_EQ_U64(args[3], records[c].slot_generation);
+      }
+      const uint64_t before = records[c].slot_generation;
+      perform_slot(&d);
+      CHECK(records[c].slot_generation >= before);
     }
+    CHECK(accepted > 0);
   }
 }
 
@@ -336,14 +569,6 @@ static void test_rejections_keep_fence(void) {
       chryso_ctl_result_already_done);
 }
 
-/* xorshift64: deterministic, no libc rand. */
-static uint64_t next(uint64_t *s) {
-  *s ^= *s << 13;
-  *s ^= *s >> 7;
-  *s ^= *s << 17;
-  return *s;
-}
-
 /* Random command streams, including verbatim replays of earlier commands:
  * no observed seq ever yields two restarts, and every action matched the
  * state it was decided against. */
@@ -421,6 +646,9 @@ int main(void) {
   test_restart_preconditions();
   test_duplicate_survives_later_state();
   test_slot_opcodes();
+  test_start_slot();
+  test_stop_slot();
+  test_slot_streams();
   test_bucket_refill();
   test_clock_rollback();
   test_clock_unavailable();

@@ -65,6 +65,8 @@ pub const Description = struct {
     records: []const Record,
     enums: []const Enum,
     transitions: []const Transition,
+    /// Request lifecycle edges (RequestState, RequestEvent).
+    request_transitions: []const Transition,
     atomic_fields: []const abi.AtomicField,
 };
 
@@ -77,6 +79,10 @@ const magics = [_]Magic{
     .{ .name = "worker_status", .bytes = "CHRYWST1", .value = abi.magic.worker_status },
     .{ .name = "request", .bytes = "CHRYREQ1", .value = abi.magic.request },
     .{ .name = "completion", .bytes = "CHRYCMP1", .value = abi.magic.completion },
+    .{ .name = "arena", .bytes = "CHRYMEM1", .value = abi.magic.arena },
+    .{ .name = "erts_args", .bytes = "ERTSARG1", .value = abi.magic.erts_args },
+    .{ .name = "pool_command", .bytes = "CHRYPOC1", .value = abi.magic.pool_command },
+    .{ .name = "pool_reply", .bytes = "CHRYPOR1", .value = abi.magic.pool_reply },
 };
 
 fn shortName(comptime T: type) []const u8 {
@@ -168,6 +174,14 @@ const records = [_]Record{
     describeRecord(abi.JournalHeader),
     describeRecord(abi.JournalEntry),
     describeRecord(abi.JournalPage),
+    describeRecord(abi.ArenaStatus),
+    describeRecord(abi.ErtsArg),
+    describeRecord(abi.ErtsArgs),
+    describeRecord(abi.PoolCommand),
+    describeRecord(abi.PoolReply),
+    describeRecord(abi.PoolEmptyBody),
+    describeRecord(abi.PoolCommitBody),
+    describeRecord(abi.PoolAckBody),
 };
 
 const enums = [_]Enum{
@@ -186,11 +200,33 @@ const enums = [_]Enum{
     describeEnum(abi.SlotPhase, true),
     describeEnum(abi.SlotEvent, false),
     describeEnum(abi.AbiReject, false),
+    describeEnum(abi.ArenaCall, true),
+    describeEnum(abi.ErtsFlag, true),
+    describeEnum(abi.SlotDesired, true),
+    describeEnum(abi.WorkerPhase, true),
+    describeEnum(abi.WorkerFailReason, true),
+    describeEnum(abi.NativeWorkload, true),
+    describeEnum(abi.PoolOp, true),
+    describeEnum(abi.PoolResult, true),
+    describeEnum(abi.RequestState, false),
+    describeEnum(abi.RequestEvent, false),
 };
 
 const transitions = blk: {
     var result: [abi.slot_transitions.len]Transition = undefined;
     for (abi.slot_transitions, 0..) |transition, i| {
+        result[i] = .{
+            .from = @tagName(transition.from),
+            .to = @tagName(transition.to),
+            .event = @tagName(transition.event),
+        };
+    }
+    break :blk result;
+};
+
+const request_transitions = blk: {
+    var result: [abi.request_transitions.len]Transition = undefined;
+    for (abi.request_transitions, 0..) |transition, i| {
         result[i] = .{
             .from = @tagName(transition.from),
             .to = @tagName(transition.to),
@@ -216,6 +252,7 @@ pub const description: Description = .{
     .records = &records,
     .enums = &enums,
     .transitions = &transitions,
+    .request_transitions = &request_transitions,
     .atomic_fields = &abi.atomic_fields,
 };
 
@@ -271,6 +308,12 @@ pub fn layoutDigest(value: Description) u32 {
     }
     digest.number(value.transitions.len);
     for (value.transitions) |transition| {
+        digest.text(transition.from);
+        digest.text(transition.to);
+        digest.text(transition.event);
+    }
+    digest.number(value.request_transitions.len);
+    for (value.request_transitions) |transition| {
         digest.text(transition.from);
         digest.text(transition.to);
         digest.text(transition.event);
@@ -367,15 +410,17 @@ pub fn validateDescription(value: Description, diagnostic: *abi.Diagnostic) !voi
         diagnostic.* = .{ .path = "constants", .invariant = "typed ABI version and capacities" };
         return error.InvalidModelConstants;
     }
-    if (value.records.len != 16 or value.enums.len != 15 or
-        value.magics.len != 8 or value.transitions.len != abi.slot_transitions.len)
+    // The registries in this file are the authority for what is complete.
+    if (value.records.len != records.len or value.enums.len != enums.len or
+        value.magics.len != magics.len or value.transitions.len != abi.slot_transitions.len or
+        value.request_transitions.len != abi.request_transitions.len)
     {
         diagnostic.* = .{ .path = "description", .invariant = "complete wire metadata" };
         return error.IncompleteModel;
     }
     for (value.records) |record| try validateRecord(record, diagnostic);
     for (value.enums) |enumeration| try validateEnum(enumeration, diagnostic);
-    if (value.atomic_fields.len != 7) {
+    if (value.atomic_fields.len != abi.atomic_fields.len) {
         diagnostic.* = .{ .path = "atomic_fields", .invariant = "all publication fields listed" };
         return error.MissingAtomicField;
     }
@@ -414,12 +459,13 @@ pub fn validate(diagnostic: *abi.Diagnostic) !void {
 }
 
 test "reflection describes pinned bank and journal geometry" {
-    try std.testing.expectEqual(@as(usize, 8), description.magics.len);
-    try std.testing.expectEqual(@as(usize, 16), description.records.len);
+    try std.testing.expectEqual(@as(usize, 12), description.magics.len);
+    try std.testing.expectEqual(@as(usize, 24), description.records.len);
     try std.testing.expectEqual(@as(usize, 2016), description.records[5].size);
     try std.testing.expectEqual(@as(usize, 20), description.records[5].fields[4].offset);
     try std.testing.expectEqual(@as(usize, 4096), description.records[15].size);
     try std.testing.expectEqual(@as(usize, 17), description.transitions.len);
+    try std.testing.expectEqual(@as(usize, 11), description.request_transitions.len);
     try std.testing.expect(!description.enums[13].wire);
     const children = description.records[3].fields[1];
     try std.testing.expectEqualStrings("children", children.name);

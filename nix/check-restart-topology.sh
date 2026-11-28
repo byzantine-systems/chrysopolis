@@ -1,12 +1,13 @@
 # Verify Root's restart topology in a synthesised image.
 #
 # Usage: check-restart-topology <report.txt> <system.sdf> <microkit.h> \
-#          <system-abi.json> production|restart|fallback|nomap
+#          <system-abi.json> production|restart|fallback|nomap|pool
 #
 # restart adds the crasher and the beam_server -> root debug channels;
 # fallback swaps the crasher for the fallback peer, which takes the timer
 # fault-injection end and Root's BEAM give-up notification; nomap is restart
-# without the crasher or the two control pages.
+# without the crasher or the two control pages; pool is production plus the
+# worker slots, each a Root child with its pages mapped one writer each.
 #
 # The generated SDF says what we asked for; the Microkit tool's report.txt says
 # what it built. This checks the second against system-abi.json and the first:
@@ -23,7 +24,7 @@
 # vacuously. Cap slot bases come from the SDK's own microkit.h.
 
 usage() {
-  echo "usage: check-restart-topology <report.txt> <system.sdf> <microkit.h> <system-abi.json> production|restart|fallback|nomap" >&2
+  echo "usage: check-restart-topology <report.txt> <system.sdf> <microkit.h> <system-abi.json> production|restart|fallback|nomap|pool" >&2
   exit 2
 }
 
@@ -34,10 +35,11 @@ header=$3
 abi=$4
 mode=$5
 case $mode in
-production) with_crasher=0 debug=0 peer=0 maps=1 ;;
-restart) with_crasher=1 debug=1 peer=0 maps=1 ;;
-fallback) with_crasher=0 debug=1 peer=1 maps=1 ;;
-nomap) with_crasher=0 debug=1 peer=0 maps=0 ;;
+production) with_crasher=0 debug=0 peer=0 maps=1 pool=0 ;;
+restart) with_crasher=1 debug=1 peer=0 maps=1 pool=0 ;;
+fallback) with_crasher=0 debug=1 peer=1 maps=1 pool=0 ;;
+nomap) with_crasher=0 debug=1 peer=0 maps=0 pool=0 ;;
+pool) with_crasher=0 debug=0 peer=0 maps=1 pool=1 ;;
 *) usage ;;
 esac
 
@@ -48,6 +50,24 @@ fail() {
 
 layout_changed() {
   fail "report.txt layout changed (expected the Microkit 2.3.0 format): $*"
+}
+
+# One number from system-abi.json, checked as a decimal integer before any
+# arithmetic sees it: jq -r prints "null" for a missing key, and a command
+# substitution would not stop the script on a failed jq.
+abi_number() {
+  local value
+  value=$(jq -r "$1" "$abi") || fail "system-abi.json: jq failed on $1"
+  [[ $value =~ ^[0-9]+$ ]] || fail "system-abi.json $1 is '$value', not a number"
+  printf '%s\n' "$value"
+}
+
+# One nonempty string from system-abi.json.
+abi_string() {
+  local value
+  value=$(jq -r "$1" "$abi") || fail "system-abi.json: jq failed on $1"
+  [ -n "$value" ] && [ "$value" != null ] || fail "system-abi.json has no $1"
+  printf '%s\n' "$value"
 }
 
 for heading in '# TCB Details' '# CNode Details'; do
@@ -196,6 +216,16 @@ done < <(jq -r '.drivers[] | "\(.name)_driver \(.child)"' "$abi")
 children[beam_server]=$(jq -r '.children.beam' "$abi")
 if [ "$with_crasher" -eq 1 ]; then
   children[crasher]=$(jq -r '.children.crasher' "$abi")
+fi
+# Slot k is the PD worker<k> at Root child child_base + k.
+pool_slots=$(abi_number '.pool.slots')
+pool_base=$(abi_number '.pool.child_base')
+if [ "$pool" -eq 1 ]; then
+  for ((k = 0; k < pool_slots; k++)); do
+    children[worker$k]=$((pool_base + k))
+  done
+elif grep -qF '<protection_domain name="worker' "$sdf"; then
+  fail "the SDF declares worker slots in $mode mode"
 fi
 entry=$(jq -r '.restart.entry_fallback' "$abi")
 
@@ -489,6 +519,68 @@ else
   done < <(jq -r '.drivers[] | "\(.beam_debug_channel) \(.root_debug_channel)", "\(.beam_fault_channel) \(.root_fault_channel)"' "$abi")
   [ "$(wc -l <<<"$root_caps")" -eq "$expected" ] ||
     fail "beam_server holds $(wc -l <<<"$root_caps") notification caps to root, expected $expected"
+fi
+
+# --- Worker slots --------------------------------------------------------------
+# Each slot runs above beam_server (the pool's CPU cap is what keeps the BEAM
+# scheduled), maps its four pages and heap with one writer each, sees them at
+# the ABI's worker addresses through the ABI setvars, and is signalled by
+# beam_server on channel beam_channel_base + k.
+if [ "$pool" -eq 1 ]; then
+  beam_priority=$(tcb_field tcb_beam_server Priority) || layout_changed "tcb_beam_server has no Priority"
+  [[ $beam_priority =~ ^[0-9]+$ ]] || layout_changed "tcb_beam_server Priority is '$beam_priority'"
+  stride=$(abi_number '.pool.beam_window_stride')
+  beam_channel_base=$(abi_number '.pool.transport.beam_channel_base')
+  worker_channel=$(abi_number '.pool.transport.worker_channel')
+  # Each page's rights and ABI facts, read once: they do not depend on the
+  # slot. Index i is the same page in every array.
+  page_names=(identity status request completion)
+  page_keys=(.pool.identity .pool.status .pool.transport.request .pool.transport.completion)
+  worker_perms=(r rw r rw)
+  beam_perms=(rw r rw r)
+  # Each lookup is a plain assignment first: its status is the substitution's,
+  # so errexit stops on a failed one, which a nested substitution would not.
+  worker_vaddrs=() worker_setvars=() beam_bases=()
+  for key in "${page_keys[@]}"; do
+    vaddr=$(abi_number "$key.worker_vaddr")
+    setvar=$(abi_string "$key.worker_setvar")
+    base=$(abi_number "$key.beam_base_vaddr")
+    worker_vaddrs+=("$(printf '0x%x' "$vaddr")")
+    worker_setvars+=("$setvar")
+    beam_bases+=("$base")
+  done
+  heap_vaddr=$(abi_number '.pool.heap.worker_vaddr')
+  heap_vaddr=$(printf '0x%x' "$heap_vaddr")
+  heap_setvar=$(abi_string '.pool.heap.setvar')
+  pool_status_setvar=$(abi_string '.pool.beam_status_setvar')
+  for ((k = 0; k < pool_slots; k++)); do
+    pd=worker$k
+    priority=$(tcb_field "tcb_$pd" Priority) || layout_changed "tcb_$pd has no Priority"
+    [[ $priority =~ ^[0-9]+$ ]] || layout_changed "tcb_$pd Priority is '$priority'"
+    ((priority > beam_priority)) ||
+      fail "$pd priority $priority is not above beam_server's $beam_priority"
+    for i in "${!page_names[@]}"; do
+      mr=${pd}_${page_names[i]}
+      beam_vaddr=$(printf '0x%x' "$((beam_bases[i] + k * stride))")
+      check_control_map "$pd" "$mr" "${worker_perms[i]}" "${worker_vaddrs[i]}" "${worker_setvars[i]}"
+      # Only slot 0's status page names beam_server's pool symbol.
+      beam_setvar=
+      ((k == 0)) && [ "${page_names[i]}" = status ] && beam_setvar=$pool_status_setvar
+      check_control_map beam_server "$mr" "${beam_perms[i]}" "$beam_vaddr" "$beam_setvar"
+      [ "$(grep -Fc "<map mr=\"$mr\" " "$sdf")" -eq 2 ] ||
+        fail "$mr must be mapped by exactly $pd and beam_server"
+    done
+    check_control_map "$pd" "${pd}_heap" rw "$heap_vaddr" "$heap_setvar"
+    [ "$(grep -Fc "<map mr=\"${pd}_heap\" " "$sdf")" -eq 1 ] ||
+      fail "${pd}_heap must be mapped by $pd alone"
+    slot=$((base_notify + beam_channel_base + k))
+    read -r object badge <<<"$(cnode_slot cnode_beam_server "$slot")"
+    [ "${object:-}" = "ntfn_$pd" ] ||
+      fail "cnode_beam_server slot $slot holds '${object:-nothing}', not ntfn_$pd"
+    [[ ${badge:-} =~ ^0x[0-9a-fA-F]+$ ]] || layout_changed "cnode_beam_server slot $slot badge is '${badge:-}'"
+    ((badge == 1 << worker_channel)) ||
+      fail "beam_server signals $pd with badge $badge, not channel $worker_channel"
+  done
 fi
 
 echo "restart-topology ($mode): ${#children[@]} children, entries, priorities, cap slots and channels verified"
