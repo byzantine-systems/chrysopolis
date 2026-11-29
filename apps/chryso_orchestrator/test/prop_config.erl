@@ -89,6 +89,7 @@ keys() ->
         pool_resync_ms,
         pool_scan_ms,
         start_deadline_ms,
+        pool_drain_deadline_ms,
         slot_backoff_ms,
         slot_budget,
         slot_window_ms,
@@ -133,6 +134,7 @@ bad(K) when
     K =:= round_deadline_ms;
     K =:= pool_resync_ms;
     K =:= start_deadline_ms;
+    K =:= pool_drain_deadline_ms;
     K =:= slot_window_ms;
     K =:= class_period_us
 ->

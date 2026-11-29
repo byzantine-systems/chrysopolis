@@ -297,7 +297,7 @@ pub const slot_transitions = [_]Transition{
     .{ .from = .starting, .to = .backoff, .event = .timeout },
     .{ .from = .starting, .to = .backoff, .event = .fault },
     .{ .from = .ready, .to = .backoff, .event = .fault },
-    .{ .from = .draining, .to = .backoff, .event = .timeout },
+    .{ .from = .draining, .to = .stopping, .event = .timeout },
     .{ .from = .draining, .to = .backoff, .event = .fault },
     .{ .from = .backoff, .to = .starting, .event = .retry },
     .{ .from = .backoff, .to = .quarantined, .event = .window_exhausted },

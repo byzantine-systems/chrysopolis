@@ -22,6 +22,8 @@ too. Every law is checked after every step.
 | L6 fencing | an old reference's answer accepted | prop_life_laws (l6) |
 | L7 one out | a second command before the first is answered | prop_life_laws (l7) |
 | L9 paced | the wait for a new snapshot after an answer dropped | prop_life_laws (l9) |
+| G5 timeout | a timed-out drain going STOP first, never telling the dispatcher | prop_life_laws (g5) |
+| G5 owner | the owner kept when the slot returns to unassigned | prop_life_laws (g5, l4) |
 
 `prop_every_move_is_reached` guards against vacuity: each row of
 `transitions/0` and each effect kind occurs across a large batch.
@@ -35,10 +37,11 @@ too. Every law is checked after every step.
 
 config() ->
     ?LET(
-        {Deadline, Budget, First},
-        {oneof([50, 400]), oneof([1, 2, 3, infinity]), oneof([10, 100])},
+        {Deadline, Budget, First, Drain},
+        {oneof([50, 400]), oneof([1, 2, 3, infinity]), oneof([10, 100]), oneof([50, 400, 30000])},
         #{
             start_deadline_ms => Deadline,
+            drain_deadline_ms => Drain,
             command_ms => 30,
             backoff => #{
                 first_ms => First,
@@ -61,7 +64,8 @@ action() ->
         {3, {worker, oneof([ready, ready, wrong_crc, failed])}},
         {2, fault},
         {1, oneof([gone, observe, observe, observe])},
-        {2, {intent, oneof([assign, release, reclaim])}},
+        {2, {intent, oneof([assign, release, release, reclaim])}},
+        {2, drain_complete},
         {1, {stray, range(1, 5)}},
         {4, {tick, oneof([1, 20, 60, 500, 2000])}}
     ]).
@@ -148,6 +152,10 @@ resolve({intent, assign}, W) ->
     {{assign, workload_a}, W};
 resolve({intent, Other}, W) ->
     {Other, W};
+resolve(drain_complete, #{life := L} = W) ->
+    %% The dispatcher's word that the drain's gate opened, for the slot's
+    %% generation (or a stale one, now and then, which changes nothing).
+    {{drain_complete, chryso_slot_life:generation(L)}, W};
 resolve({stray, N}, W) ->
     {{root_reply, {?K, -N}, acted}, W};
 resolve({tick, D}, #{now := Now} = W) ->
@@ -196,6 +204,11 @@ answer({start, _, Ref, G, _}, V, #{root := Root, identity := Id} = W) ->
         V >= 8 -> {{deadline, Ref}, W};
         Can -> {{root_reply, Ref, acted}, Started};
         true -> {{root_reply, Ref, acted}, W}
+    end;
+answer({Kind, _, Ref, _G}, V, W) when Kind =:= drain; Kind =:= abandon ->
+    case V of
+        9 -> {{deadline, Ref}, W};
+        _ -> {{answered, Ref}, W}
     end;
 answer({stop, _, Ref, G, _}, V, #{root := Root} = W) ->
     Stopped = bump(W#{root := #{state => stopped, slot_generation => G}}),
@@ -295,6 +308,7 @@ l3_window(L1, quarantined) ->
 max_commit(Effects) -> lists:max([0 | [G || {commit, _, _, G, _} <- Effects]]).
 
 kind({K, _, _, _, _}) -> K;
+kind({K, _, _, _}) -> K;
 kind({arm, _, _}) -> arm.
 
 check(Input, Effects, L0, L1, W0, W1) ->
@@ -305,7 +319,8 @@ check(Input, Effects, L0, L1, W0, W1) ->
         {l5, fun() -> l5(L0, L1, W1) end},
         {l6, fun() -> l6(Input, Effects, L0, L1, W0) end},
         {l7, fun() -> l7(Input, Effects, L0) end},
-        {l9, fun() -> l9(Input, Effects, L0) end}
+        {l9, fun() -> l9(Input, Effects, L0) end},
+        {g5, fun() -> g5(Effects, L0, L1) end}
     ],
     [Law || {Law, F} <- Laws, not F()].
 
@@ -398,6 +413,30 @@ l7(Input, Effects, L0) ->
             none -> true;
             {_, Ref, _} -> Commands =:= [] orelse answers(Input, Ref)
         end.
+
+%% G5: a drain completes only before its deadline; one past it moves to
+%% stopping by timeout and tells the dispatcher to abandon before any STOP;
+%% a slot back in unassigned has no owner.
+g5(Effects, L0, L1) ->
+    Moves = chryso_slot_life:moves(L1),
+    #{drain_at := At} = chryso_slot_life:view(L0),
+    #{now := Now} = chryso_slot_life:view(L1),
+    Complete =
+        not lists:member({draining, drain_complete, stopping}, Moves) orelse
+            (is_integer(At) andalso Now < At),
+    TimedOut =
+        case lists:member({draining, timeout, stopping}, Moves) of
+            true ->
+                Commands = [E || E <- Effects, element(1, E) =/= arm],
+                lists:all(fun(E) -> element(1, E) =/= stop end, Commands) andalso
+                    maps:get(notify, chryso_slot_life:view(L1)) =/= drain;
+            false ->
+                true
+        end,
+    Owner =
+        not lists:member({stopping, root_stopped, unassigned}, Moves) orelse
+            chryso_slot_life:owner(L1) =:= none,
+    Complete andalso TimedOut andalso Owner.
 
 %% L9: a step whose input answered the command out plans no command.
 l9(Input, Effects, L0) ->

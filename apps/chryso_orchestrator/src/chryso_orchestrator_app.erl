@@ -42,6 +42,7 @@ class period fails naming `round_ms`.
     pool_resync_ms => 1000,
     pool_scan_ms => 250,
     start_deadline_ms => 2000,
+    pool_drain_deadline_ms => 30000,
     slot_backoff_ms => {100, 5000},
     slot_budget => 5,
     slot_window_ms => 60000,
@@ -129,6 +130,7 @@ pool(#{pool := on} = C) ->
                 resync_ms => maps:get(pool_resync_ms, C),
                 scan_ms => maps:get(pool_scan_ms, C),
                 start_deadline_ms => maps:get(start_deadline_ms, C),
+                drain_deadline_ms => maps:get(pool_drain_deadline_ms, C),
                 backoff => #{
                     first_ms => First,
                     cap_ms => Cap,
@@ -178,7 +180,8 @@ valid(degraded_percent, V) when is_integer(V) ->
     V >= 0 andalso V =< 100;
 valid(K, V) when
     (K =:= round_ms orelse K =:= round_deadline_ms orelse K =:= pool_resync_ms orelse
-        K =:= start_deadline_ms orelse K =:= slot_window_ms orelse K =:= class_period_us),
+        K =:= start_deadline_ms orelse K =:= slot_window_ms orelse K =:= class_period_us orelse
+        K =:= pool_drain_deadline_ms),
     ?IS_POS(V)
 ->
     true;

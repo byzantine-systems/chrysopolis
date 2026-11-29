@@ -50,6 +50,8 @@ the pool degraded.
     %% The slot lifecycle's disruption budgets (chryso_budget), default one
     %% release at a time.
     disruption => [map()],
+    %% How long a release's drain may take before the slot is fenced.
+    drain_deadline_ms => pos_integer(),
     start_deadline_ms := pos_integer(),
     backoff := chryso_backoff:config(),
     degraded_percent := 0..100
@@ -62,6 +64,7 @@ the pool degraded.
     backoff := chryso_backoff:config(),
     resync_ms := pos_integer(),
     disruption => [map()],
+    drain_deadline_ms => pos_integer(),
     atom() => term()
 }.
 
@@ -123,6 +126,7 @@ fleet_spec(#{layout := #{classes := Classes, child_base := Base}} = Config) ->
             classes => Classes,
             life => #{
                 start_deadline_ms => maps:get(start_deadline_ms, Config),
+                drain_deadline_ms => maps:get(drain_deadline_ms, Config, 30000),
                 command_ms => ?COMMAND_MS,
                 backoff => maps:get(backoff, Config)
             },

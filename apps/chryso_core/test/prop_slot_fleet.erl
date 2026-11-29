@@ -15,6 +15,7 @@ keeps that pair as the witness that the product is not everything.
 | L2 witness | the budget ignored (every release admitted) | prop_budget_couples_releases |
 | L4 owners | an assign admitted for a workload already placed | prop_one_slot_per_workload |
 | L8 placement | the highest free slot taken | prop_lowest_free_slot |
+| G2 budget | stopping slots not counted as disrupting | prop_budget_holds |
 """.
 -include_lib("proper/include/proper.hrl").
 
@@ -22,7 +23,8 @@ keeps that pair as the witness that the product is not everything.
     prop_slots_commute/0,
     prop_budget_couples_releases/0,
     prop_one_slot_per_workload/0,
-    prop_lowest_free_slot/0
+    prop_lowest_free_slot/0,
+    prop_budget_holds/0
 ]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
@@ -275,3 +277,72 @@ prop_lowest_free_slot() ->
             end
         end
     ).
+
+%% G2: every admitted release leaves `draining + stopping` within the cap at
+%% that moment; with a count budget the bound holds in every reachable
+%% state, faults included. (A percent cap can fall below the disruptions
+%% already admitted when other slots fault: an involuntary disruption, as a
+%% Kubernetes PodDisruptionBudget allows. Not a law.)
+budget_action() ->
+    frequency([
+        {3, {ready, range(0, 3)}},
+        {4, {release, range(0, 3)}},
+        {3, {drain_complete, range(0, 3)}},
+        {2, {stopped, range(0, 3)}},
+        {1, {fault, range(0, 3)}}
+    ]).
+
+prop_budget_holds() ->
+    ?FORALL(
+        {Limit, Actions},
+        {oneof([{count, 1}, {count, 2}, {percent, 50}]), list(budget_action())},
+        begin
+            M0 = fleet(Limit),
+            {_, Ok} = lists:foldl(
+                fun(A, {M, Acc}) ->
+                    {M1, Admitted} = budget_step(A, M),
+                    {M1, Acc andalso within(Limit, M1, Admitted)}
+                end,
+                {M0, true},
+                Actions
+            ),
+            aggregate([Limit], Ok)
+        end
+    ).
+
+budget_step({ready, K}, M) ->
+    case chryso_slot_life:phase(chryso_slot_fleet:life(K, M)) of
+        unassigned -> {ready_slot(K, M), false};
+        _ -> {M, false}
+    end;
+budget_step({release, K}, M) ->
+    case chryso_slot_fleet:admit({release, {workload, K}}, M) of
+        {ok, _, Events} -> {run(M, Events), true};
+        {error, _} -> {M, false}
+    end;
+budget_step({drain_complete, K}, M) ->
+    G = chryso_slot_life:generation(chryso_slot_fleet:life(K, M)),
+    case chryso_slot_fleet:admit({drain_complete, K, G}, M) of
+        {ok, _, Events} -> {run(M, Events), false};
+        {error, _} -> {M, false}
+    end;
+budget_step({stopped, K}, M) ->
+    %% Root's row stopped at the slot's generation: a stopping slot is done.
+    G = chryso_slot_life:generation(chryso_slot_fleet:life(K, M)),
+    Fence = #{root_generation => 1, seq => 99},
+    {run(M, [obs(K, #{state => stopped, slot_generation => G}, dormant, Fence)]), false};
+budget_step({fault, K}, M) ->
+    %% The same observation faults a ready or draining slot (Root holds it
+    %% stopped at its generation); it is the involuntary disruption.
+    budget_step({stopped, K}, M).
+
+within(Limit, M, Admitted) ->
+    Phases = [chryso_slot_life:phase(L) || _ := L <- chryso_slot_fleet:slots(M)],
+    Disrupting = length([x || P <- Phases, P =:= draining orelse P =:= stopping]),
+    Total = length([x || ready <- Phases]) + Disrupting,
+    {ok, B} = chryso_budget:new([#{limit => Limit, window => always}]),
+    Cap = chryso_budget:cap(B, Total, 0),
+    case Limit of
+        {count, _} -> Disrupting =< Cap;
+        {percent, _} -> not Admitted orelse Disrupting =< Cap
+    end.

@@ -15,7 +15,10 @@ states, so the fleet keeps no second copy that could disagree with them:
   `conflict`. No free slot is `no_slot`.
 - ownership (L4): a workload owns at most one slot, read from the slots.
 - the disruption budget: `{release, Workload}` is admitted only while
-  `chryso_budget:allowed/5` (over the ready and draining slots) leaves room.
+  `chryso_budget:allowed/5` (over the ready, draining and stopping slots)
+  leaves room, so `draining + stopping` never exceeds the cap (law G2).
+- `{drain_complete, K, G}` (from the dispatcher) reaches only a slot that is
+  draining at `G`.
   Two releases can therefore depend on their order, which is the one way
   slots are coupled (law L2's witness pair).
 - `{reclaim, K}` reaches only a quarantined slot.
@@ -187,6 +190,7 @@ kind({tick, _}) -> tick;
 kind({to, _, {assign, _}}) -> intent;
 kind({to, _, release}) -> intent;
 kind({to, _, reclaim}) -> intent;
+kind({to, _, {drain_complete, _}}) -> intent;
 kind({to, _, {deadline, _}}) -> deadline;
 kind({to, _, _}) -> reply.
 
@@ -234,7 +238,8 @@ admit({release, Workload}, #{slots := Slots, budgets := Budgets, now := Now}) ->
                 ready ->
                     Phases = [chryso_slot_life:phase(L) || _ := L <- Slots],
                     Ready = length([x || ready <- Phases]),
-                    Disrupting = length([x || draining <- Phases]),
+                    %% A stopping slot is still being disrupted (law G2).
+                    Disrupting = length([x || P <- Phases, P =:= draining orelse P =:= stopping]),
                     Total = Ready + Disrupting,
                     case chryso_budget:allowed(Budgets, Total, Disrupting, 0, Now) of
                         0 -> {error, budget};
@@ -243,6 +248,17 @@ admit({release, Workload}, #{slots := Slots, budgets := Budgets, now := Now}) ->
                 _ ->
                     {error, not_ready}
             end
+    end;
+admit({drain_complete, K, G}, #{slots := Slots}) ->
+    %% The dispatcher's word that slot K's drain gate opened at G.
+    case Slots of
+        #{K := L} ->
+            case {chryso_slot_life:phase(L), chryso_slot_life:generation(L)} of
+                {draining, G} -> {ok, ok, [{to, K, {drain_complete, G}}]};
+                _ -> {error, not_draining}
+            end;
+        #{} ->
+            {error, unknown_slot}
     end;
 admit({reclaim, K}, #{slots := Slots}) ->
     case Slots of

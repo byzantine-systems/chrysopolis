@@ -12,6 +12,8 @@ other help, then serves an echo through `chryso_dispatch`, and a fault
 | the commit's CRC computed without the slot's class | an_assigned_workload_becomes_ready_and_serves |
 | the adapter dropping a commit's answer | an_assigned_workload_becomes_ready_and_serves |
 | a fault not backed off (the slot left ready) | a_fault_comes_back_at_a_newer_generation |
+| the adapter dropping the drain notice (the slot never stops) | a_drain_waits_for_work_in_flight |
+| an abandon leaving work in flight unanswered | a_drain_past_its_deadline_is_fenced |
 """.
 -include_lib("eunit/include/eunit.hrl").
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
@@ -162,3 +164,105 @@ a_fault_comes_back_at_a_newer_generation(_) ->
     ok = chryso_fake_pool:stop_row(0),
     Back = until(fun() -> phase(0) =:= ready andalso gen(0) > G0 end),
     [?_assertEqual(ok, Back), ?_assert(gen(0) > G0)].
+
+%% --- drains ------------------------------------------------------------------------
+
+%% The pool with the dispatcher, a fleet whose drains time out after
+%% `DrainMs`, and slot 0 ready. The port has no scan tick, so a worker in
+%% `quiet` wake mode takes nothing until the test hints it.
+drain_setup(DrainMs) ->
+    persistent_term:put({pool_root_bridge, child_base}, 6),
+    {ok, _} = chryso_fake_pool:start(?LAYOUT),
+    {ok, Port} = chryso_pool_port:start_link(chryso_fake_pool, ?LAYOUT),
+    {ok, Root} = chryso_root_port:start_link(pool_root_bridge),
+    Spec = chryso_slots:fleet_spec((config())#{drain_deadline_ms => DrainMs}),
+    {ok, Fleet} = chryso_controller:start_link(chryso_pool_fleet, Spec),
+    {ok, D} = chryso_dispatch:start_link(#{
+        slot_max => 13,
+        keep => 8,
+        burst => 64,
+        window => 1000,
+        max_pending => 16,
+        drain_ms => 10,
+        routes_ms => 20,
+        routes => fun() -> chryso_slots:ready_routes([0, 0, 1]) end
+    }),
+    [unlink(P) || P <- [Port, Root, Fleet, D]],
+    ok = until(fun chryso_fake_pool:held/0),
+    [ok = chryso_fake_pool:stop_row(K) || K <- [0, 1, 2]],
+    {assigned, 0} = chryso_slots:assign(21, 0),
+    ok = until(fun() -> phase(0) =:= ready end),
+    ok = until(fun() -> chryso_slots:ready_routes([0, 0, 1]) =/= [] end),
+    %% The dispatcher reads routes on its own tick: wait until it has taken
+    %% one naming slot 0, so a submit is never refused for want of a route.
+    ok = until(fun() -> routed(0) end),
+    [D, Fleet, Root, Port].
+
+routed(K) ->
+    lists:any(
+        fun
+            ({{routes, Routes}, _}) -> lists:any(fun(#{slot := S}) -> S =:= K end, Routes);
+            (_) -> false
+        end,
+        chryso_dispatch:decisions()
+    ).
+
+drain_test_() ->
+    [
+        {setup, fun() -> drain_setup(30000) end, fun cleanup/1,
+            fun a_drain_waits_for_work_in_flight/1},
+        {setup, fun() -> drain_setup(300) end, fun cleanup/1,
+            fun a_drain_past_its_deadline_is_fenced/1}
+    ].
+
+%% An echo published but not yet taken; the slot released; the worker woken.
+%% The echo answers ok before the slot is stopped, and the slot ends
+%% unassigned with no owner.
+a_drain_waits_for_work_in_flight(_) ->
+    ok = chryso_fake_pool:wake_mode(0, quiet),
+    Self = self(),
+    Caller = spawn(fun() ->
+        Self ! {echo, chryso_dispatch:submit(0, #{workload => 1, payload => <<"held">>}, 20000)}
+    end),
+    ok = until(fun() -> maps:get(0, maps:get(per_slot, chryso_dispatch:stats()), 0) =:= 1 end),
+    Released = chryso_slots:release(21),
+    Draining = phase(0),
+    timer:sleep(100),
+    G = gen(0),
+    ok = chryso_fake_pool:wake_mode(0, normal),
+    {Server, Req} = chryso_pool_port:hint_request(0, G),
+    {_, _} = gen_server:call(Server, Req, 2000),
+    Echo =
+        receive
+            {echo, A} -> A
+        after 10000 -> timeout
+        end,
+    Done = until(fun() -> phase(0) =:= unassigned end),
+    Owner = maps:get(owner, maps:get(0, chryso_slots:fleet())),
+    _ = Caller,
+    [
+        ?_assertEqual({released, 0}, Released),
+        ?_assertEqual(draining, Draining),
+        ?_assertEqual({ok, <<"held">>}, Echo),
+        ?_assertEqual(ok, Done),
+        ?_assertEqual(none, Owner)
+    ].
+
+%% The same, but the worker is never woken: past the deadline the slot is
+%% fenced, the echo answers unknown (never success), and the slot ends
+%% unassigned.
+a_drain_past_its_deadline_is_fenced(_) ->
+    ok = chryso_fake_pool:wake_mode(0, quiet),
+    Self = self(),
+    _ = spawn(fun() ->
+        Self ! {echo, chryso_dispatch:submit(0, #{workload => 1, payload => <<"lost">>}, 20000)}
+    end),
+    ok = until(fun() -> maps:get(0, maps:get(per_slot, chryso_dispatch:stats()), 0) =:= 1 end),
+    {released, 0} = chryso_slots:release(21),
+    Echo =
+        receive
+            {echo, A} -> A
+        after 10000 -> timeout
+        end,
+    Done = until(fun() -> phase(0) =:= unassigned end),
+    [?_assertEqual(unknown, Echo), ?_assertEqual(ok, Done)].

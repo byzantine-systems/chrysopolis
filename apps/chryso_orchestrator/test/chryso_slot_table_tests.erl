@@ -2,8 +2,7 @@
 -moduledoc """
 `chryso_slot_life:transitions/0` is the generated `SlotPhase` table less
 the rows it documents as not taken: every row it takes is an ABI row, and
-the only ABI rows it leaves out are those through `staging` and
-`stopping` and the drain timeout.
+the only ABI rows it leaves out are those through `staging`.
 
 | Planted defect | Caught by |
 |---|---|
@@ -18,9 +17,8 @@ rows_are_the_abi_table_test() ->
     Taken = chryso_slot_life:transitions(),
     NotTaken = [
         R
-     || {From, Event, To} = R <- Abi,
-        From =:= staging orelse To =:= staging orelse From =:= stopping orelse To =:= stopping orelse
-            {From, Event} =:= {draining, timeout}
+     || {From, _Event, To} = R <- Abi,
+        From =:= staging orelse To =:= staging
     ],
     ?assertEqual([], Taken -- Abi),
     ?assertEqual(lists:sort(Abi -- NotTaken), lists:sort(Taken)).

@@ -2,8 +2,10 @@
 -moduledoc """
 The `chryso_controller_adapter` of the slot lifecycle (`chryso_slot_fleet`).
 It reads every slot from one pool snapshot (`chryso_pool_port`), commits
-identities through the port, and STARTs and STOPs slots through
-`chryso_root_port`, fenced by the snapshot's Root generation and sequence.
+identities through the port, STARTs and STOPs slots through
+`chryso_root_port`, fenced by the snapshot's Root generation and sequence,
+and tells `chryso_dispatch` to drain a slot, or to abandon what it holds
+when the drain timed out.
 
 A commit's success carries the identity CRC `chryso_pool_identity`
 computes from what was committed, so readiness is judged under the CRC the
@@ -44,6 +46,10 @@ observation(lost, _N, _Now, _Params) ->
 -spec perform(term(), #{term() => integer()}, params()) -> {request, term(), {atom(), term()}}.
 perform({commit, K, Ref, G, Workload}, _Deadlines, _Params) ->
     {request, Ref, chryso_pool_port:commit_request(K, G, Workload)};
+perform({Kind, K, _Ref, G} = Effect, _Deadlines, _Params) when Kind =:= drain; Kind =:= abandon ->
+    %% The dispatcher holds the slot's journal: only it publishes the DRAIN
+    %% and answers what it still holds.
+    {request, element(3, Effect), {chryso_dispatch, {Kind, K, G}}};
 perform({Op, K, Ref, G, Fence}, Deadlines, #{child_base := Base}) when Op =:= start; Op =:= stop ->
     At = maps:get(Ref, Deadlines, erlang:monotonic_time(millisecond) + 1000),
     {request, Ref, chryso_root_port:slot_command_request(Ref, Op, Base + K, Fence, G, At)}.
@@ -57,6 +63,8 @@ outcome({commit, K, Ref, _G, _W}, {refused, Why}, _Mark, _Params) ->
     [{to, K, {commit_refused, Ref, Why}}];
 outcome({Op, K, Ref, _G, _Fence}, {ok, Result}, _Mark, _Params) when Op =:= start; Op =:= stop ->
     [{to, K, {root_reply, Ref, class(Result)}}];
+outcome({Kind, K, Ref, _G}, ok, _Mark, _Params) when Kind =:= drain; Kind =:= abandon ->
+    [{to, K, {answered, Ref}}];
 outcome(_Effect, _NoOutcome, _Mark, _Params) ->
     [].
 

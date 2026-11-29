@@ -36,8 +36,14 @@ never readiness. A fault is Root's row leaving `live` at the generation
 (the worker faulted and Root holds it stopped), or the page `failed`; it
 backs off through `chryso_backoff`, a hold past the window quarantines the
 slot, and Root's row `gone` ends it. A release moves a ready slot to
-`draining` (B6.9 completes the drain). `staging` and `stopping` are rows of
-the table this module does not take yet.
+`draining` and tells the dispatcher to drain it (B6.9). The dispatcher
+answers `{drain_complete, G}` only once its gate opens (`chryso_drain`),
+and the slot moves to `stopping`. A drain past its deadline moves to
+`stopping` too, by timeout, after telling the dispatcher to abandon what it
+still holds (every such request answers `unknown`, never success). In
+`stopping` the slot STOPs its generation until Root's row shows it stopped
+there, then returns to `unassigned` with no owner. `staging` is a row of the
+table this module does not take yet.
 
 Laws (`prop_slot_life`), each with the planted defect that breaks it:
 
@@ -66,8 +72,8 @@ Laws (`prop_slot_life`), each with the planted defect that breaks it:
 -export([transitions/0]).
 -export_type([life/0, input/0, effect/0, config/0, phase/0, fence/0, out/0]).
 
--doc "The phases this module can be in: `SlotPhase` but for `staging` and `stopping`.".
--type phase() :: unassigned | starting | ready | draining | backoff | quarantined | gone.
+-doc "The phases this module can be in: `SlotPhase` but for `staging`.".
+-type phase() :: unassigned | starting | ready | draining | stopping | backoff | quarantined | gone.
 
 -doc "Root's fence for a command: the generation and status sequence it was planned from.".
 -type fence() :: #{root_generation := non_neg_integer(), seq := non_neg_integer()}.
@@ -76,7 +82,9 @@ Laws (`prop_slot_life`), each with the planted defect that breaks it:
 -type config() :: #{
     start_deadline_ms := pos_integer(),
     command_ms := pos_integer(),
-    backoff := chryso_backoff:config()
+    backoff := chryso_backoff:config(),
+    %% How long a drain may take before the slot is fenced (default 30 s).
+    drain_deadline_ms => pos_integer()
 }.
 
 -doc "One input.".
@@ -89,6 +97,8 @@ Laws (`prop_slot_life`), each with the planted defect that breaks it:
     | {committed, term(), non_neg_integer()}
     | {commit_refused, term(), atom()}
     | {root_reply, term(), acted | retry | {refused, atom()}}
+    | {answered, term()}
+    | {drain_complete, pos_integer()}
     | {deadline, term()}.
 
 -doc "One effect.".
@@ -96,10 +106,11 @@ Laws (`prop_slot_life`), each with the planted defect that breaks it:
     {commit, non_neg_integer(), term(), pos_integer(), term()}
     | {start, non_neg_integer(), term(), pos_integer(), fence()}
     | {stop, non_neg_integer(), term(), pos_integer(), fence()}
+    | {drain | abandon, non_neg_integer(), term(), pos_integer()}
     | {arm, term(), integer()}.
 
 -doc "The command out: its kind, reference and generation, or `none`.".
--type out() :: none | {commit | start | stop, term(), pos_integer()}.
+-type out() :: none | {commit | start | stop | drain | abandon, term(), pos_integer()}.
 
 -doc "One slot's lifecycle.".
 -opaque life() :: #{
@@ -117,6 +128,8 @@ Laws (`prop_slot_life`), each with the planted defect that breaks it:
     fence := none | fence(),
     started_at := non_neg_integer(),
     await := boolean(),
+    drain_at := none | integer(),
+    notify := none | drain | abandon,
     retry_at := none | integer(),
     backoff := chryso_backoff:backoff(),
     moves := [{phase(), atom(), phase()}]
@@ -143,6 +156,8 @@ new(K, #{start_deadline_ms := D, command_ms := C, backoff := BC} = Config, Now) 
         fence => none,
         started_at => Now,
         await => false,
+        drain_at => none,
+        notify => none,
         retry_at => none,
         backoff => B,
         moves => []
@@ -193,18 +208,36 @@ wake(#{phase := backoff, retry_at := At}) when is_integer(At) ->
     At;
 wake(#{phase := starting, started_at := S, config := #{start_deadline_ms := D}}) ->
     S + D;
+wake(#{phase := draining, drain_at := At}) when is_integer(At) ->
+    At;
 wake(_) ->
     none.
 
 -doc "The one observation of a slot, for laws and status.".
 -spec view(life()) -> map().
 view(L) ->
-    maps:with([slot, phase, owner, gen, crc, out, root, worker, retry_at, started_at], L).
+    maps:with(
+        [
+            slot,
+            phase,
+            owner,
+            gen,
+            crc,
+            out,
+            root,
+            worker,
+            retry_at,
+            started_at,
+            drain_at,
+            notify,
+            now
+        ],
+        L
+    ).
 
 -doc """
 The `SlotPhase` rows this module takes, as `{From, Event, To}`: the ABI's
-`slot_transitions` but for the rows through `staging` and `stopping`, and
-the drain timeout, which B6.9's gate takes.
+`slot_transitions` but for the rows through `staging`.
 """.
 -spec transitions() -> [{atom(), atom(), atom()}].
 transitions() ->
@@ -216,6 +249,9 @@ transitions() ->
         {starting, fault, backoff},
         {ready, fault, backoff},
         {draining, fault, backoff},
+        {draining, drain_complete, stopping},
+        {draining, timeout, stopping},
+        {stopping, root_stopped, unassigned},
         {backoff, retry, starting},
         {backoff, window_exhausted, quarantined},
         {quarantined, reclaim, unassigned},
@@ -231,8 +267,11 @@ take({observed, #{root := Root, worker := Worker, fence := Fence}}, L) ->
     L#{root := Root, worker := Worker, fence := Fence, await := false};
 take({assign, Workload}, #{phase := unassigned} = L) ->
     begin_start(move(assign, starting, L#{owner := Workload}));
-take(release, #{phase := ready} = L) ->
-    move(scale_down, draining, L);
+take(release, #{phase := ready, now := Now, config := C} = L) ->
+    D = maps:get(drain_deadline_ms, C, 30000),
+    move(scale_down, draining, L#{drain_at := Now + D, notify := drain});
+take({drain_complete, G}, #{phase := draining, gen := G} = L) ->
+    move(drain_complete, stopping, L#{drain_at := none});
 take(reclaim, #{phase := quarantined, slot := K, backoff := B} = L) ->
     move(reclaim, unassigned, L#{
         owner := none, backoff := chryso_backoff:reset(K, B), retry_at := none
@@ -248,6 +287,8 @@ take({root_reply, Ref, {refused, _Why}}, #{out := {start, Ref, _}, phase := star
     %% Refused for good while starting: a fault. A start still out after
     %% its slot backed off is only answered.
     fault(L#{out := none, await := true});
+take({answered, Ref}, #{out := {Kind, Ref, _}, notify := Kind} = L) ->
+    L#{out := none, notify := none, await := true};
 take({root_reply, Ref, _Class}, #{out := {_, Ref, _}} = L) ->
     L#{out := none, await := true};
 take({deadline, Ref}, #{out := {commit, Ref, _}} = L) ->
@@ -290,6 +331,13 @@ judge(#{phase := starting} = L) ->
         #{failed := true} -> fault(L);
         _ -> starting_clock(L)
     end;
+judge(#{phase := draining, drain_at := At, now := Now} = L) when is_integer(At), Now >= At ->
+    %% Past its deadline: not drained. Fence the generation (law G5).
+    move(timeout, stopping, L#{drain_at := none, notify := abandon});
+judge(#{phase := stopping, root := #{state := State, slot_generation := G}, gen := G} = L) when
+    State =:= stopped; State =:= gone
+->
+    move(root_stopped, unassigned, L#{owner := none, crc := none});
 judge(#{phase := P} = L) when P =:= ready; P =:= draining ->
     case serving(L) of
         true -> L;
@@ -371,6 +419,9 @@ plan(L) ->
 
 %% The one command the snapshot calls for, or none. Only a known row and
 %% fence plan a command: nothing is decided blind.
+want(#{notify := Kind, gen := G}) when Kind =/= none ->
+    %% The dispatcher is told first: to drain, or to abandon what it holds.
+    {Kind, G};
 want(#{fence := none}) ->
     none;
 want(#{root := #{state := live, slot_generation := Old}, gen := G} = L) when Old =/= G ->
@@ -379,7 +430,9 @@ want(#{root := #{state := live, slot_generation := Old}, gen := G} = L) when Old
         P when P =:= starting; P =:= backoff; P =:= quarantined -> {stop, Old};
         _ -> none
     end;
-want(#{phase := backoff, root := #{state := live, slot_generation := G}, gen := G}) ->
+want(#{phase := P, root := #{state := live, slot_generation := G}, gen := G}) when
+    P =:= backoff; P =:= stopping
+->
     {stop, G};
 want(#{phase := quarantined, root := #{state := live, slot_generation := G}, gen := G}) ->
     {stop, G};
@@ -401,6 +454,8 @@ send({Kind, G}, #{slot := K, refs := N, now := Now, owner := Owner, fence := Fen
         case Kind of
             commit -> {commit, K, Ref, G, Owner};
             start -> {start, K, Ref, G, Fence};
-            stop -> {stop, K, Ref, G, Fence}
+            stop -> {stop, K, Ref, G, Fence};
+            drain -> {drain, K, Ref, G};
+            abandon -> {abandon, K, Ref, G}
         end,
     {[Effect, {arm, Ref, Now + Ms}], L#{refs := N + 1, out := {Kind, Ref, G}}}.
