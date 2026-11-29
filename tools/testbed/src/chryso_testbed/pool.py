@@ -627,3 +627,51 @@ def judge_lifecycle(records: Sequence[frames.Frame]) -> list[str]:
             f"ready: worker_generation is {ready.get('worker_generation')}, expected {generation}"
         )
     return problems
+
+
+#: The drain script's steps (`chryso_pool:drain/4`), in order.
+DRAIN_STEPS = ("assign", "ready", "release", "drain", "work", "replay")
+
+
+def drain_steps(mode: str) -> dict[str, dict[str, str]]:
+    """Every step's fixed fields for a drain run in `mode`: `normal` (the spin
+    in flight answers ok before the slot stops) or `timeout` (the slot is
+    fenced, so the spin answers unknown). Either way the slot ends unassigned
+    with no owner. `slot` and `phases` are the run's own."""
+    return {
+        "assign": {"result": "assigned"},
+        "ready": {"phase": "ready"},
+        "release": {"result": "released", "in_flight": "true"},
+        "drain": {"final": "unassigned", "owner": "none"},
+        "work": {"answer": "ok" if mode == "normal" else "unknown"},
+        "replay": {"result": "match"},
+    }
+
+
+def judge_drain(records: Sequence[frames.Frame], mode: str) -> list[str]:
+    """What separates the probe's records from a drain that waited for its
+    work (`normal`) or fenced the slot past its deadline (`timeout`): every
+    step once with its fixed fields, and the slot seen draining."""
+    problems: list[str] = []
+    seen: dict[str, dict[str, str]] = {}
+    for record in records:
+        fields = dict(record.fields)
+        if record.kind not in DRAIN_STEPS:
+            problems.append(f"{record.kind} record: {fields}")
+            continue
+        if record.kind in seen:
+            problems.append(f"{record.kind}: reported twice")
+        seen[record.kind] = fields
+    table = drain_steps(mode)
+    for step in DRAIN_STEPS:
+        got = seen.get(step)
+        if got is None:
+            problems.append(f"{step}: missing")
+            continue
+        for key, value in table[step].items():
+            if got.get(key) != value:
+                problems.append(f"{step}: {key} is {got.get(key)}, expected {value}")
+    phases = seen.get("drain", {}).get("phases", "")
+    if "draining" not in phases.split(">"):
+        problems.append(f"drain: phases is {phases}, expected draining among them")
+    return problems

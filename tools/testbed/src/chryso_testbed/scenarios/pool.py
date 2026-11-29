@@ -53,6 +53,7 @@ from chryso_testbed.pool import (
     fixture_steps,
     fixture_wants,
     judge,
+    judge_drain,
     judge_lifecycle,
     judge_notified,
     judge_requests,
@@ -438,3 +439,74 @@ async def pool_lifecycle_negative(ctx: Context) -> None:
     if re.search(required, got) is None:
         raise ScenarioFailure(f"the early-ready lifecycle did not fail as predicted: {got}")
     ctx.record("pool-lifecycle-negative", predicted=required, got=got)
+
+
+async def run_pool_drain(ctx: Context, m: Machine, mode: str) -> None:
+    pool = ctx.abi.pool
+    if pool is None:
+        raise ScenarioFailure("the ABI names no pool")
+    async with ctx.step("fixture"), asyncio.timeout(400):
+        end = await m.console.wait(FIXTURE_END)
+        if "|done" not in end.text:
+            raise m.console.fail(f"the fixture stopped: {end.text}")
+    await booted(ctx, m)
+    small = pool.classes[0].count
+    large = pool.slots - small
+    call = f"chryso_pool:drain(drain, {{{small}, {large}}}, {pool.child_base}, {mode})."
+    async with ctx.step("drain"), asyncio.timeout(readiness_deadline(pool) + 420):
+        result = await probes.run(m, call, "POOL.DRAIN")
+        records = slot_records(result)
+        problems = judge_drain(records, mode)
+        if problems:
+            raise m.console.fail(f"the drain broke a rule: {problems}")
+    assign = next(dict(r.fields) for r in records if r.kind == "assign")
+    child = pool.child_base + int(assign["slot"])
+    if not m.console.findall(rf"ROOT\|ctl-stop\|child={child}(?:\||\r|$)"):
+        raise m.console.fail(f"no ctl-stop for child {child}: Root never stopped the drained slot")
+    drain = next(dict(r.fields) for r in records if r.kind == "drain")
+    ctx.record(f"drain-{mode}", slot=assign["slot"], **drain)
+
+
+@registry.scenario("pool-drain-smoke", group=GROUP, timeout=1500)
+async def pool_drain(ctx: Context) -> None:
+    """A released slot drains: the spin in flight answers ok, then Root stops
+    the slot and it returns to unassigned with no owner."""
+    pool = ctx.abi.pool
+    if pool is None:
+        raise ScenarioFailure("the ABI names no pool")
+    failures = [*default_failures(ctx.abi), slot_events(pool, ("ctl-start", "ctl-stop"))]
+    async with ctx.boot("pool-image", failures=failures) as m:
+        await run_pool_drain(ctx, m, "normal")
+
+
+@registry.scenario("pool-drain-timeout-smoke", group=GROUP, timeout=1500)
+async def pool_drain_timeout(ctx: Context) -> None:
+    """A drain past its deadline fences the slot: the spin answers unknown,
+    never ok, and the slot is stopped and returns to unassigned."""
+    pool = ctx.abi.pool
+    if pool is None:
+        raise ScenarioFailure("the ABI names no pool")
+    failures = [*default_failures(ctx.abi), slot_events(pool, ("ctl-start", "ctl-stop"))]
+    async with ctx.boot("pool-image", failures=failures) as m:
+        await run_pool_drain(ctx, m, "timeout")
+
+
+@registry.scenario("pool-drain-negative", group="isolated", timeout=1500)
+async def pool_drain_negative(ctx: Context) -> None:
+    """A gate that opens on the fence alone (disk-nc-drain-fence-only) stops
+    the slot while its spin still runs, so the spin is never answered."""
+    pool = ctx.abi.pool
+    if pool is None:
+        raise ScenarioFailure("the ABI names no pool")
+    required = r"work: answer is no_answer, expected ok"
+    got = "passed"
+    failures = [*default_failures(ctx.abi), slot_events(pool, ("ctl-start", "ctl-stop"))]
+    disk = ctx.settings.disks["nc-drain-fence-only"]
+    async with ctx.boot("pool-image", disk=disk, failures=failures) as m:
+        try:
+            await run_pool_drain(ctx, m, "normal")
+        except ScenarioFailure as failure:
+            got = str(failure).split("\n", 1)[0]
+    if re.search(required, got) is None:
+        raise ScenarioFailure(f"the fence-only gate did not fail as predicted: {got}")
+    ctx.record("pool-drain-negative", predicted=required, got=got)

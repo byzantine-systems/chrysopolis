@@ -1087,6 +1087,20 @@
           });
         };
 
+        # Negative control for pool-drain-smoke: the drain gate opens on the
+        # fence alone (the worker took the DRAIN), not waiting for drained
+        # or an empty ledger, so the slot stops while its work still runs.
+        disk-nc-drain-fence-only = mkDisk {
+          name = "chrysopolis-fat-nc-drain-fence-only.img";
+          core = config.packages.core-modules.overrideAttrs (old: {
+            postPatch = (old.postPatch or "") + ''
+              substituteInPlace src/chryso_drain.erl --replace-fail \
+                '[F || F <- [fence, drained, ledger], maps:get(F, D) =/= known]' \
+                '[F || F <- [fence], maps:get(F, D) =/= known]'
+            '';
+          });
+        };
+
         # Bring-up image (console + clock + heap, no ERTS).
         default = withImageTests (mkSel4Image {
           imgName = "sel4-beam-image";

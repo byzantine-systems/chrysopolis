@@ -33,14 +33,21 @@ own page at that moment, send an echo through `chryso_dispatch`, release
 the slot, and replay the fleet's decision log. The probe never sends a
 START itself: Root's `ctl-start` line for the slot is the lifecycle's.
 
-Apart from `lifecycle/4`, the orchestrator's modules are loaded, never
+`drain/4` drives a release's drain the same way: assign, wait for ready,
+send a spin that is still running when the slot is released, then watch
+the slot drain, stop and return to unassigned. `normal` mode gives the
+drain a generous deadline, so the spin must answer `ok` before the slot
+stops; `timeout` mode gives it 2 s against a spin far longer, so the slot
+must be fenced and the spin answer `unknown`.
+
+Apart from `lifecycle/4` and `drain/4`, the orchestrator's modules are loaded, never
 started, so the probes take neither `/dev/chrysoctl` nor a controller with
 them.
 """.
 
 -include("orchestrator_abi.hrl").
 
--export([slots/4, requests/4, notified/6, lifecycle/4]).
+-export([slots/4, requests/4, notified/6, lifecycle/4, drain/4]).
 
 -define(POOL, "/dev/chrysopool").
 %% The echo's payload, checked byte for byte in the completion.
@@ -470,6 +477,7 @@ lifecycle_script(Ref, Slots) ->
             _ -> none
         end,
     {Phases, Waited, Page} = await_ready(K, Slots, [], 0),
+    ok = await_routed(K, 0),
     Echo = chryso_dispatch:submit(
         0, #{workload => ?CHRYSO_NATIVE_WORKLOAD_ECHO, payload => ?ECHO}, 20000
     ),
@@ -544,6 +552,8 @@ slot_or(none) -> none;
 slot_or(K) -> K.
 
 answer({ok, _}) -> ok;
+%% The caller's own wait ran out: nothing ever answered the request.
+answer({error, timeout}) -> no_answer;
 answer({failed, Status, _}) -> Status;
 answer({Tag, _}) when is_atom(Tag) -> Tag;
 answer(Tag) when is_atom(Tag) -> Tag.
@@ -554,3 +564,124 @@ payload(_) -> none.
 
 replay_result(match) -> match;
 replay_result(_) -> differ.
+
+-doc """
+Print `POOL.<TAG>` with one record per step of the drain script on a pool
+of `Small` small and `Large` large slots whose slot 0 is Root child
+`ChildBase`, in `Mode` `normal` (a 512-chunk spin, a 60 s drain deadline)
+or `timeout` (an 8192-chunk spin, a 2 s deadline).
+""".
+-spec drain(atom(), {non_neg_integer(), non_neg_integer()}, non_neg_integer(), normal | timeout) ->
+    ok.
+drain(Tag, {Small, Large}, ChildBase, Mode) ->
+    Name = string:uppercase(atom_to_list(Tag)),
+    {Chunks, DeadlineMs} =
+        case Mode of
+            normal -> {512, 60000};
+            timeout -> {8192, 2000}
+        end,
+    ok = chryso_orch:ensure([
+        {pool, on},
+        {pool_layout, {Small, Large, ChildBase}},
+        {start_deadline_ms, 60000},
+        {pool_resync_ms, 200},
+        {pool_drain_deadline_ms, DeadlineMs}
+    ]),
+    Records = drain_script(7171, Small + Large, Chunks),
+    chryso_test:emit_run("POOL." ++ Name, Records, 0).
+
+drain_script(Ref, Slots, Chunks) ->
+    Assigned = chryso_slots:assign(Ref, 0),
+    K =
+        case Assigned of
+            {assigned, Slot} -> Slot;
+            _ -> none
+        end,
+    {ReadyPhases, _Waited, _Page} = await_ready(K, Slots, [], 0),
+    ok = await_routed(K, 0),
+    Self = self(),
+    Spin = #{workload => ?CHRYSO_NATIVE_WORKLOAD_SPIN, payload => <<Chunks:32/little>>},
+    _ = spawn(fun() -> Self ! {spin, chryso_dispatch:submit(0, Spin, 180000)} end),
+    InFlight = await_pending(K, 0),
+    Released = chryso_slots:release(Ref),
+    {Phases, _} = await_phase(K, unassigned, [], 0),
+    Answer =
+        receive
+            {spin, A} -> A
+        after 180000 -> timeout
+        end,
+    Owner =
+        case chryso_slots:fleet() of
+            #{K := #{owner := O}} -> O;
+            _ -> unknown
+        end,
+    [
+        {assign, [{result, element(1, Assigned)}, {slot, slot_or(K)}]},
+        {ready, [{phase, lists:last([none | ReadyPhases])}]},
+        {release, [{result, element(1, Released)}, {in_flight, InFlight}]},
+        {drain, [
+            {phases, lists:flatten(lists:join(">", [atom_to_list(P) || P <- Phases]))},
+            {final, lists:last([none | Phases])},
+            {owner, Owner}
+        ]},
+        {work, [{answer, answer(Answer)}]},
+        {replay, [{result, replay_result(chryso_slots:fleet_replay())}]}
+    ].
+
+%% Waits until slot K has one request in flight (published or taken by the
+%% worker), so the spin runs when the slot is released, never still queued.
+await_pending(none, _N) ->
+    false;
+await_pending(_K, N) when N >= 200 ->
+    false;
+await_pending(K, N) ->
+    case maps:get(K, maps:get(in_flight, chryso_dispatch:stats()), 0) of
+        1 ->
+            true;
+        _ ->
+            timer:sleep(50),
+            await_pending(K, N + 1)
+    end.
+
+%% Polls the fleet until slot K reaches Want, recording each phase passed.
+await_phase(none, _Want, Seen, N) ->
+    {lists:reverse(Seen), N};
+await_phase(_K, _Want, Seen, N) when N >= 900 ->
+    {lists:reverse(Seen), N};
+await_phase(K, Want, Seen, N) ->
+    Phase = slot_phase(K),
+    Seen1 =
+        case Seen of
+            [Phase | _] -> Seen;
+            _ -> [Phase | Seen]
+        end,
+    case Phase of
+        Want ->
+            {lists:reverse(Seen1), N};
+        _ ->
+            timer:sleep(200),
+            await_phase(K, Want, Seen1, N + 1)
+    end.
+
+%% Waits until the dispatcher has taken a routes input naming slot K: it
+%% reads routes on its own tick, so a submit sent before would be refused
+%% for want of a route. Gives up after 10 s (the submit then shows why).
+await_routed(none, _N) ->
+    ok;
+await_routed(_K, N) when N >= 200 ->
+    ok;
+await_routed(K, N) ->
+    Routed = lists:any(
+        fun
+            ({{routes, Routes}, _}) -> lists:any(fun(#{slot := S}) -> S =:= K end, Routes);
+            (_) -> false
+        end,
+        chryso_dispatch:decisions()
+    ),
+    case Routed of
+        true ->
+            ok;
+        false ->
+            timer:sleep(50),
+            await_routed(K, N + 1)
+    end.

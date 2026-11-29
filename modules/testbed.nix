@@ -49,6 +49,7 @@
             nc-gone = "${config.packages.disk-nc-gone}";
             nc-twice = "${config.packages.disk-nc-twice}";
             nc-early-ready = "${config.packages.disk-nc-early-ready}";
+            nc-drain-fence-only = "${config.packages.disk-nc-drain-fence-only}";
           };
           abi = "${../interfaces/generated/system-abi.json}";
           qemu = "${pkgs.qemu}/bin/qemu-system-aarch64";
