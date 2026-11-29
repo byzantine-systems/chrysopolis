@@ -25,6 +25,10 @@ Every law is checked after every step:
 | one command out per slot | a second publish before the first is answered | prop_dispatch_laws (one_out) |
 | never published after its deadline | the deadline check before publishing dropped | prop_dispatch_laws (deadline) |
 | replay | an effect computed from state outside the input (a counter in the process dictionary) | prop_dispatch_laws (replay) |
+| G1 gate | the ledger fact left out of the gate | prop_dispatch_laws (g4) |
+| G1 gate | drained reported on the fence alone | prop_dispatch_laws (g1) |
+| G3 fence | work published after the DRAIN | prop_dispatch_laws (g3) |
+| G3 admission | a draining slot still chosen for new work | prop_dispatch_laws (g3b) |
 
 `prop_every_answer_is_reached` guards against vacuity: each answer kind and
 each effect kind occurs across the generated histories.
@@ -57,7 +61,10 @@ action() ->
         {1, {move, range(0, 3)}},
         {2, {deadline, range(0, 7)}},
         {2, {cancel, range(0, 7)}},
-        {2, {tick, oneof([0, 3, 40, 2000])}}
+        {2, {tick, oneof([0, 3, 40, 2000])}},
+        {2, {drain, range(0, 3)}},
+        {2, drain_queued},
+        {1, {abandon, range(0, 3)}}
     ]).
 
 plan() ->
@@ -79,13 +86,24 @@ world(Config) ->
         out => [],
         armed => [],
         replied => #{},
+        drained_pub => #{},
         inputs => [],
         effects => [],
         seen => #{}
     }.
 
 device(G) ->
-    #{g => G, head => 0, entries => [], taken => 0, comps => [], cack => 0, done => #{}}.
+    #{
+        g => G,
+        head => 0,
+        entries => [],
+        taken => 0,
+        comps => [],
+        cack => 0,
+        done => #{},
+        draining => false,
+        owed => none
+    }.
 
 routes(#{routed := Routed, gens := Gens}) ->
     [#{slot => K, class => maps:get(K, ?CLASSES), generation => maps:get(K, Gens)} || K <- Routed].
@@ -113,6 +131,7 @@ input({read, K, Var}, #{devices := Ds, gens := Gens} = W) ->
     Window =
         case Var of
             0 -> torn;
+            9 -> corrupt_first(window(D));
             _ -> window(D)
         end,
     {
@@ -146,6 +165,24 @@ input({cancel, Pick}, #{next_id := Next} = W) ->
         1 -> none;
         _ -> {{cancel, Pick rem (Next - 1) + 1}, W}
     end;
+input(drain_queued, #{model := M} = W) ->
+    %% Aimed: drain a slot that holds a queued request now, the case the
+    %% fence's work rule is about.
+    #{slots := Slots} = chryso_dispatch_core:view(M),
+    case
+        lists:sort([
+            {K, G}
+         || K := #{ledger := #{requests := Rs, generation := G}} <- Slots,
+            lists:member(queued, maps:values(Rs))
+        ])
+    of
+        [] -> none;
+        [{K, G} | _] -> {{drain, K, G}, W}
+    end;
+input({drain, K}, #{gens := Gens} = W) ->
+    {{drain, K, maps:get(K, Gens)}, W};
+input({abandon, K}, #{gens := Gens} = W) ->
+    {{abandon, K, maps:get(K, Gens)}, W};
 input({tick, D}, #{now := Now} = W) ->
     {{tick, Now + D}, W#{now := Now + D}}.
 
@@ -199,6 +236,10 @@ work(K, N, Var, #{devices := Ds} = W) ->
     #{K := D} = Ds,
     W#{devices := Ds#{K := take(N, Var, D)}}.
 
+take(N, Var, #{owed := Id, comps := Cs, cack := CA} = D) when
+    Id =/= none, length(Cs) - CA < ?CAPACITY
+->
+    take(N, Var, D#{owed := none, comps := Cs ++ [{Id, drained, ok, <<>>}]});
 take(0, _Var, D) ->
     D;
 take(N, Var, #{entries := Es, taken := T, comps := Cs, cack := CA, done := Done} = D) ->
@@ -207,6 +248,17 @@ take(N, Var, #{entries := Es, taken := T, comps := Cs, cack := CA, done := Done}
             D;
         _ when length(Cs) - CA >= ?CAPACITY ->
             D;
+        {Seq, work, Id} when map_get(draining, D) ->
+            %% After a DRAIN, work is answered draining (exec.c).
+            C = {Id, work, draining, <<>>},
+            take(N - 1, Var, D#{taken := Seq, comps := Cs ++ [C], done := Done#{Id => true}});
+        {Seq, drain, _Id} when map_get(draining, D) ->
+            take(N - 1, Var, D#{taken := Seq});
+        {Seq, drain, Id} ->
+            %% The drained completion is owed, published on the worker's next
+            %% turn, as exec.c publishes it after its owed answers: the fence
+            %% (the take) and drained arrive apart.
+            D#{taken := Seq, draining := true, owed := Id};
         {Seq, work, Id} ->
             case Done of
                 #{Id := _} ->
@@ -230,6 +282,13 @@ take(N, Var, #{entries := Es, taken := T, comps := Cs, cack := CA, done := Done}
                     take(N - 1, Var, D#{taken := Seq, comps := Cs ++ [C], done := Done#{Id => true}})
             end
     end.
+
+%% One completion entry read as corrupt: the dispatcher skips it, so its
+%% request stays waiting.
+corrupt_first(#{entries := [{Seq, #{kind := work}} | Rest]} = W) ->
+    W#{entries := [{Seq, {corrupt, checksum}} | Rest]};
+corrupt_first(W) ->
+    W.
 
 window(#{g := G, comps := Cs, cack := CA}) ->
     Entries = [
@@ -260,14 +319,21 @@ step(Input, #{model := M, out := Out, armed := Armed, inputs := Ins, effects := 
     Before = chryso_dispatch_core:view(M),
     {Effects, M1} = chryso_dispatch_core:step(Input, M),
     After = chryso_dispatch_core:view(M1),
-    New = [E || E <- Effects, element(1, E) =/= reply, element(1, E) =/= deadline],
+    New = [
+        E
+     || E <- Effects, element(1, E) =/= reply, element(1, E) =/= deadline, element(1, E) =/= drained
+    ],
     W1 = W#{
         model := M1,
         out := Out ++ New,
         armed := Armed ++ [{Id, At} || {deadline, Id, At} <- Effects],
         inputs := Ins ++ [Input],
         effects := Efs ++ [Effects],
-        replied := maps:merge(maps:get(replied, W), #{Id => true || {reply, Id, _} <- Effects})
+        replied := maps:merge(maps:get(replied, W), #{Id => true || {reply, Id, _} <- Effects}),
+        drained_pub := maps:merge(
+            maps:get(drained_pub, W),
+            #{{K, G} => true || {publish, K, G, #{kind := drain}} <- Effects}
+        )
     },
     case check(Input, Effects, Before, After, W, W1) of
         ok -> tally(Effects, W1);
@@ -287,11 +353,15 @@ check(Input, Effects, Before, After, W0, W1) ->
     Checks = [
         {d1, fun() -> d1(After) end},
         {d2, fun() -> d2(Input, Effects, Before, After, W0) end},
-        {d3, fun() -> d3(Effects, Before, After) end},
+        {d3, fun() -> d3(Input, Effects, Before, After) end},
         {once, fun() -> once(Effects, W0) end},
         {waiting, fun() -> waiting(After) end},
         {one_out, fun() -> one_out(W1) end},
-        {deadline, fun() -> deadline(Effects, Before, After, W0) end}
+        {deadline, fun() -> deadline(Effects, Before, After, W0) end},
+        {g1, fun() -> g1(Effects, W1) end},
+        {g3, fun() -> g3(Effects, W0) end},
+        {g3b, fun() -> g3b(Input, Before, After) end},
+        {g4, fun() -> g4(Effects, After) end}
     ],
     case [Law || {Law, F} <- Checks, not F()] of
         [] -> ok;
@@ -336,7 +406,7 @@ d2(Input, Effects, Before, After, #{gens := Gens, routed := Routed}) ->
 
 %% A reply to a request that was waiting names the terminal state its
 %% ledger holds after the step.
-d3(Effects, Before, #{slots := Slots}) ->
+d3(Input, Effects, Before, #{slots := Slots}) ->
     Waiting = maps:get(waiting, Before),
     lists:all(
         fun
@@ -348,9 +418,11 @@ d3(Effects, Before, #{slots := Slots}) ->
                         %% A move in this step settles the slot's queued work
                         %% under the cause `moved`.
                         Cause =
-                            case G1 > G0 of
-                                true -> moved;
-                                false -> Cause0
+                            case {G1 > G0, Input} of
+                                {true, _} -> moved;
+                                {false, {drain, K, _}} -> draining;
+                                {false, {abandon, K, _}} -> draining;
+                                _ -> Cause0
                             end,
                         case Rs of
                             #{Id := State} -> expected(State, Cause) =:= {answer, Answer};
@@ -369,11 +441,12 @@ d3(Effects, Before, #{slots := Slots}) ->
 
 expected({completed, ok, R}, _) -> {answer, {ok, R}};
 expected({completed, S, R}, _) -> {answer, {failed, S, R}};
-expected(expired, Cause) when Cause =/= moved -> {answer, expired};
+expected(expired, Cause) when Cause =/= moved, Cause =/= draining -> {answer, expired};
 expected(cancelled, deadline) -> {answer, expired};
 expected(cancelled, _) -> {answer, cancelled};
 expected(unknown, _) -> {answer, unknown};
 expected(expired, moved) -> {answer, {retry, moved}};
+expected(expired, draining) -> {answer, {retry, draining}};
 expected(_, _) -> not_terminal.
 
 once(Effects, #{replied := Replied}) ->
@@ -420,6 +493,69 @@ deadline(Effects, Before, After, #{now := Now}) ->
         Effects
     ).
 
+%% G1: the fleet is told a slot drained only when its worker took the DRAIN
+%% and published the drained completion naming it, at that generation.
+g1(Effects, #{devices := Ds}) ->
+    lists:all(
+        fun
+            ({drained, K, G}) ->
+                case Ds of
+                    #{K := #{g := G, entries := Es, taken := T, comps := Cs}} ->
+                        Drains = [{Seq, Id} || {Seq, drain, Id} <- Es],
+                        lists:any(
+                            fun({Seq, Id}) ->
+                                Seq =< T andalso
+                                    lists:keymember(Id, 1, [{I, x} || {I, drained, _, _} <- Cs])
+                            end,
+                            Drains
+                        );
+                    #{} ->
+                        false
+                end;
+            (_) ->
+                true
+        end,
+        Effects
+    ).
+
+%% G3: no work is published to a slot and generation after its DRAIN.
+g3(Effects, #{drained_pub := Pub}) ->
+    lists:all(
+        fun
+            ({publish, K, G, #{kind := work}}) -> not maps:is_key({K, G}, Pub);
+            (_) -> true
+        end,
+        Effects
+    ).
+
+%% G3b: admission closes with the drain: a submit is never placed on a slot
+%% that was draining before the step.
+g3b({submit, Id, _, _, _, _}, #{slots := Before}, #{waiting := Waiting}) ->
+    case Waiting of
+        #{Id := #{slot := K}} ->
+            case Before of
+                #{K := #{drain := none}} -> true;
+                #{K := #{drain := _}} -> false;
+                #{} -> true
+            end;
+        #{} ->
+            true
+    end;
+g3b(_Input, _Before, _After) ->
+    true.
+
+%% G4: when the fleet is told, no request of that slot and generation waits.
+g4(Effects, #{waiting := Waiting}) ->
+    lists:all(
+        fun
+            ({drained, K, G}) ->
+                [x || _ := #{slot := S, generation := Gen} <- Waiting, S =:= K, Gen =:= G] =:= [];
+            (_) ->
+                true
+        end,
+        Effects
+    ).
+
 %% --- properties -------------------------------------------------------------------
 
 prop_dispatch_laws() ->
@@ -452,6 +588,9 @@ prop_dispatch_laws() ->
     {reply, rejected, noslot},
     {reply, rejected, expired},
     {reply, retry, moved},
+    {reply, retry, draining},
+    {publish, drain},
+    drained,
     {publish, work},
     {publish, cancel},
     hint,

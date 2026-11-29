@@ -40,8 +40,14 @@ from the C journal, so the two implementations agree result for result.
 %% JournalEntry.payload, as the ABI lays it out.
 -define(PAYLOAD, 192).
 
--doc "What a producer publishes: an id, a kind tag and its payload.".
--type item() :: #{id := non_neg_integer(), control := boolean(), payload := binary()}.
+-doc """
+What a producer publishes: an id, a kind tag and its payload. Any other key
+is the producer's own: the journal stores the item whole and hands it back
+untouched, reading only these three.
+""".
+-type item() :: #{
+    id := non_neg_integer(), control := boolean(), payload := binary(), atom() => term()
+}.
 
 -doc "A generation's journal: its published items by sequence and its head.".
 -opaque journal() :: #{

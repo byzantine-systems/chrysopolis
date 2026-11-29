@@ -220,6 +220,12 @@ init(#{max_pending := Max, drain_ms := Drain, routes_ms := RoutesMs, routes := S
 handle_call({submit, Class, Request, Deadline}, From, #{next_id := Id, callers := C} = D) ->
     D1 = D#{next_id := Id + 1, callers := C#{Id => From}},
     {noreply, feed({submit, Id, Class, Request, Deadline, clock()}, D1)};
+handle_call({Kind, K, G}, _From, D) when
+    (Kind =:= drain orelse Kind =:= abandon), is_integer(K), K >= 0, is_integer(G), G > 0
+->
+    %% From the slot lifecycle: drain slot K at G, or, past the drain's
+    %% deadline, abandon what it holds there.
+    {reply, ok, feed({Kind, K, G}, D)};
 handle_call(stats, _From, #{counters := Counters, core := Core} = D) ->
     #{tallies := T} = chryso_dispatch_core:view(Core),
     Stats = #{
@@ -228,7 +234,8 @@ handle_call(stats, _From, #{counters := Counters, core := Core} = D) ->
         pending_refused => atomics:get(Counters, ?REFUSED),
         down => atomics:get(Counters, ?DOWN),
         core => T,
-        per_slot => chryso_dispatch_core:pending(Core)
+        per_slot => chryso_dispatch_core:pending(Core),
+        in_flight => chryso_dispatch_core:in_flight(Core)
     },
     {reply, Stats, D};
 handle_call(decisions, _From, #{log := Log} = D) ->
@@ -295,7 +302,11 @@ answered({published, K, G, Id}, Response, D) ->
 answered({probed, K, G}, Response, D) ->
     feed({probed, K, G, port_answer(Response)}, D);
 answered({acked, K, G}, Response, D) ->
-    feed({acked, K, G, port_answer(Response)}, D).
+    feed({acked, K, G, port_answer(Response)}, D);
+answered({drained, _K, _G}, _Response, D) ->
+    %% The fleet admitted or refused the notice; a lost one leaves the slot
+    %% draining until its deadline fences it, which is the failure path.
+    D.
 
 %% A port that died answers every command as lost.
 port_answer({reply, Answer}) -> Answer;
@@ -330,6 +341,9 @@ perform({hint, K, G}, D) ->
     send(chryso_pool_port:hint_request(K, G), {probed, K, G}, D);
 perform({ack, K, G, Seq}, D) ->
     send(chryso_pool_port:ack_request(K, G, Seq), {acked, K, G}, D);
+perform({drained, K, G}, D) ->
+    %% The drain's gate opened: tell the slot lifecycle, without waiting.
+    send({chryso_pool_fleet, {intent, {drain_complete, K, G}}}, {drained, K, G}, D);
 perform({deadline, Id, At}, #{timers := T} = D) ->
     Epoch = persistent_term:get({?MODULE, epoch}),
     Ref = erlang:start_timer(At + Epoch, self(), {deadline, Id}, [{abs, true}]),
