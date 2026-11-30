@@ -28,6 +28,23 @@ tick's busy hints (HINT notifies a worker showing queued jobs) finish it.
 pool-busy-negative runs the same with the tick off and must fail because
 the spin never completed.
 
+pool-fault-matrix-smoke boots pool-crash-image, whose worker traps on
+workload 0xC0 when run and 0xC1 when offered, and faults one slot three
+times (`chryso_pool:fault_matrix/4`): after an echo's completion is
+published (the echo answers ok, the crash unknown), at offer with an echo
+behind it (both `retry`), and a third time, when Root's window quarantines
+the slot. A START is refused, a reclaim returns the slot, the workload is
+refused as poisoned until pardoned. pool-fault-matrix-negative boots the
+same image with disk-nc-settle-skip, whose lifecycle commits a newer
+generation without waiting for the dispatcher's settle, and must fail
+because the published echo is answered unknown.
+
+pool-reset-smoke halts the BEAM with a workload ready, an echo completed and
+unread and a spin running, and holds the restarted BEAM to adopting the
+slot from its identity, stopping the old incarnation and serving at a newer
+generation. pool-reset-negative uses disk-nc-reset-no-adopt, whose fleet
+adopts nothing, and must fail because the slot has no owner.
+
 pool-notification-smoke boots pool-quiet-image, whose publish loses its
 notification, and drives slot 3 through a bare `chryso_pool_port` with its
 scan tick on (`chryso_pool:notified/6`): every echo published must come back,
@@ -54,11 +71,13 @@ from chryso_testbed.pool import (
     fixture_wants,
     judge,
     judge_drain,
+    judge_fault_matrix,
     judge_lifecycle,
     judge_notified,
     judge_requests,
+    judge_reset,
 )
-from chryso_testbed.scenario import Context, default_failures, registry
+from chryso_testbed.scenario import BEAM_FAULTS_EXPECTED, Context, default_failures, registry
 from chryso_testbed.scenarios.orch import booted
 
 GROUP = "restart"
@@ -510,3 +529,155 @@ async def pool_drain_negative(ctx: Context) -> None:
     if re.search(required, got) is None:
         raise ScenarioFailure(f"the fence-only gate did not fail as predicted: {got}")
     ctx.record("pool-drain-negative", predicted=required, got=got)
+
+
+#: The workload the fault matrix and the reset smoke place.
+MATRIX_REF = 4242
+RESET_REF = 5151
+#: Root's words a faulted, quarantined and reclaimed slot may log.
+MATRIX_WORDS = ("ctl-start", "ctl-stop", "ctl-reclaim", "fault", "hold", "quarantine")
+
+
+async def run_pool_matrix(ctx: Context, m: Machine) -> None:
+    pool = ctx.abi.pool
+    if pool is None:
+        raise ScenarioFailure("the ABI names no pool")
+    async with ctx.step("fixture"), asyncio.timeout(400):
+        end = await m.console.wait(FIXTURE_END)
+        if "|done" not in end.text:
+            raise m.console.fail(f"the fixture stopped: {end.text}")
+    await booted(ctx, m)
+    small = pool.classes[0].count
+    large = pool.slots - small
+    call = (
+        f"chryso_pool:fault_matrix(matrix, {{{small}, {large}}}, {pool.child_base}, {MATRIX_REF})."
+    )
+    async with ctx.step("matrix"), asyncio.timeout(readiness_deadline(pool) * 5 + 600):
+        result = await probes.run(m, call, "POOL.MATRIX")
+        records = slot_records(result)
+        problems = judge_fault_matrix(records)
+        if problems:
+            raise m.console.fail(f"the fault matrix broke a rule: {problems}")
+    assign = next(dict(r.fields) for r in records if r.kind == "assign")
+    child = pool.child_base + int(assign["slot"])
+    for word in ("quarantine", "ctl-reclaim"):
+        if not m.console.findall(rf"ROOT\|{word}\|child={child}(?:\||\r|$)"):
+            raise m.console.fail(f"no ROOT|{word} for child {child}")
+    faults = len(m.console.findall(rf"ROOT\|fault\|child={child}(?:\||\r|$)"))
+    ctx.record("fault-matrix", slot=assign["slot"], faults=faults)
+
+
+@registry.scenario("pool-fault-matrix-smoke", group=GROUP, timeout=2400)
+async def pool_fault_matrix(ctx: Context) -> None:
+    """Faults before acceptance, after acceptance and after completion
+    publication each answer as specified with no replay; the third fault
+    quarantines the slot until a fenced reclaim; a poisoned workload is
+    refused until pardoned."""
+    pool = ctx.abi.pool
+    if pool is None:
+        raise ScenarioFailure("the ABI names no pool")
+    failures = [*default_failures(ctx.abi), slot_events(pool, MATRIX_WORDS)]
+    async with ctx.boot("pool-crash-image", failures=failures) as m:
+        await run_pool_matrix(ctx, m)
+
+
+@registry.scenario("pool-fault-matrix-negative", group="isolated", timeout=2400)
+async def pool_fault_matrix_negative(ctx: Context) -> None:
+    """A lifecycle that commits a newer generation without waiting for the
+    dispatcher's settle (disk-nc-settle-skip) answers the published echo
+    unknown: the dispatcher learns of the fault only from the move."""
+    pool = ctx.abi.pool
+    if pool is None:
+        raise ScenarioFailure("the ABI names no pool")
+    required = r"after_completion: echo is unknown, expected ok"
+    got = "passed"
+    failures = [*default_failures(ctx.abi), slot_events(pool, MATRIX_WORDS)]
+    disk = ctx.settings.disks["nc-settle-skip"]
+    async with ctx.boot("pool-crash-image", disk=disk, failures=failures) as m:
+        try:
+            await run_pool_matrix(ctx, m)
+        except ScenarioFailure as failure:
+            got = str(failure).split("\n", 1)[0]
+    if re.search(required, got) is None:
+        raise ScenarioFailure(f"the settle-skipping lifecycle did not fail as predicted: {got}")
+    ctx.record("pool-fault-matrix-negative", predicted=required, got=got)
+
+
+async def run_pool_reset(ctx: Context, m: Machine) -> None:
+    pool = ctx.abi.pool
+    if pool is None:
+        raise ScenarioFailure("the ABI names no pool")
+    async with ctx.step("fixture"), asyncio.timeout(400):
+        end = await m.console.wait(FIXTURE_END)
+        if "|done" not in end.text:
+            raise m.console.fail(f"the fixture stopped: {end.text}")
+    await booted(ctx, m)
+    small = pool.classes[0].count
+    large = pool.slots - small
+    shape = f"{{{small}, {large}}}, {pool.child_base}"
+    async with ctx.step("before"), asyncio.timeout(readiness_deadline(pool) + 300):
+        first = await probes.run(
+            m, f"chryso_pool:before_reset(prior, {shape}, {RESET_REF}).", "POOL.PRIOR"
+        )
+        before = slot_records(first)
+    assign = next((dict(r.fields) for r in before if r.kind == "assign"), {})
+    slot, old = assign.get("slot", "0"), assign.get("generation", "0")
+    child = pool.child_base + int(slot)
+    async with ctx.step("halt"), asyncio.timeout(600):
+        mark = m.console.mark()
+        await m.console.send("chryso_beam:halt_vm(0).")
+        await m.console.wait(rf"ROOT\|restart\|child={ctx.abi.beam}\|", since=mark)
+        banner = await m.console.wait("Eshell", since=mark)
+        await probes.load_test_modules(m, ctx.settings.test_modules, banner)
+    async with ctx.step("after"), asyncio.timeout(readiness_deadline(pool) + 300):
+        second = await probes.run(
+            m,
+            f"chryso_pool:after_reset(later, {shape}, {{{RESET_REF}, {slot}, {old}}}).",
+            "POOL.LATER",
+        )
+        after = slot_records(second)
+        problems = judge_reset(before, after)
+        if problems:
+            raise m.console.fail(f"the reset broke a rule: {problems}")
+    # The old incarnation is stopped before the new one starts (law R1).
+    stop = m.console.search(rf"ROOT\|ctl-stop\|child={child}(?:\||\r|$)", since=mark)
+    start = m.console.search(rf"ROOT\|ctl-start\|child={child}(?:\||\r|$)", since=mark)
+    if stop is None or start is None or stop.start > start.start:
+        raise m.console.fail(f"child {child}: the old incarnation was not stopped before the start")
+    adopt = next(dict(r.fields) for r in after if r.kind == "adopt")
+    ctx.record("reset", slot=slot, **adopt)
+
+
+@registry.scenario("pool-reset-smoke", group=GROUP, timeout=2400)
+async def pool_reset(ctx: Context) -> None:
+    """After a BEAM reset with workers still live, the slot is adopted from
+    its identity, its old incarnation stopped before anything is committed,
+    and a fresh echo is answered at the newer generation, never from the
+    old incarnation."""
+    pool = ctx.abi.pool
+    if pool is None:
+        raise ScenarioFailure("the ABI names no pool")
+    failures = [*BEAM_FAULTS_EXPECTED, slot_events(pool, ("ctl-start", "ctl-stop"))]
+    async with ctx.boot("pool-image", failures=failures) as m:
+        await run_pool_reset(ctx, m)
+
+
+@registry.scenario("pool-reset-negative", group="isolated", timeout=2400)
+async def pool_reset_negative(ctx: Context) -> None:
+    """A fleet that adopts nothing after a reset (disk-nc-reset-no-adopt)
+    stops the old incarnation and leaves the slot unowned."""
+    pool = ctx.abi.pool
+    if pool is None:
+        raise ScenarioFailure("the ABI names no pool")
+    required = r"adopt: owner is none, expected match"
+    got = "passed"
+    failures = [*BEAM_FAULTS_EXPECTED, slot_events(pool, ("ctl-start", "ctl-stop"))]
+    disk = ctx.settings.disks["nc-reset-no-adopt"]
+    async with ctx.boot("pool-image", disk=disk, failures=failures) as m:
+        try:
+            await run_pool_reset(ctx, m)
+        except ScenarioFailure as failure:
+            got = str(failure).split("\n", 1)[0]
+    if re.search(required, got) is None:
+        raise ScenarioFailure(f"the non-adopting fleet did not fail as predicted: {got}")
+    ctx.record("pool-reset-negative", predicted=required, got=got)

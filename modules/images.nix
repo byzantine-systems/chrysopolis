@@ -1101,6 +1101,34 @@
           });
         };
 
+        # Negative control for pool-fault-matrix-smoke: a faulted slot never
+        # asks the dispatcher to settle, so it commits a newer generation and
+        # the dispatcher learns of the fault only from the move, which answers
+        # a completion it had not read yet as unknown.
+        disk-nc-settle-skip = mkDisk {
+          name = "chrysopolis-fat-nc-settle-skip.img";
+          core = config.packages.core-modules.overrideAttrs (old: {
+            postPatch = (old.postPatch or "") + ''
+              substituteInPlace src/chryso_slot_life.erl --replace-fail \
+                'case Event =:= fault andalso (From =:= ready orelse From =:= draining) of' \
+                'case Event =:= never andalso (From =:= ready orelse From =:= draining) of'
+            '';
+          });
+        };
+
+        # Negative control for pool-reset-smoke: a restarted fleet adopts no
+        # slot, so the old incarnation is stopped and the workload forgotten.
+        disk-nc-reset-no-adopt = mkDisk {
+          name = "chrysopolis-fat-nc-reset-no-adopt.img";
+          core = config.packages.core-modules.overrideAttrs (old: {
+            postPatch = (old.postPatch or "") + ''
+              substituteInPlace src/chryso_slot_fleet.erl --replace-fail \
+                '    State =:= live orelse State =:= quarantined;' \
+                '    State =:= live andalso State =:= quarantined;'
+            '';
+          });
+        };
+
         # Bring-up image (console + clock + heap, no ERTS).
         default = withImageTests (mkSel4Image {
           imgName = "sel4-beam-image";
