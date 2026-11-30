@@ -203,6 +203,15 @@ static void follow_drain(void) {
   }
 }
 
+/* exec_pump's announcement: the position goes out on the status page
+ * before any effect of the entries it covers (exec_io.announce). */
+static void announce_ack(void *ctx, uint64_t request_ack) {
+  (void)ctx;
+  (void)request_ack;
+  sync_fields();
+  publish();
+}
+
 /* Serves the request journal for at most batches_per_wake batches, or until
  * there is nothing to run and nothing the credit lets the worker take. Each
  * batch: answer the round (liveness.c keeps a stalled worker silent), pump,
@@ -306,6 +315,7 @@ void init(void) {
       .scratch = &state.scratch,
       .completions = (chryso_journal_page *)worker_completion_start,
       .generation = state.fields.generation,
+      .announce = announce_ack,
   };
   exec_reset(&state.machine);
   if (exec_reconcile(state.io.requests, &state.scratch, state.io.completions,

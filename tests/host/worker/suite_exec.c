@@ -24,6 +24,13 @@
  * | spin runs one chunk too few                      | results |
  * | a running job cancelled                          | cancel |
  * | drained published while jobs are queued          | drain |
+ * | the ack announced only after the step (the order before P9) | acceptance |
+ * | a rejection answered before its ack moves         | acceptance |
+ *
+ * acceptance: every completion is published after an announcement whose ack
+ * covers the entry it answers, and a round that ran a chunk announced every
+ * entry it took first, so a worker stopped at any point leaves no effect of
+ * an entry past its page's ack.
  *
  * table: every move a request makes as the BEAM sees it (published, taken by
  * the worker's request_ack, answered) is a row of the generated
@@ -83,11 +90,12 @@ typedef enum : uint8_t {
   law_drain,
   law_settle,
   law_table,
+  law_acceptance,
 } law;
 
 static const char *const law_names[] = {
     "none",    "credit", "generation", "deadline", "counts", "once",
-    "results", "cancel", "drain",      "settle",   "table",
+    "results", "cancel", "drain",      "settle",   "table",  "acceptance",
 };
 
 /* What the BEAM asked for one work request, and what came back. */
@@ -125,6 +133,12 @@ typedef struct {
   /* Counter reading at which each completion sequence was published. */
   uint64_t published_at[2048];
   uint64_t seen_head;
+  /* The announcements of the current pump: the completion head when each
+   * was made and the ack it carried, and the last ack announced before. */
+  uint64_t announce_head[64];
+  uint64_t announce_ack[64];
+  size_t announces;
+  uint64_t announced_before;
   law broken;
 } world;
 
@@ -424,10 +438,62 @@ static void check_counts(void) {
   }
 }
 
+/* exec_io.announce: what the worker would put on its status page. */
+static void record_announce(void *ctx, uint64_t ack) {
+  (void)ctx;
+  if (w.announces < sizeof w.announce_ack / sizeof w.announce_ack[0]) {
+    w.announce_head[w.announces] = journal_head(&completions);
+    w.announce_ack[w.announces] = ack;
+    w.announces++;
+  }
+}
+
+/* The ack announced before completion seq was published. */
+static uint64_t announced_before(uint64_t seq) {
+  uint64_t ack = w.announced_before;
+  for (size_t k = 0; k < w.announces && w.announce_head[k] < seq; k++) {
+    ack = w.announce_ack[k];
+  }
+  return ack;
+}
+
+/* The request sequence a completion answers, from its id: a work request,
+ * or the entry a rejection or the drained answer names. 0 when the id is
+ * none the BEAM sent as work (a cancel's or drain's own id). */
+static uint64_t answered_seq(const chryso_journal_entry *e) {
+  const asked *r = nullptr;
+  for (size_t i = 0; i < w.count && r == nullptr; i++) {
+    if (w.requests[i].id == e->request_id) {
+      r = &w.requests[i];
+    }
+  }
+  return r != nullptr ? r->seq : 0;
+}
+
+static void check_acceptance(const exec_pump_report *report, uint64_t head) {
+  for (uint64_t s = w.seen_head + 1; s <= head; s++) {
+    const chryso_journal_entry *e = &completions.entries[(s - 1) % capacity];
+    if (answered_seq(e) > announced_before(s)) {
+      violate(law_acceptance);
+    }
+  }
+  /* The step runs last, so a round that ran a chunk announced it all. */
+  const uint64_t last =
+      w.announces != 0 ? w.announce_ack[w.announces - 1] : w.announced_before;
+  if (report->ran != 0 && last != io.request_ack) {
+    violate(law_acceptance);
+  }
+  w.announced_before = last;
+  w.announces = 0;
+}
+
 static exec_pump_result pump(uint32_t budget) {
   io.completion_ack = w.beam_ack;
   exec_pump_report report;
   const exec_pump_result r = exec_pump(&machine, &io, w.now, budget, &report);
+  if (r != exec_pump_failed) {
+    check_acceptance(&report, journal_head(&completions));
+  }
   pump_seen[r]++;
   w.ran_total += report.ran;
   if (r == exec_pump_failed) {
@@ -456,7 +522,8 @@ static void begin(const config *cfg) {
   io = (exec_io){.requests = &requests,
                  .scratch = &scratch,
                  .completions = &completions,
-                 .generation = cfg->generation};
+                 .generation = cfg->generation,
+                 .announce = record_announce};
 }
 
 /* The BEAM takes everything and the worker pumps until neither side has
@@ -846,6 +913,11 @@ static void test_rejected_entries(void) {
   CHECK_EQ_U64(machine.rejected, 1);
   CHECK_EQ_U64(machine.accepted, 1);
   CHECK_EQ_U64(io.request_ack, 2);
+  /* Acceptance: the rejection is the first completion, and the announcement
+   * made before it already covers the rejected entry. */
+  CHECK(w.announces >= 1);
+  CHECK_EQ_U64(w.announce_head[0], 0);
+  CHECK(w.announce_ack[0] >= 1);
   chryso_journal_entry got;
   CHECK_EQ_U64(journal_take(&completions, journal_completions, 4, 0,
                             &beam_scratch, &got),

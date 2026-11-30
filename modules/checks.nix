@@ -728,11 +728,12 @@
         # each flavour's marker is in its own worker and in no other build's.
         pool-nc-absent = pkgs.runCommand "chrysopolis-pool-nc-absent" { } ''
           nm=${chryso.llvm.libllvm}/bin/llvm-nm
-          markers='chryso_worker_skip_slot_check|chryso_worker_defect_stall_echo|chryso_worker_defect_idle_silent'
+          markers='chryso_worker_skip_slot_check|chryso_worker_defect_stall_echo|chryso_worker_defect_idle_silent|chryso_worker_defect_crash'
           for pair in \
             ${config.packages.beam-zig-pool-nc}:chryso_worker_skip_slot_check \
             ${config.packages.beam-zig-worker-stall_echo}:chryso_worker_defect_stall_echo \
-            ${config.packages.beam-zig-worker-idle_silent}:chryso_worker_defect_idle_silent; do
+            ${config.packages.beam-zig-worker-idle_silent}:chryso_worker_defect_idle_silent \
+            ${config.packages.beam-zig-worker-crash}:chryso_worker_defect_crash; do
             got=$($nm "''${pair%%:*}/bin/worker.elf" | grep -Eo " ($markers)$" | tr -d ' ' | sort | tr '\n' ' ')
             if [ "$got" != "''${pair##*:} " ]; then
               echo "pool-nc-absent: ''${pair%%:*} carries '$got', wanted ''${pair##*:}" >&2
@@ -860,6 +861,29 @@
           missing=$(comm -23 real.sym control.sym)
           if [ "$extra" != chryso_worker_skip_slot_check ] || [ -n "$missing" ]; then
             echo "pool-nc-equivalence: worker symbols differ by '$extra' added and '$missing' missing" >&2
+            exit 1
+          fi
+          touch $out
+        '';
+
+        # The fault matrix's image differs from pool-image only by its worker:
+        # the same SDF, capacity manifest and image record, and a worker.elf
+        # whose symbols differ by the injector's marker alone.
+        pool-crash-equivalence = pkgs.runCommand "chrysopolis-pool-crash-equivalence" { } ''
+          set -euo pipefail
+          real=${config.packages.pool-image}
+          injector=${config.packages.pool-crash-image}
+          for file in system.sdf capacity.json image.json; do
+            cmp -s "$real/$file" "$injector/$file" ||
+              { echo "pool-crash-equivalence: $file differs between pool-image and pool-crash-image" >&2; exit 1; }
+          done
+          nm=${chryso.llvm.libllvm}/bin/llvm-nm
+          $nm -j ${config.packages.beam-zig}/bin/worker.elf | sort > real.sym
+          $nm -j ${config.packages.beam-zig-worker-crash}/bin/worker.elf | sort > injector.sym
+          extra=$(comm -13 real.sym injector.sym)
+          missing=$(comm -23 real.sym injector.sym)
+          if [ "$extra" != chryso_worker_defect_crash ] || [ -n "$missing" ]; then
+            echo "pool-crash-equivalence: worker symbols differ by '$extra' added and '$missing' missing" >&2
             exit 1
           fi
           touch $out

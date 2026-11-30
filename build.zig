@@ -598,14 +598,15 @@ pub fn build(b: *std.Build) void {
     const live_flags = switch (opts.worker_defect) {
         .stall_echo => cflags.withDefine(b, first_party_flags, "-DWORKER_DEFECT_STALL_ECHO=1"),
         .idle_silent => cflags.withDefine(b, first_party_flags, "-DWORKER_DEFECT_IDLE_SILENT=1"),
-        .none, .slot => first_party_flags,
+        .none, .slot, .crash => first_party_flags,
     };
+    const exec_flags = if (opts.worker_defect == .crash) cflags.withDefine(b, first_party_flags, "-DWORKER_DEFECT_CRASH=1") else first_party_flags;
     worker_pd.root_module.addCSourceFile(.{ .file = b.path("src/pd/worker/native/identity_gate.c"), .flags = gate_flags });
     worker_pd.root_module.addCSourceFile(.{ .file = b.path("src/pd/worker/native/boot_machine.c"), .flags = first_party_flags });
     // The worker's half of a liveness round.
     worker_pd.root_module.addCSourceFile(.{ .file = b.path("src/pd/worker/native/liveness.c"), .flags = live_flags });
     // The execution machine the worker serves its request journal with.
-    worker_pd.root_module.addCSourceFile(.{ .file = b.path("src/pd/worker/native/exec.c"), .flags = first_party_flags });
+    worker_pd.root_module.addCSourceFile(.{ .file = b.path("src/pd/worker/native/exec.c"), .flags = exec_flags });
     // The one-writer journals, shared with beam_server and tests/host.
     worker_pd.root_module.addCSourceFile(.{ .file = b.path("src/lib/journal/journal.c"), .flags = first_party_flags });
     worker_pd.root_module.addIncludePath(b.path("src/lib/journal"));

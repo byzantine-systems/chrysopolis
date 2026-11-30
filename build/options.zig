@@ -10,6 +10,9 @@ pub const WorkerDefect = enum {
     stall_echo,
     /// never answers while idle (WORKER_DEFECT_IDLE_SILENT)
     idle_silent,
+    /// faults on demand for the fault matrix (WORKER_DEFECT_CRASH): workload
+    /// 0xC0 traps when run, 0xC1 when offered
+    crash,
 };
 
 pub const Options = struct {

@@ -219,6 +219,16 @@ typedef struct {
   uint64_t generation;
   uint64_t request_ack;
   uint64_t completion_ack;
+  /* Acceptance comes before effect (law acceptance): exec_pump calls
+   * announce(announce_ctx, request_ack) before the first effect of any entry
+   * taken since the last call, a completion published or a chunk run, so
+   * the caller publishes request_ack first. A worker that faults is then
+   * stopped with every entry that had an effect covered by its page's ack,
+   * and the BEAM may answer an entry past that ack as never run. announced
+   * is the last position announced; null announce announces nothing. */
+  void (*announce)(void *announce_ctx, uint64_t request_ack);
+  void *announce_ctx;
+  uint64_t announced;
 } exec_io;
 
 typedef enum : uint8_t {
@@ -244,8 +254,9 @@ typedef struct {
 /* One bounded round: read entries in order and take each one the credit
  * affords (at most the journal's capacity), publishing the completions they
  * answer at once, stopping at the first it cannot afford, then one
- * exec_step of at most budget chunks, publishing its answer. report counts
- * what happened, and report->ran is the chunks the caller burns.
+ * exec_step of at most budget chunks, publishing its answer. Every effect
+ * is preceded by an announcement covering its entry (exec_io.announce). report
+ * counts what happened, and report->ran is the chunks the caller burns.
  * io->request_ack moves with each entry taken, never past one left in place.
  * The pages in io must be non-null and distinct. A budget of 0 runs one
  * chunk, so every busy round moves the head job. */

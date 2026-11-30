@@ -10,6 +10,19 @@
 
 #include <stdckdint.h>
 
+/* The fault matrix's injector, a worker.elf flavour (-Dworker-defect=crash)
+ * no shipped image stages: workload crash_on_run traps when the step reaches
+ * it, after the worker announced it accepted (law acceptance), and
+ * crash_on_offer traps when it is offered, before its ack moves. The marker
+ * lets pool-nc-absent prove no shipped worker.elf was built this way. */
+#ifdef WORKER_DEFECT_CRASH
+[[__gnu__::__used__,
+  __gnu__::__retain__]] const char chryso_worker_defect_crash[] =
+    "worker-defect-crash";
+static constexpr uint64_t crash_on_run = 0xC0;
+static constexpr uint64_t crash_on_offer = 0xC1;
+#endif
+
 static constexpr size_t capacity = chryso_journal_capacity;
 static constexpr size_t payload_size = chryso_journal_payload_size;
 static_assert(sizeof(((exec_job *)nullptr)->payload) == payload_size);
@@ -103,6 +116,11 @@ static exec_offer_result offer_work(exec_state s[static 1],
      * still add up, and the slot fails rather than lose an answer. */
     return exec_offer_refused;
   }
+#ifdef WORKER_DEFECT_CRASH
+  if (e->workload_id == crash_on_offer) {
+    __builtin_trap();
+  }
+#endif
   s->accepted++;
   const uint64_t workload = e->workload_id;
   uint32_t status = chryso_completion_status_ok;
@@ -112,7 +130,11 @@ static exec_offer_result offer_work(exec_state s[static 1],
   } else if (expired(e->deadline_ticks, now)) {
     status = chryso_completion_status_deadline_expired;
   } else if (workload > UINT32_MAX ||
-             !chryso_native_workload_is_member((uint32_t)workload)) {
+             (!chryso_native_workload_is_member((uint32_t)workload)
+#ifdef WORKER_DEFECT_CRASH
+              && workload != crash_on_run
+#endif
+              )) {
     status = chryso_completion_status_unsupported;
   } else if (is_burn((uint32_t)workload)) {
     chunks = chunks_of(e);
@@ -224,6 +246,11 @@ exec_step_result exec_step(exec_state s[static 1], uint64_t now,
     return exec_answered;
   }
   exec_job *job = &s->jobs[s->head];
+#ifdef WORKER_DEFECT_CRASH
+  if (job->workload == crash_on_run) {
+    __builtin_trap();
+  }
+#endif
   if (expired(job->deadline_ticks, now)) {
     finish_head(s, out, chryso_completion_status_deadline_expired);
     return exec_answered;
@@ -258,12 +285,23 @@ static bool free_slots(const exec_io io[static 1], size_t free[static 1]) {
   return true;
 }
 
+/* Tells the caller the worker's position, when it moved since the last
+ * time, before an effect of an entry it covers. */
+static void announce(exec_io io[static 1]) {
+  if (io->announce != nullptr && io->announced != io->request_ack) {
+    io->announce(io->announce_ctx, io->request_ack);
+    io->announced = io->request_ack;
+  }
+}
+
 /* Publishes one answer on the worker's completion journal, which must be of
- * this incarnation's generation. */
+ * this incarnation's generation. The answered entry was taken, so the
+ * announcement first covers it. */
 static bool publish(exec_io io[static 1], const exec_completion c[static 1]) {
   if (io->completions->header.generation != io->generation) {
     return false;
   }
+  announce(io);
   const journal_item item = {
       .kind = c->kind,
       .status = c->status,
@@ -327,13 +365,15 @@ exec_pump_result exec_pump(exec_state s[static 1], exec_io io[static 1],
         waiting = true;
         break;
       }
+      /* Taken before its answer goes out, so the answer's announcement
+       * covers it. */
       reject(io, &out);
+      io->request_ack++;
+      report->taken++;
       if (!publish(io, &out)) {
         return exec_pump_failed;
       }
       s->rejected++;
-      io->request_ack++;
-      report->taken++;
       report->published++;
       continue;
     }
@@ -362,6 +402,8 @@ exec_pump_result exec_pump(exec_state s[static 1], exec_io io[static 1],
       report->published++;
     }
   }
+  /* The head job may run a chunk now: everything taken is announced. */
+  announce(io);
   uint32_t ran = 0;
   const exec_step_result stepped = exec_step(s, now, chunks, &ran, &out);
   report->ran = ran;

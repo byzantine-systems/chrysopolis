@@ -396,7 +396,13 @@
   "pool-nc-absent": {
     "kind": "generated-artifact",
     "protects": [
-      "the readiness smoke's skipped slot check is built only into the control worker.elf, never into a shipped, traced or arena control one, checked against the control's marker"
+      "the readiness smoke's skipped slot check, the liveness controls and the fault matrix's crash injector are each built only into their own worker.elf, never into a shipped, traced or arena control one, checked against each flavour's marker"
+    ]
+  },
+  "pool-crash-equivalence": {
+    "kind": "generated-artifact",
+    "protects": [
+      "pool-crash-image differs from pool-image only by its worker: the same system.sdf, capacity.json and image record, and worker symbols that differ by the crash injector's marker alone"
     ]
   },
   "pool-nc-equivalence": {

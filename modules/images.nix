@@ -1164,6 +1164,17 @@
           workerElf = "${config.packages.beam-zig-pool-nc}/bin/worker.elf";
         };
 
+        # The fault matrix's image: pool-image with a worker.elf whose workload
+        # 0xC0 traps when run and 0xC1 when offered (WORKER_DEFECT_CRASH), so
+        # pool-fault-matrix-smoke faults a slot at the point it names.
+        pool-crash-image = mkSel4Image {
+          imgName = "sel4-beam-pool-crash-image";
+          beamElf = "${config.packages.beam-zig}/bin/beam_test.elf";
+          profile = "pool";
+          poolFixture = true;
+          workerElf = "${config.packages.beam-zig-worker-crash}/bin/worker.elf";
+        };
+
         # The request smoke's negative control: pool-image with a beam_server
         # whose /dev/chrysopool publishes whatever generation a command names,
         # so pool-request-negative must see the stale publish answered ok.

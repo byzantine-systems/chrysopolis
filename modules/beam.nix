@@ -491,6 +491,10 @@
         # that answers through a stall, and one that never answers while idle.
         beam-zig-worker-stall_echo = mkBeamZig { workerDefect = "stall_echo"; };
         beam-zig-worker-idle_silent = mkBeamZig { workerDefect = "idle_silent"; };
+        # The fault matrix's injector (WORKER_DEFECT_CRASH): a worker.elf whose
+        # workload 0xC0 traps when run and 0xC1 when offered. Only
+        # pool-crash-image stages it.
+        beam-zig-worker-crash = mkBeamZig { workerDefect = "crash"; };
 
         # Aliases kept so existing `nix build .#<attr>` invocations resolve.
         elf = config.packages.beam-zig;
