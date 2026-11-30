@@ -30,6 +30,8 @@ near 2^64.
 | a late completion counted as completed in `buckets/1` | prop_buckets_are_a_homomorphism |
 | an expiry of an in-flight request settled as expired | prop_moves_follow_the_table |
 | a cancel of an in-flight request settled at once | prop_moves_follow_the_table |
+| an active request withdrawn | prop_withdraw_settles_past_the_ack |
+| a withdrawal that skips the ack | prop_withdraw_settles_past_the_ack |
 
 `prop_every_state_and_reply_is_reached` is the reachability claim behind
 the safety laws: each state, reply and table row occurs in the generated
@@ -57,6 +59,7 @@ the declared domain and is not in the table.
     prop_untrusted_completion_is_invalid/0,
     prop_buckets_are_a_homomorphism/0,
     prop_moves_follow_the_table/0,
+    prop_withdraw_settles_past_the_ack/0,
     prop_every_state_and_reply_is_reached/0
 ]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
@@ -143,11 +146,18 @@ prop_completion_beats_cancel() ->
                 ] ++
                     [
                         {unasked, Id}
-                     || #{n := N, 'after' := #{requests := After}, before := #{requests := Before}} <-
+                     || #{
+                            n := N,
+                            event := E,
+                            'after' := #{requests := After},
+                            before := #{requests := Before}
+                        } <-
                             Trace,
                         Id := cancelled <- After,
                         maps:get(Id, Before, none) =/= cancelled,
-                        not lists:member({Id, true}, [{I, M =< N} || {I, M} <- Issued])
+                        not lists:member({Id, true}, [{I, M =< N} || {I, M} <- Issued]),
+                        %% A withdrawal settles a published request it never ran.
+                        not withdrawn(E, maps:get(Id, Before, none))
                     ],
             verdict(Wrong, Trace)
         end
@@ -346,6 +356,7 @@ prop_active_follows_the_ack() ->
 observe_seq({published, Id, Seq}, ok, #{seqs := Seqs} = Seen) -> Seen#{seqs := Seqs#{Id => Seq}};
 observe_seq({acked, A}, _, #{ack := Ack} = Seen) -> Seen#{ack := max(A, Ack)};
 observe_seq({lose, _}, ok, Seen) -> Seen#{ack := 0};
+observe_seq({withdraw, A}, _, #{ack := Ack} = Seen) -> Seen#{ack := max(A, Ack)};
 observe_seq(_, _, Seen) -> Seen.
 
 %% After every event the ledger holds the newest `min(keep, settled)`
@@ -541,6 +552,43 @@ prop_moves_follow_the_table() ->
         end
     ).
 
+%% A withdrawal at the final ack settles exactly the requests the ack leaves
+%% published, as `cancelled`, and leaves every other request as `acked/2`
+%% alone would (or forgotten past `keep`, if settled); its answer lists the
+%% withdrawn ids.
+prop_withdraw_settles_past_the_ack() ->
+    ?FORALL(
+        {Case, Back},
+        {history(), oneof([0, 0, 1, 2, 5])},
+        begin
+            {L, _} = final(Case),
+            Ack = max(0, last_seq(L) - Back),
+            {Ids, LW} = chryso_request:withdraw(Ack, L),
+            Acked = maps:get(requests, chryso_request:view(chryso_request:acked(Ack, L))),
+            After = maps:get(requests, chryso_request:view(LW)),
+            Published = lists:sort([Id || Id := published <- Acked]),
+            Wrong =
+                [{answer, Ids, Published} || Ids =/= Published] ++
+                    [{new, Id} || Id := _ <- After, not is_map_key(Id, Acked)] ++
+                    [
+                        {Id, S, maps:get(Id, After, forgotten)}
+                     || Id := S <- Acked,
+                        not withdrawn_ok(S, maps:get(Id, After, forgotten))
+                    ],
+            aggregate([length(Published) > 0], verdict(Wrong, [Case]))
+        end
+    ).
+
+withdrawn_ok(published, cancelled) -> true;
+withdrawn_ok(published, forgotten) -> true;
+withdrawn_ok(published, _) -> false;
+withdrawn_ok(S, S) -> true;
+withdrawn_ok(S, forgotten) -> terminal(S);
+withdrawn_ok(_, _) -> false.
+
+withdrawn({withdraw, _}, published) -> true;
+withdrawn(_, _) -> false.
+
 %% The moves of one step as {From, Event, To}, for ids held on both sides.
 moves(E, Before, After) ->
     [
@@ -558,6 +606,8 @@ appeared(Before, After) ->
 event_of({published, _, _}, queued, active) -> publish_taken;
 event_of({published, _, _}, _, _) -> publish;
 event_of({acked, _}, _, _) -> ack;
+%% A withdrawal applies the ack first: what the ack takes is an ack move.
+event_of({withdraw, _}, published, active) -> ack;
 event_of({complete, _, _, cancelled, _}, _, _) -> complete_cancelled;
 event_of({complete, _, _, _, _}, _, _) -> complete;
 event_of({K, _}, _, _) -> K.
@@ -606,7 +656,8 @@ apply_event({acked, Ack}, L) -> {ok, chryso_request:acked(Ack, L)};
 apply_event({complete, G, Id, St, R}, L) -> chryso_request:complete(G, Id, St, R, L);
 apply_event({cancel, Id}, L) -> chryso_request:cancel(Id, L);
 apply_event({expire, Id}, L) -> chryso_request:expire(Id, L);
-apply_event({lose, G}, L) -> chryso_request:lose(G, L).
+apply_event({lose, G}, L) -> chryso_request:lose(G, L);
+apply_event({withdraw, Ack}, L) -> chryso_request:withdraw(Ack, L).
 
 %% A plan names an event relative to the ledger it meets.
 resolve({submit, fresh, R}, L) ->
@@ -649,7 +700,9 @@ resolve({expire, {in_flight, N}}, L) ->
 resolve({expire, N}, L) ->
     {expire, pick(held(L) ++ [fresh_id(L)], N)};
 resolve({lose, Gen}, L) ->
-    {lose, gen(Gen, L)}.
+    {lose, gen(Gen, L)};
+resolve({withdraw, Back}, L) ->
+    {withdraw, max(0, last_seq(L) - Back)}.
 
 held(L) -> lists:sort(maps:keys(maps:get(requests, chryso_request:view(L)))).
 
@@ -813,7 +866,8 @@ plan() ->
                 {pair, {cancel, {Which, N}}, {complete, current, {Which, N}, cancelled, <<>>}}
             )},
         {1, {expire, {in_flight, oneof([0, 0, 1])}}},
-        {1, {lose, frequency([{4, next}, {1, current}, {1, previous}])}}
+        {1, {lose, frequency([{4, next}, {1, current}, {1, previous}])}},
+        {1, {withdraw, oneof([0, 1, 3])}}
     ]).
 
 request() -> oneof([a, b]).

@@ -95,6 +95,7 @@ static void test_budget_then_gone(void) {
         ignored++;
         break;
       case root_restart_hold:
+      case root_restart_quarantine:
         /* Only a slot is held, and root_restart_decide knows no slots. */
         CHECK(false);
         break;

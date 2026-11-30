@@ -19,7 +19,8 @@ typedef enum : uint8_t {
   class_preconditioned,
   class_slot_start,
   class_slot_stop,
-  /* Declared but not served yet (resume, reclaim): refused, grants nothing. */
+  class_slot_reclaim,
+  /* Declared but not served yet (resume): refused, grants nothing. */
   class_refused,
 } opcode_class;
 
@@ -38,7 +39,7 @@ static constexpr opcode_row opcode_rows[opcode_count] = {
     [chryso_pp_opcode_start_slot] = {class_slot_start, 0},
     [chryso_pp_opcode_stop_child] = {class_slot_stop, 0},
     [chryso_pp_opcode_resume_child] = {class_refused, 0},
-    [chryso_pp_opcode_reclaim_slot] = {class_refused, 0},
+    [chryso_pp_opcode_reclaim_slot] = {class_slot_reclaim, 0},
     [chryso_pp_opcode_sync] = {class_barrier, 0xf},
 };
 
@@ -179,10 +180,10 @@ static void stale_slot(const root_command_view *view,
   d->values[2] = record->slot_generation;
 }
 
-/* The checks START_SLOT and STOP_CHILD share, in order: an identical retry,
- * then the slot id, then publication, then the observed fence. Returns the
- * slot's record when the opcode's own checks should run, else null with
- * d->result set. */
+/* The checks START_SLOT, STOP_CHILD and RECLAIM_SLOT share, in order: an
+ * identical retry, then the slot id, then publication, then the observed fence.
+ * Returns the slot's record when the opcode's own checks should run, else null
+ * with d->result set. */
 static const root_child_record *
 slot_preconditions(const root_command_state *state,
                    const root_command_view *view, root_command_decision *d) {
@@ -253,6 +254,26 @@ static void decide_stop(const root_command_state *state,
   }
   d->result = chryso_ctl_result_ok;
   d->action = root_command_stop_slot;
+}
+
+static void decide_reclaim(const root_command_state *state,
+                           const root_command_view *view,
+                           root_command_decision *d) {
+  const root_child_record *record = slot_preconditions(state, view, d);
+  if (record == nullptr) {
+    return;
+  }
+  if (record->state != root_child_quarantined) {
+    d->result = chryso_ctl_result_refused;
+    return;
+  }
+  /* Only the quarantine the caller observed. */
+  if (d->args[3] != record->slot_generation) {
+    stale_slot(view, record, d);
+    return;
+  }
+  d->result = chryso_ctl_result_ok;
+  d->action = root_command_reclaim_slot;
 }
 
 static void tally(root_command_state *state, chryso_ctl_result result) {
@@ -328,6 +349,9 @@ root_command_decide(root_command_state *state, const root_command_view *view,
   case class_slot_stop:
     decide_stop(state, view, &d);
     break;
+  case class_slot_reclaim:
+    decide_reclaim(state, view, &d);
+    break;
   case class_refused:
   case class_invalid:
     d.result = chryso_ctl_result_refused;
@@ -345,6 +369,7 @@ void root_command_complete(root_command_state *state,
   case root_command_restart:
   case root_command_start_slot:
   case root_command_stop_slot:
+  case root_command_reclaim_slot:
     break;
   }
   state->fence = root_command_fence_completed;

@@ -465,7 +465,7 @@ test "reflection describes pinned bank and journal geometry" {
     try std.testing.expectEqual(@as(usize, 20), description.records[5].fields[4].offset);
     try std.testing.expectEqual(@as(usize, 4096), description.records[15].size);
     try std.testing.expectEqual(@as(usize, 17), description.transitions.len);
-    try std.testing.expectEqual(@as(usize, 11), description.request_transitions.len);
+    try std.testing.expectEqual(@as(usize, 12), description.request_transitions.len);
     try std.testing.expect(!description.enums[13].wire);
     const children = description.records[3].fields[1];
     try std.testing.expectEqualStrings("children", children.name);

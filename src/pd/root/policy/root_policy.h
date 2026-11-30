@@ -53,6 +53,11 @@ typedef enum : uint8_t {
    * STOP_CHILD. A fault never restarts a slot; only START_SLOT at a newer
    * slot generation runs it again. */
   root_child_stopped,
+  /* A pool slot whose faults filled its window (the ABI's slot_window): held
+   * stopped like root_child_stopped, but START_SLOT is refused, and only a
+   * fenced RECLAIM_SLOT returns it to stopped. Root keeps it, so it outlives
+   * a BEAM reset. Never a driver's state. */
+  root_child_quarantined,
 } root_child_state;
 
 /* Per-child restart accounting. Lifetime never decays. A zero-initialised
@@ -94,6 +99,9 @@ typedef enum {
   /* A pool slot within budget: charged, then stopped and held until the BEAM
    * starts a newer generation. Root never restarts a slot on its own. */
   root_restart_hold,
+  /* A pool slot whose fault filled its window: charged, then stopped and
+   * quarantined until a RECLAIM_SLOT. */
+  root_restart_quarantine,
 } root_restart_action;
 
 /*
@@ -146,6 +154,7 @@ root_restart_giveup_reason(root_restart_action action) {
   case root_restart_resume:
   case root_restart_ignore_gone:
   case root_restart_hold:
+  case root_restart_quarantine:
     break;
   }
   return "";

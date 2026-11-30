@@ -14,11 +14,14 @@ Laws, observed through the reply and the restart action:
   `already_done` with the stored values and no second action.
 - **stale has no effect**: a `stale` reply never carries an action.
 - **only accepted commands act**: an action implies result `ok` and opcode
-  `restart_child`, `start_slot` or `stop_child`.
+  `restart_child`, `start_slot`, `stop_child` or `reclaim_slot`.
 - **one generation, one start**: `start_slot` acts only on a stopped slot
   and only at a generation newer than the slot's, so no two starts share one.
 - **stop names the incarnation**: `stop_child` acts only on a running slot
   and only at the slot's own generation.
+- **reclaim names the quarantine**: `reclaim_slot` acts only on a quarantined
+  slot and only at the slot's own generation; `start_slot` of a quarantined
+  slot is refused.
 - **tallies add up**: every framed call adds exactly one to `accepted`,
   `rate_limited` or `rejected`.
 
@@ -68,13 +71,22 @@ idempotent only as reads.
         none
         | {restart, non_neg_integer()}
         | {start_slot, non_neg_integer(), pos_integer()}
-        | {stop_slot, non_neg_integer()},
+        | {stop_slot, non_neg_integer()}
+        | {reclaim_slot, non_neg_integer()},
     opcode := non_neg_integer(),
     args := [non_neg_integer()],
     values := [non_neg_integer()]
 }.
 
--type class() :: invalid | handshake | barrier | preconditioned | slot_start | slot_stop | refused.
+-type class() ::
+    invalid
+    | handshake
+    | barrier
+    | preconditioned
+    | slot_start
+    | slot_stop
+    | slot_reclaim
+    | refused.
 
 -doc "Bucket, fence and tallies.".
 -opaque state() :: #{
@@ -165,13 +177,15 @@ by_class(slot_start, D, State, View) ->
     reply(slot(start, D, State, View), State);
 by_class(slot_stop, D, State, View) ->
     reply(slot(stop, D, State, View), State);
+by_class(slot_reclaim, D, State, View) ->
+    reply(slot(reclaim, D, State, View), State);
 by_class(refused, D, State, _View) ->
     reply(D#{result := refused}, State).
 
-%% START_SLOT and STOP_CHILD, in command.c's order: an identical retry, the
+%% START_SLOT, STOP_CHILD and RECLAIM_SLOT, in command.c's order: an identical retry, the
 %% slot id, publication and goneness, the observed fence, then each opcode's
 %% own checks.
--spec slot(start | stop, decision(), state(), view()) -> decision().
+-spec slot(start | stop | reclaim, decision(), state(), view()) -> decision().
 slot(_Kind, #{opcode := Op, args := Args} = D, #{fence := {completed, Op, Args, Values}}, _View) ->
     D#{result := already_done, values := Values};
 slot(Kind, #{args := [Raw, Gen, Seq, SlotGen]} = D, _State, View) ->
@@ -194,10 +208,10 @@ slot(Kind, #{args := [Raw, Gen, Seq, SlotGen]} = D, _State, View) ->
     end.
 
 -spec slot_own(
-    start | stop,
+    start | stop | reclaim,
     decision(),
     decision(),
-    live | stopped,
+    live | stopped | quarantined,
     non_neg_integer(),
     non_neg_integer(),
     view()
@@ -215,6 +229,13 @@ slot_own(stop, #{args := [Raw | _]} = D, Stale, RecState, Current, SlotGen, _Vie
         %% Only the incarnation the caller observed.
         true when SlotGen =/= Current -> Stale;
         true -> D#{result := ok, action := {stop_slot, Raw}}
+    end;
+slot_own(reclaim, #{args := [Raw | _]} = D, Stale, RecState, Current, SlotGen, _View) ->
+    case RecState =:= quarantined of
+        false -> D#{result := refused};
+        %% Only the quarantine the caller observed.
+        true when SlotGen =/= Current -> Stale;
+        true -> D#{result := ok, action := {reclaim_slot, Raw}}
     end.
 
 -spec restart(decision(), state(), view()) -> decision().
@@ -255,7 +276,8 @@ class(1) -> handshake;
 class(2) -> preconditioned;
 class(3) -> slot_start;
 class(4) -> slot_stop;
-class(Op) when Op =:= 5; Op =:= 6 -> refused;
+class(5) -> refused;
+class(6) -> slot_reclaim;
 class(7) -> barrier;
 class(_) -> invalid.
 

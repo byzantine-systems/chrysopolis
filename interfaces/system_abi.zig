@@ -165,6 +165,11 @@ pub const Pool = struct {
     // beam_server's symbol for slot 0's status page. The other slots sit at
     // the ABI stride from it, and a zero value means the image has no pool.
     beam_status_setvar: []const u8,
+    // Root's quarantine rule for a slot: the `faults`-th fault within its
+    // leaky window (one fault leaks every `window_ms`) quarantines the slot
+    // instead of holding it. Only a fenced RECLAIM_SLOT lifts it, so a
+    // quarantine survives a BEAM reset. Drivers keep the lifetime budget.
+    slot_window: struct { faults: u32, window_ms: u32 },
     classes: [2]WorkerClass,
     identity: WorkerRegion,
     status: WorkerRegion,
@@ -266,6 +271,7 @@ pub const values: Contract = .{
         .beam_window_stride = 0x10000,
         .utilisation_max_percent = 50,
         .beam_status_setvar = "pool_status_view",
+        .slot_window = .{ .faults = 3, .window_ms = 60000 },
         // 12 x 80/4000 + 4 x 250/4000 is 49% of the core.
         .classes = .{
             .{ .name = "small", .count = 12, .priority = 40, .budget = 80, .period = 4000, .heap_size = 4194304, .stack_size = 65536 },
@@ -690,6 +696,8 @@ pub fn validateSemantics(contract: Contract, diagnostic: *Diagnostic) !void {
     }
     if (class_total != pool.slots)
         return reject(diagnostic, "pool.classes", "sum of class counts equals slots");
+    if (pool.slot_window.faults == 0 or pool.slot_window.window_ms == 0)
+        return reject(diagnostic, "pool.slot_window", "a slot window has faults and a length");
     if (pool.utilisation_max_percent == 0 or pool.utilisation_max_percent > 100)
         return reject(diagnostic, "pool.utilisation_max_percent", "a percentage of one core");
     if (poolUtilisationBasisPoints(pool) > @as(u64, pool.utilisation_max_percent) * 100)

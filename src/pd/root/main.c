@@ -448,6 +448,10 @@ static bool root_is_slot(root_child child) {
   return ((root_slot_children >> child.value) & 1u) != 0;
 }
 
+/* One slot-window charge leaks every this many ticks; 0 when the clock or
+ * the interval was unavailable at init, so nothing leaks (restart_plan.h). */
+static uint64_t root_slot_leak_ticks;
+
 static root_restart_inputs root_restart_inputs_for(root_child child) {
   return (root_restart_inputs){
       .child = child.value,
@@ -455,6 +459,11 @@ static root_restart_inputs root_restart_inputs_for(root_child child) {
       .hard_max = chryso_control_hard_budget_max,
       .entry = root_restart_entry(child),
       .slot = root_is_slot(child),
+      .window =
+          {
+              .faults = chryso_pool_slot_window_faults,
+              .leak_ticks = root_slot_leak_ticks,
+          },
 #ifdef ROOT_TEST_BUDGET
       .timed =
           {
@@ -499,6 +508,7 @@ root_status_giveup(root_restart_action action) {
   case root_restart_resume:
   case root_restart_ignore_gone:
   case root_restart_hold:
+  case root_restart_quarantine:
     break;
   }
   return chryso_root_giveup_reason_unset;
@@ -511,6 +521,8 @@ static chryso_root_event_kind root_status_kind(root_restart_action action) {
     return chryso_root_event_kind_restart;
   case root_restart_hold:
     return chryso_root_event_kind_stop;
+  case root_restart_quarantine:
+    return chryso_root_event_kind_quarantine;
   case root_restart_giveup_budget_exhausted:
   case root_restart_giveup_window_exhausted:
   case root_restart_giveup_lifetime_exhausted:
@@ -656,6 +668,11 @@ void init(void) {
     microkit_dbg_puts("ROOT|clock|freq=");
     put_hex(frequency);
     microkit_dbg_puts("\n");
+  }
+  root_slot_leak_ticks = 0;
+  if (root_clock_interval(&root_clock_state, chryso_pool_slot_window_window_ms,
+                          &root_slot_leak_ticks) != root_clock_ok) {
+    root_slot_leak_ticks = 0;
   }
 #ifdef ROOT_TEST_BUDGET
   uint64_t interval = 0;
@@ -851,6 +868,21 @@ static root_restart_action root_restart_child(root_child child,
     put_dec(record->lifetime_count);
     microkit_dbg_puts("\n");
     return action;
+  case root_restart_quarantine:
+    /* Held as a hold is, but START_SLOT is now refused until a fenced
+     * RECLAIM_SLOT: the slot's faults filled its window. */
+    *record = plan.next;
+    microkit_pd_stop(child.value);
+    root_status_note_stopped(&status_state, child.value, root_status_ticks(),
+                             root_clock_state.available);
+    microkit_dbg_puts("ROOT|quarantine|child=");
+    put_dec(child.value);
+    microkit_dbg_puts("|count=");
+    put_dec(record->lifetime_count);
+    microkit_dbg_puts("|window=");
+    put_dec(record->window_count);
+    microkit_dbg_puts("\n");
+    return action;
   case root_restart_resume:
     break;
   }
@@ -990,37 +1022,72 @@ static void root_command_restart_child(root_command_decision *decision) {
   root_command_complete(&command_state, decision);
 }
 
-/* Performs an accepted START_SLOT or STOP_CHILD and fills its reply
- * {slot generation, seq after publication, lifetime_count, 0}. Neither
+/* Performs an accepted START_SLOT, STOP_CHILD or RECLAIM_SLOT and fills its
+ * reply {slot generation, seq after publication, lifetime_count, 0}. None
  * charges the fault budget. The record is committed before the Microkit
- * call, as on every path that resumes a child. */
-static void root_command_slot(root_command_decision *decision, bool start) {
+ * call, as on every path that resumes a child. A reclaim makes no Microkit
+ * call: the slot stays stopped, and only its record changes. */
+static void root_command_slot(root_command_decision *decision) {
   const root_child child = decision->child;
   root_child_record *record = &child_records[child.value];
-  if (start) {
+  chryso_root_control_kind kind = chryso_root_control_kind_unset;
+  const char *line = "";
+  switch (decision->action) {
+  case root_command_start_slot:
     record->slot_generation = decision->args[3];
     record->state = root_child_live;
     microkit_pd_restart(child.value, restart_entry);
     root_status_note_restart(&status_state, child.value, root_status_ticks(),
                              root_clock_state.available, false);
-  } else {
+    kind = chryso_root_control_kind_start_slot;
+    line = "ROOT|ctl-start|child=";
+    break;
+  case root_command_stop_slot:
     record->state = root_child_stopped;
     microkit_pd_stop(child.value);
     root_status_note_stopped(&status_state, child.value, root_status_ticks(),
                              root_clock_state.available);
+    kind = chryso_root_control_kind_stop_slot;
+    line = "ROOT|ctl-stop|child=";
+    break;
+  case root_command_reclaim_slot:
+    *record = root_slot_reclaim(record);
+    kind = chryso_root_control_kind_reclaim_slot;
+    line = "ROOT|ctl-reclaim|child=";
+    break;
+  case root_command_restart:
+  case root_command_none:
+    return;
   }
-  const chryso_root_event event = {
+  const chryso_root_event control = {
       .ticks = root_status_ticks(),
       .kind = chryso_root_event_kind_control,
       .child = (uint8_t)child.value,
-      .detail = start ? chryso_root_control_kind_start_slot
-                      : chryso_root_control_kind_stop_slot,
+      .detail = kind,
       .a = decision->args[2],
       .b = record->slot_generation,
   };
-  root_publish(child, &event, 1);
-  microkit_dbg_puts(start ? "ROOT|ctl-start|child=" : "ROOT|ctl-stop|child=");
+  if (decision->action == root_command_reclaim_slot) {
+    const chryso_root_event events[2] = {
+        control,
+        {
+            .ticks = control.ticks,
+            .kind = chryso_root_event_kind_reclaim,
+            .child = (uint8_t)child.value,
+            .a = record->lifetime_count,
+            .b = record->slot_generation,
+        },
+    };
+    root_publish(child, events, 2);
+  } else {
+    root_publish(child, &control, 1);
+  }
+  microkit_dbg_puts(line);
   put_dec(child.value);
+  if (decision->action == root_command_reclaim_slot) {
+    microkit_dbg_puts("|gen=");
+    put_dec((unsigned int)record->slot_generation);
+  }
   microkit_dbg_puts("\n");
   decision->values[0] = record->slot_generation;
   decision->values[1] = status_state.seq;
@@ -1080,10 +1147,9 @@ microkit_msginfo protected(microkit_channel ch, microkit_msginfo msginfo) {
     root_command_restart_child(&decision);
     break;
   case root_command_start_slot:
-    root_command_slot(&decision, true);
-    break;
   case root_command_stop_slot:
-    root_command_slot(&decision, false);
+  case root_command_reclaim_slot:
+    root_command_slot(&decision);
     break;
   case root_command_none:
     break;

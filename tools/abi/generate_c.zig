@@ -759,7 +759,7 @@ test "rendering is deterministic and carries the pinned layout" {
             "typedef enum chryso_pp_opcode : uint16_t {\n  chryso_pp_opcode_unset = 0u,",
             "typedef enum chryso_completion_kind : uint32_t {\n  chryso_completion_kind_work = 0x8001u,",
             "static const chryso_slot_transition chryso_slot_transitions[17]",
-            "static const chryso_request_transition chryso_request_transitions[11]",
+            "static const chryso_request_transition chryso_request_transitions[12]",
         } },
         .{ .header = 1, .snippets = &.{
             "  _Atomic(uint64_t) seq;",

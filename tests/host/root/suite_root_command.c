@@ -10,7 +10,12 @@
  * - over seeded streams, a slot's generation only grows and no two
  *   accepted starts share one (the START_SLOT defects also fail here)
  * - STOP_CHILD stops only the running incarnation the caller observed
- *   (stop at any generation) */
+ *   (stop at any generation)
+ * - RECLAIM_SLOT acts only on a quarantined slot, at the generation it was
+ *   quarantined at, under the observed fence; an identical retry is
+ *   already_done and any other mismatch stale; START_SLOT of a quarantined
+ *   slot is refused (reclaim of a stopped slot; reclaim at any generation;
+ *   reclaim without the fence; START accepted while quarantined) */
 #include "check.h"
 #include "command.h"
 
@@ -244,8 +249,8 @@ static uint64_t next(uint64_t *s) {
   return *s;
 }
 
-/* Without slots in the image, START_SLOT and STOP_CHILD address nothing
- * (bad_arg for every id), and the opcodes not served yet stay refused. */
+/* Without slots in the image, START_SLOT, STOP_CHILD and RECLAIM_SLOT
+ * address nothing (bad_arg for every id), and RESUME_CHILD stays refused. */
 static void test_slot_opcodes(void) {
   fresh();
   /* One interval per call keeps the bucket from limiting the sweep. */
@@ -266,7 +271,7 @@ static void test_slot_opcodes(void) {
     now += interval;
     rejected_without_action(
         call(chryso_pp_opcode_reclaim_slot, child, 1, view.seq, 0, now),
-        chryso_ctl_result_refused);
+        chryso_ctl_result_bad_arg);
   }
 }
 
@@ -302,6 +307,11 @@ static void perform_slot(root_command_decision *d) {
   if (d->action == root_command_start_slot) {
     r->slot_generation = d->args[3];
     r->state = root_child_live;
+  } else if (d->action == root_command_reclaim_slot) {
+    CHECK(r->state == root_child_quarantined);
+    r->state = root_child_stopped;
+    r->window_count = 0;
+    r->last_charge_valid = false;
   } else {
     CHECK(d->action == root_command_stop_slot);
     r->state = root_child_stopped;
@@ -399,12 +409,79 @@ static void test_stop_slot(void) {
                           chryso_ctl_result_refused);
 }
 
+static root_command_decision reclaim_at(unsigned int child, uint64_t gen,
+                                        uint64_t now) {
+  return call(chryso_pp_opcode_reclaim_slot, child, view.root_generation,
+              view.seq, gen, now);
+}
+
+/* RECLAIM_SLOT returns a quarantined slot to stopped, at its own generation
+ * and under the observed fence; START_SLOT of a quarantined slot is refused;
+ * a reclaim leaves the lifetime count where it was. */
+static void test_reclaim_slot(void) {
+  fresh_pool();
+  uint64_t now = 1000;
+  records[slot].state = root_child_quarantined;
+  records[slot].slot_generation = 3;
+  records[slot].lifetime_count = 3;
+  records[slot].window_count = 3;
+  records[slot].last_charge_valid = true;
+  /* Quarantined: no start, at any generation. */
+  rejected_without_action(start_at(slot, 4, now += interval),
+                          chryso_ctl_result_refused);
+  rejected_without_action(start_at(slot, 1000, now += interval),
+                          chryso_ctl_result_refused);
+  /* Another generation, or an old fence, is stale. */
+  expect_stale_slot(reclaim_at(slot, 2, now += interval), slot);
+  expect_stale_slot(reclaim_at(slot, 4, now += interval), slot);
+  const uint64_t old[root_command_words] = {slot, 1, view.seq - 2, 3};
+  expect_stale_slot(root_command_decide(&state, &view,
+                                        chryso_pp_opcode_reclaim_slot, old,
+                                        now += interval, true),
+                    slot);
+  /* A stopped or running slot is not quarantined: refused. */
+  rejected_without_action(reclaim_at(slot + 1, 0, now += interval),
+                          chryso_ctl_result_refused);
+  /* The reclaim, then its lost reply's identical retry. */
+  const uint64_t observed = view.seq;
+  root_command_decision d = reclaim_at(slot, 3, now += interval);
+  CHECK_EQ_U64(d.result, chryso_ctl_result_ok);
+  CHECK(d.action == root_command_reclaim_slot);
+  perform_slot(&d);
+  CHECK(records[slot].state == root_child_stopped);
+  CHECK_EQ_U64(records[slot].lifetime_count, 3);
+  CHECK_EQ_U64(records[slot].slot_generation, 3);
+  const uint64_t again[root_command_words] = {slot, 1, observed, 3};
+  root_command_decision retry =
+      root_command_decide(&state, &view, chryso_pp_opcode_reclaim_slot, again,
+                          now += interval, true);
+  rejected_without_action(retry, chryso_ctl_result_already_done);
+  CHECK_EQ_U64(retry.values[0], 3);
+  /* A fresh reclaim of the now stopped slot is refused; it starts again. */
+  rejected_without_action(reclaim_at(slot, 3, now += interval),
+                          chryso_ctl_result_refused);
+  d = start_at(slot, 4, now += interval);
+  CHECK_EQ_U64(d.result, chryso_ctl_result_ok);
+  /* A gone slot is refused, and no publication refuses every reclaim. */
+  records[slot + 2].state = root_child_gone;
+  rejected_without_action(reclaim_at(slot + 2, 0, now += interval),
+                          chryso_ctl_result_refused);
+  records[slot + 3].state = root_child_quarantined;
+  view.publishing = false;
+  rejected_without_action(reclaim_at(slot + 3, 0, now += interval),
+                          chryso_ctl_result_refused);
+}
+
 /* Over seeded streams of slot commands from menus of boundary values
  * (generation 0, the slot's, one either side, far ahead; the current or an
- * old seq; retries of earlier words): a slot's generation only grows, no two
- * accepted starts share a generation, every accepted stop names the running
- * incarnation, and no accepted command reuses an observed seq. */
+ * old seq; retries of earlier words), with running slots quarantined at
+ * random as Root's faults would: a slot's generation only grows, no two
+ * accepted starts share a generation, no start runs a quarantined slot,
+ * every accepted stop names the running incarnation, every accepted reclaim
+ * names a quarantined slot's own generation, and no accepted command reuses
+ * an observed seq. */
 static void test_slot_streams(void) {
+  size_t total_reclaims = 0;
   for (uint64_t seed = 1; seed <= 64; seed++) {
     fresh_pool();
     uint64_t s = seed * UINT64_C(0xd1b54a32d192ed03);
@@ -414,11 +491,23 @@ static void test_slot_streams(void) {
     size_t starts[4] = {};
     uint64_t now = 1000;
     size_t accepted = 0;
+    size_t reclaims = 0;
     for (size_t step = 0; step < 400; step++) {
       now += next(&s) % (2 * interval);
+      /* A fault Root quarantines: a running slot is held, as restart_plan
+       * would after its window filled. */
+      if (next(&s) % 6 == 0) {
+        root_child_record *r = &records[slot + next(&s) % 4];
+        if (r->state == root_child_live) {
+          r->state = root_child_quarantined;
+        }
+        continue;
+      }
       uint64_t args[root_command_words] = {};
-      uint16_t opcode = next(&s) % 2 == 0 ? chryso_pp_opcode_start_slot
-                                          : chryso_pp_opcode_stop_child;
+      static constexpr uint16_t ops[] = {chryso_pp_opcode_start_slot,
+                                         chryso_pp_opcode_stop_child,
+                                         chryso_pp_opcode_reclaim_slot};
+      uint16_t opcode = ops[next(&s) % 3];
       const unsigned int child = slot + (unsigned int)(next(&s) % 5);
       const uint64_t gen =
           child < slot + 4 ? records[child].slot_generation : 0;
@@ -464,6 +553,10 @@ static void test_slot_streams(void) {
         if (starts[c - slot] < 64) {
           started[c - slot][starts[c - slot]++] = args[3];
         }
+      } else if (d.action == root_command_reclaim_slot) {
+        CHECK(records[c].state == root_child_quarantined);
+        CHECK_EQ_U64(args[3], records[c].slot_generation);
+        reclaims++;
       } else {
         CHECK(records[c].state == root_child_live);
         CHECK_EQ_U64(args[3], records[c].slot_generation);
@@ -473,7 +566,10 @@ static void test_slot_streams(void) {
       CHECK(records[c].slot_generation >= before);
     }
     CHECK(accepted > 0);
+    total_reclaims += reclaims;
   }
+  /* The reclaim half of the law was reached. */
+  CHECK(total_reclaims > 0);
 }
 
 static void test_bucket_refill(void) {
@@ -648,6 +744,7 @@ int main(void) {
   test_slot_opcodes();
   test_start_slot();
   test_stop_slot();
+  test_reclaim_slot();
   test_slot_streams();
   test_bucket_refill();
   test_clock_rollback();

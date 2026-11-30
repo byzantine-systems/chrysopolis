@@ -10,9 +10,10 @@ A request moves through
 
 ```
 queued -> published -> active -> {completed, Status, Result}
-   |  \       |           |  \-> cancelled  (the worker answered cancelled)
-   |   \      \-----------+----> unknown    (the slot was lost)
-   |    \-> cancelled  (cancelled before the worker could see it)
+   |  \       |  \        |  \-> cancelled  (the worker answered cancelled)
+   |   \      |   \-------+----> unknown    (the slot was lost)
+   |    \     \-> cancelled  (withdrawn: the worker stopped below it)
+   |     \-> cancelled  (cancelled before the worker could see it)
    \-> expired  (its deadline passed before it was published)
 ```
 
@@ -21,9 +22,12 @@ are exactly the rows of `RequestTransition` in `orchestrator_abi.zig`,
 which `transitions/0` restates and a test in `chryso_orchestrator` holds to
 the generated `chryso_abi_codec:request_transitions/0`; the worker's side is
 held to the same table in `suite_exec`. `cancelled` means the
-request never ran, and only a cancel can produce it: a cancel of a queued
-request settles at once, and a cancel of a published one asks the port to
-publish a CANCEL entry, after which the worker's answer decides. A worker
+request never ran. A cancel produces it: a cancel of a queued request
+settles at once, and a cancel of a published one asks the port to publish a
+CANCEL entry, after which the worker's answer decides. So does `withdraw/2`:
+once a slot's worker is stopped, its last `request_ack` is final, and the
+worker publishes its ack before any effect of an entry (W1, `exec.h`), so a
+request published past that ack never ran. A worker
 that answers `cancelled` unasked breaks the protocol, so that completion is
 counted as spurious and the request waits for its real answer or the loss
 of the slot.
@@ -71,6 +75,9 @@ Terminal states absorb, and `view/1` is the one observation. Laws
   by one)
 - a request in flight is `active` exactly when its sequence is at or
   below the highest ack of its generation (an ack that moves back stored)
+- a withdrawal at the final ack settles exactly the requests published
+  past it, as `cancelled`, and leaves every other request as the ack alone
+  would (an active request withdrawn)
 - the ledger holds `min(keep, settled)` settled requests, the newest by
   id (one too many forgotten)
 - a completion whose status is outside `CompletionStatus`, or whose
@@ -92,6 +99,7 @@ Terminal states absorb, and `view/1` is the one observation. Laws
     complete/5,
     cancel/2,
     lose/2,
+    withdraw/2,
     state/2,
     view/1,
     counts/1,
@@ -163,7 +171,15 @@ integer of a value `CompletionStatus` does not declare.
 
 -doc "What moves a request, as `RequestEvent` names it.".
 -type event() ::
-    publish | publish_taken | ack | complete | complete_cancelled | cancel | expire | lose.
+    publish
+    | publish_taken
+    | ack
+    | complete
+    | complete_cancelled
+    | cancel
+    | expire
+    | lose
+    | withdraw.
 
 -doc "The ledger's bounds.".
 -type config() :: #{max_pending := pos_integer(), keep := non_neg_integer()}.
@@ -436,6 +452,7 @@ transitions() ->
         {published, complete, completed},
         {published, complete_cancelled, cancelled},
         {published, lose, unknown},
+        {published, withdraw, cancelled},
         {active, complete, completed},
         {active, complete_cancelled, cancelled},
         {active, lose, unknown}
@@ -484,6 +501,29 @@ lose(Generation, #{entries := Entries} = L0) when is_integer(Generation), Genera
         Lost
     ),
     {ok, L}.
+
+-doc """
+The slot's worker is stopped with `Ack` as its final `request_ack`. The ack
+is applied as `acked/2` would, then every request still published (so past
+the ack) never ran and settles `cancelled`; the withdrawn ids, oldest first.
+Queued and active requests are left as they are: `lose/2` settles those in
+flight.
+""".
+-spec withdraw(non_neg_integer(), ledger()) -> {[id()], ledger()}.
+withdraw(Ack, L0) when is_integer(Ack), Ack >= 0 ->
+    #{entries := Entries} = L1 = acked(Ack, L0),
+    %% A relaxed generator: it selects the published entries.
+    Withdrawn = lists:sort([Id || Id := #{state := published} <- Entries]),
+    L = lists:foldl(
+        fun(Id, Acc) ->
+            #{entries := #{Id := E}} = Acc,
+            {ok, Acc1} = settle(Id, E#{state := cancelled}, [cancelled], Acc),
+            Acc1
+        end,
+        L1,
+        Withdrawn
+    ),
+    {Withdrawn, L}.
 
 -doc """
 What became of `Id`: its state, `forgotten` for a settled id the ledger no

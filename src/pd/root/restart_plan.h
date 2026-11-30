@@ -14,6 +14,12 @@
  *   monotone    lifetime_count never decreases
  *   held        a slot never yields resume: within budget it is charged and
  *               held stopped, past it it is gone (suite_root_policy)
+ *   window      a slot fault quarantines exactly when it is the faults-th
+ *               charge in the slot window, which leaks one charge every
+ *               leak_ticks; a driver's plan does not depend on the window
+ *   lifetime    past its ceiling a slot is gone, whatever the window says
+ *   no clock    without a clock nothing leaks, so a slot quarantines no
+ *               later than with one
  * A spec may raise a budget up to hard_max, so it does not only lower one. */
 
 #include "root_policy.h"
@@ -31,6 +37,13 @@ typedef struct {
   unsigned int lifetime_limit;
 } root_restart_timed;
 
+/* The ABI's slot window, in Root's ticks. leak_ticks 0 means the clock
+ * interval was unavailable at init: no charge ever leaks. */
+typedef struct {
+  unsigned int faults;
+  uint64_t leak_ticks;
+} root_slot_window;
+
 typedef struct {
   unsigned int child;
   /* This child's compiled lifetime budget and the ABI's hard maximum. */
@@ -38,8 +51,9 @@ typedef struct {
   unsigned int hard_max;
   uint64_t entry;
   /* A pool slot: a fault within budget holds it stopped instead of
-   * restarting it. */
+   * restarting it, or quarantines it when it fills the window. */
   bool slot;
+  root_slot_window window;
   root_restart_timed timed;
   /* The clock after the adapter's observation of now_ticks. */
   bool clock_available;
@@ -49,7 +63,8 @@ typedef struct {
 typedef struct {
   root_restart_action action;
   /* The record to commit before acting: charged on resume, charged and
-   * stopped on hold, gone on a give-up, unchanged otherwise. */
+   * stopped on hold, charged and quarantined on quarantine, gone on a
+   * give-up, unchanged otherwise. */
   root_child_record next;
   /* The timed selector rejected the record or policy. The adapter turns the
    * clock off for good; the action is already a give-up. */
@@ -68,5 +83,11 @@ root_restart_ceiling(const root_spec_state *spec,
 [[__nodiscard__]] root_restart_plan_result
 root_restart_plan(const root_spec_state *spec, const root_child_record *record,
                   const root_restart_inputs *in);
+
+/* RECLAIM_SLOT's effect on a quarantined slot's record: stopped, the window
+ * emptied, lifetime_count and slot_generation as they were. Any other record
+ * is returned unchanged; command.c refuses those before acting. */
+[[__nodiscard__]] root_child_record
+root_slot_reclaim(const root_child_record *record);
 
 #endif

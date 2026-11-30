@@ -20,11 +20,22 @@
  *   refresh      a refresh that applies nothing keeps the policy
  *   commands     only an accepted RESTART_CHILD acts, tokens stay within
  *                capacity, and every command call is tallied once
- *   slots held   the slot plan is the driver plan with resume read as hold
- *                and live as stopped (test_slot_hold), and the driver-only
- *                properties above assert no driver is ever held. Planted on
- *                a copy: a slot fault that restarts the slot, and a held
- *                slot left live, each fail test_slot_hold
+ *   slot window  over a grid of records and inputs, a slot's plan equals an
+ *                independent window model (test_slot_window): gone ignores,
+ *                then the lifetime ceiling and the entry give up, then the
+ *                fault is charged and leaks what the clock allows, and the
+ *                charge that fills the window quarantines (Q1, Q2). A
+ *                driver's plan does not move with the window inputs, and no
+ *                driver is ever held or quarantined (the driver-only
+ *                properties above). Without a clock a slot quarantines
+ *                whenever it would with one (Q5). F consecutive faults with no
+ *                leak quarantine exactly at the F-th, and faults a leak apart
+ *                never do. A reclaim empties the window of a quarantined slot
+ *                only, keeping its lifetime and generation (Q3). Planted on a
+ *                copy (testbed-out/mutants/p9): the window applied to drivers,
+ *                quarantine one charge late, the window checked before the
+ *                lifetime ceiling, the no-clock path leaking, and a reclaim
+ *                that charges lifetime, each fail test_slot_window
  *
  * With --traces DIR it also writes generated runs as differential traces for
  * apps/chryso_core, whose Erlang model of Root must reproduce every output.
@@ -354,6 +365,7 @@ static root_restart_action sut_decide(sut *s, unsigned int child) {
     root_status_note_gone(&s->status, child, s->now, true);
     break;
   case root_restart_hold:
+  case root_restart_quarantine:
     /* These children are drivers and the BEAM, which are never held. */
     CHECK(false);
     break;
@@ -1023,115 +1035,320 @@ static void test_timed_selector(void) {
   CHECK(r.next.state == root_child_gone);
 }
 
-/* One case of the slot law: a record and the inputs to decide it with. */
+/* --- the slot window --------------------------------------------------- */
+
+/* The window model: restart_plan.h's laws written out as plain arithmetic,
+ * sharing nothing with restart_plan.c but the ceiling (which has laws of its
+ * own above). */
 typedef struct {
-  root_child_record record;
-  root_restart_inputs in;
-} slot_case;
+  root_restart_action action;
+  root_child_record next;
+} slot_model_out;
 
-/* The grid of cases as one index, read in mixed radix: the record's state,
- * its lifetime and window counts, whether there is an entry, whether the
- * timed selector decides, and the budgets themselves (the compiled budget,
- * the window capacity and the lifetime ceiling, each from a menu with its
- * smallest legal value). Covers within budget, at and past every ceiling. */
-static constexpr root_child_state case_states[] = {
-    root_child_live, root_child_stopped, root_child_gone};
-static constexpr size_t case_states_n =
-    sizeof case_states / sizeof *case_states;
-static constexpr size_t case_lifetimes = 7;
-static constexpr size_t case_windows = 3;
-static constexpr unsigned int case_compiled[] = {1, 5, 64};
-static constexpr unsigned int case_capacity[] = {1, 2, 3};
-static constexpr unsigned int case_limit[] = {1, 4, 64};
-static constexpr size_t case_knobs = 3;
-static constexpr size_t case_count = case_states_n * case_lifetimes *
-                                     case_windows * 2 * 2 * case_knobs *
-                                     case_knobs * case_knobs;
+static slot_model_out slot_model(const root_child_record *r,
+                                 const root_restart_inputs *in,
+                                 unsigned int ceiling) {
+  slot_model_out out = {.next = *r};
+  if (r->state == root_child_gone) {
+    out.action = root_restart_ignore_gone;
+    return out;
+  }
+  if (r->lifetime_count >= ceiling || in->entry == 0) {
+    out.action = r->lifetime_count >= ceiling
+                     ? root_restart_giveup_budget_exhausted
+                     : root_restart_giveup_no_entry;
+    out.next.state = root_child_gone;
+    return out;
+  }
+  const unsigned int f = in->window.faults;
+  const bool consistent =
+      r->window_count <= f && r->last_charge_valid == (r->window_count != 0);
+  unsigned int w = consistent ? r->window_count : f;
+  uint64_t since = consistent ? r->last_charge_ticks : in->now_ticks;
+  bool valid = consistent ? r->last_charge_valid : true;
+  if (consistent && valid && in->clock_available && in->window.leak_ticks &&
+      in->now_ticks >= since) {
+    const uint64_t leaked = (in->now_ticks - since) / in->window.leak_ticks;
+    if (leaked >= w) {
+      w = 0;
+      valid = false;
+      since = 0;
+    } else {
+      w -= (unsigned int)leaked;
+      since += leaked * in->window.leak_ticks;
+    }
+  }
+  if (w == 0) {
+    since = in->now_ticks;
+    valid = true;
+  }
+  w = w + 1 > f ? f : w + 1;
+  out.action = w == f ? root_restart_quarantine : root_restart_hold;
+  out.next.lifetime_count = r->lifetime_count + 1;
+  out.next.window_count = w;
+  out.next.last_charge_ticks = since;
+  out.next.last_charge_valid = valid;
+  out.next.state = out.action == root_restart_quarantine ||
+                           r->state == root_child_quarantined
+                       ? root_child_quarantined
+                       : root_child_stopped;
+  return out;
+}
 
-static slot_case slot_case_at(size_t i) {
-  const unsigned int compiled = case_compiled[i % case_knobs];
-  i /= case_knobs;
-  const unsigned int capacity = case_capacity[i % case_knobs];
-  i /= case_knobs;
-  const unsigned int limit = case_limit[i % case_knobs];
-  i /= case_knobs;
-  const bool timed = i % 2 != 0;
-  i /= 2;
-  const bool has_entry = i % 2 != 0;
-  i /= 2;
-  const unsigned int window = (unsigned int)(i % case_windows);
-  i /= case_windows;
-  const unsigned int lifetime = (unsigned int)(i % case_lifetimes);
-  i /= case_lifetimes;
-  return (slot_case){
-      .record =
-          {
-              .lifetime_count = lifetime,
-              .window_count = window,
-              .last_charge_ticks = 5,
-              .last_charge_valid = window != 0,
-              .state = case_states[i],
-              .slot_generation = 9,
-          },
-      .in =
-          {
-              .child = 6,
-              .compiled = compiled,
-              .hard_max = hard_max,
-              .entry = has_entry ? entry : 0,
-              .timed = {.enabled = timed,
-                        .policy = {.capacity = capacity,
-                                   .lifetime_limit = limit,
-                                   .leak_interval_ticks = 100},
-                        .lifetime_limit = limit},
-              .clock_available = true,
-              .now_ticks = 10,
-          },
+static bool same_record(const root_child_record *a,
+                        const root_child_record *b) {
+  return a->lifetime_count == b->lifetime_count &&
+         a->window_count == b->window_count &&
+         a->last_charge_ticks == b->last_charge_ticks &&
+         a->last_charge_valid == b->last_charge_valid && a->state == b->state &&
+         a->slot_generation == b->slot_generation;
+}
+
+/* The grid, read in mixed radix: the record's state, its lifetime and
+ * window counts and whether its charge time agrees with them, then the
+ * entry, the clock, the timed selector, the window's faults and leak, the
+ * time of the fault and the compiled budget. Each menu holds its smallest
+ * legal value and the values at and past every ceiling. */
+static constexpr root_child_state grid_states[] = {
+    root_child_live, root_child_stopped, root_child_quarantined,
+    root_child_gone};
+static constexpr unsigned int grid_faults[] = {1, 2, 3};
+static constexpr uint64_t grid_leak[] = {0, 100};
+static constexpr uint64_t grid_now[] = {5, 150, 1000};
+static constexpr unsigned int grid_compiled[] = {1, 5, 64};
+
+static size_t take(size_t *i, size_t radix) {
+  const size_t d = *i % radix;
+  *i /= radix;
+  return d;
+}
+
+static constexpr size_t grid_count = 4 * 7 * 4 * 2 * 2 * 2 * 2 * 3 * 2 * 3 * 3;
+
+static void grid_case(size_t i, root_child_record *r, root_restart_inputs *in) {
+  const unsigned int compiled = grid_compiled[take(&i, 3)];
+  const uint64_t now = grid_now[take(&i, 3)];
+  const uint64_t leak = grid_leak[take(&i, 2)];
+  const unsigned int faults = grid_faults[take(&i, 3)];
+  const bool timed = take(&i, 2) != 0;
+  const bool clock = take(&i, 2) != 0;
+  const bool has_entry = take(&i, 2) != 0;
+  const bool agrees = take(&i, 2) != 0;
+  const unsigned int window = (unsigned int)take(&i, 4);
+  const unsigned int lifetime = (unsigned int)take(&i, 7);
+  const root_child_state state = grid_states[take(&i, 4)];
+  *r = (root_child_record){
+      .lifetime_count = lifetime,
+      .window_count = window,
+      .last_charge_ticks = 5,
+      .last_charge_valid = agrees ? window != 0 : window == 0,
+      .state = state,
+      .slot_generation = 9,
+  };
+  *in = (root_restart_inputs){
+      .child = 6,
+      .compiled = compiled,
+      .hard_max = hard_max,
+      .entry = has_entry ? entry : 0,
+      .slot = true,
+      .window = {.faults = faults, .leak_ticks = leak},
+      .timed = {.enabled = timed,
+                .policy = {.capacity = 2,
+                           .lifetime_limit = 4,
+                           .leak_interval_ticks = 100},
+                .lifetime_limit = 4},
+      .clock_available = clock,
+      .now_ticks = now,
   };
 }
 
-/* What a slot case decided, for the coverage check. */
-typedef enum : uint8_t { slot_held, slot_gone, slot_other } slot_outcome;
-
-/* The law for one case: the slot plan is the driver plan with resume read as
- * hold and live read as stopped, and everything else equal. */
-static slot_outcome check_slot_case(const root_spec_state *spec, slot_case c) {
-  const root_restart_plan_result driver =
-      root_restart_plan(spec, &c.record, &c.in);
-  c.in.slot = true;
-  const root_restart_plan_result slot =
-      root_restart_plan(spec, &c.record, &c.in);
-  CHECK(driver.action != root_restart_hold);
-  CHECK(slot.action != root_restart_resume);
-  CHECK(slot.action == (driver.action == root_restart_resume ? root_restart_hold
-                                                             : driver.action));
-  CHECK_EQ_U64(slot.policy_invalid, driver.policy_invalid);
-  CHECK_EQ_U64(slot.next.lifetime_count, driver.next.lifetime_count);
-  CHECK_EQ_U64(slot.next.window_count, driver.next.window_count);
-  CHECK_EQ_U64(slot.next.slot_generation, c.record.slot_generation);
-  if (slot.action == root_restart_hold) {
-    CHECK(slot.next.state == root_child_stopped);
-    CHECK_EQ_U64(slot.next.lifetime_count, c.record.lifetime_count + 1);
-    return slot_held;
-  }
-  CHECK(slot.next.state == driver.next.state);
-  return driver.next.state == root_child_gone ? slot_gone : slot_other;
-}
-
-/* The slot laws as one homomorphism over the grid: a slot is never restarted, a
- * slot within budget is charged exactly as a driver would be and held
- * stopped, a slot past it is gone as a driver would be, and a driver's plan
- * cannot depend on the slot rule. */
-static void test_slot_hold(void) {
+static void test_slot_window(void) {
   root_spec_state spec = {};
   root_spec_init(&spec);
-  size_t reached[slot_other + 1] = {};
-  for (size_t i = 0; i < case_count; i++) {
-    reached[check_slot_case(&spec, slot_case_at(i))]++;
+  size_t reached[root_restart_quarantine + 1] = {};
+  const size_t failed_before = check_failed;
+  /* Stop at the first failing case: it names the defect, and the rest of
+   * the grid would only repeat it. */
+  for (size_t i = 0; i < grid_count && check_failed == failed_before; i++) {
+    root_child_record r = {};
+    root_restart_inputs in = {};
+    grid_case(i, &r, &in);
+    const root_restart_plan_result got = root_restart_plan(&spec, &r, &in);
+    const slot_model_out want =
+        slot_model(&r, &in, root_restart_ceiling(&spec, &in));
+    CHECK(got.action == want.action);
+    CHECK(same_record(&got.next, &want.next));
+    CHECK(!got.policy_invalid);
+    reached[got.action]++;
+
+    /* No clock: quarantined whenever the clocked plan is (Q5). */
+    root_restart_inputs blind = in;
+    blind.clock_available = false;
+    if (got.action == root_restart_quarantine) {
+      CHECK(root_restart_plan(&spec, &r, &blind).action ==
+            root_restart_quarantine);
+    }
+
+    /* A driver never sees the window: its plan moves with none of the slot
+     * inputs, and it is never held or quarantined. */
+    if (r.state != root_child_stopped && r.state != root_child_quarantined) {
+      root_restart_inputs driver = in;
+      driver.slot = false;
+      const root_restart_plan_result base =
+          root_restart_plan(&spec, &r, &driver);
+      driver.window = (root_slot_window){.faults = 1, .leak_ticks = 7};
+      const root_restart_plan_result moved =
+          root_restart_plan(&spec, &r, &driver);
+      CHECK(base.action == moved.action &&
+            same_record(&base.next, &moved.next));
+      CHECK(base.action != root_restart_hold &&
+            base.action != root_restart_quarantine);
+    }
+
+    /* Reclaim: a quarantined slot returns to stopped with an empty window,
+     * its lifetime and generation kept; any other record is unchanged. */
+    const root_child_record back = root_slot_reclaim(&r);
+    if (r.state == root_child_quarantined) {
+      CHECK(back.state == root_child_stopped && back.window_count == 0 &&
+            !back.last_charge_valid &&
+            back.lifetime_count == r.lifetime_count &&
+            back.slot_generation == r.slot_generation);
+    } else {
+      CHECK(same_record(&back, &r));
+    }
   }
-  /* Both outcomes were reached, so neither half of the law is vacuous. */
-  CHECK(reached[slot_held] > 0);
-  CHECK(reached[slot_gone] > 0);
+  if (check_failed != failed_before) {
+    return;
+  }
+  /* Every outcome was reached, so no half of the law is vacuous. */
+  CHECK(reached[root_restart_hold] > 0);
+  CHECK(reached[root_restart_quarantine] > 0);
+  CHECK(reached[root_restart_giveup_budget_exhausted] > 0);
+  CHECK(reached[root_restart_giveup_no_entry] > 0);
+  CHECK(reached[root_restart_ignore_gone] > 0);
+}
+
+/* The window as a sequence: from a fresh or reclaimed slot, F faults with no
+ * leak quarantine exactly at the F-th (Q1), and faults a leak apart never
+ * quarantine; past the lifetime ceiling the slot is gone, whatever the
+ * window (Q2). */
+static void test_slot_window_runs(void) {
+  root_spec_state spec = {};
+  root_spec_init(&spec);
+  for (unsigned int f = 1; f <= 4; f++) {
+    root_restart_inputs in = {
+        .child = 6,
+        .compiled = 10,
+        .hard_max = hard_max,
+        .entry = entry,
+        .slot = true,
+        .window = {.faults = f, .leak_ticks = 100},
+        .clock_available = true,
+        .now_ticks = 1000,
+    };
+    root_child_record r = {.state = root_child_stopped};
+    for (unsigned int k = 1; k <= f; k++) {
+      const root_restart_plan_result p = root_restart_plan(&spec, &r, &in);
+      CHECK(p.action == (k == f ? root_restart_quarantine : root_restart_hold));
+      r = p.next;
+      in.now_ticks += 1;
+    }
+    CHECK(r.state == root_child_quarantined);
+    r = root_slot_reclaim(&r);
+    CHECK(r.state == root_child_stopped);
+    /* A leak apart: never quarantined while lifetime lasts (f > 1), or
+     * quarantined at every fault (f == 1), then gone at the ceiling. */
+    unsigned int held = 0;
+    unsigned int quarantined = 0;
+    unsigned int gave_up = 0;
+    for (unsigned int k = 0; k < 20; k++) {
+      in.now_ticks += 100;
+      const root_restart_plan_result p = root_restart_plan(&spec, &r, &in);
+      switch (p.action) {
+      case root_restart_hold:
+        held++;
+        r = p.next;
+        break;
+      case root_restart_quarantine:
+        quarantined++;
+        r = root_slot_reclaim(&p.next);
+        break;
+      case root_restart_giveup_budget_exhausted:
+        gave_up++;
+        r = p.next;
+        break;
+      case root_restart_ignore_gone:
+        r = p.next;
+        break;
+      default:
+        CHECK(false);
+        break;
+      }
+    }
+    CHECK_EQ_U64(held, f == 1 ? 0 : 10 - f);
+    CHECK_EQ_U64(quarantined, f == 1 ? 10 - f : 0);
+    CHECK_EQ_U64(gave_up, 1);
+    CHECK(r.state == root_child_gone);
+  }
+}
+
+static const char *const slot_state_names[] = {
+    [root_child_live] = "live",
+    [root_child_gone] = "gone",
+    [root_child_stopped] = "stopped",
+    [root_child_quarantined] = "quarantined",
+};
+
+static const char *const slot_action_names[] = {
+    [root_restart_giveup_budget_exhausted] = "giveup_budget",
+    [root_restart_giveup_no_entry] = "giveup_no_entry",
+    [root_restart_ignore_gone] = "ignore_gone",
+    [root_restart_hold] = "hold",
+    [root_restart_quarantine] = "quarantine",
+};
+
+static void slot_record_fields(FILE *out, const root_child_record *r) {
+  fprintf(out, "state=%s lifetime=%u window=%u valid=%d since=%llu",
+          slot_state_names[r->state], r->lifetime_count, r->window_count,
+          r->last_charge_valid, (unsigned long long)r->last_charge_ticks);
+}
+
+/* Every grid case of test_slot_window as one line: the record, the inputs
+ * (the ceiling already applied, so the model needs no spec), then the plan
+ * and the reclaim of the input record. apps/chryso_core's
+ * prop_root_slot_window replays every line through chryso_root_policy. */
+static bool emit_slot_window(const char *dir) {
+  char path[512] = {};
+  const int n = snprintf(path, sizeof path, "%s/slot_window.txt", dir);
+  if (n < 0 || (size_t)n >= sizeof path) {
+    return false;
+  }
+  FILE *out = fopen(path, "w");
+  if (out == nullptr) {
+    return false;
+  }
+  root_spec_state spec = {};
+  root_spec_init(&spec);
+  fprintf(out, "slot-window 1 count %zu\n", grid_count);
+  for (size_t i = 0; i < grid_count; i++) {
+    root_child_record r = {};
+    root_restart_inputs in = {};
+    grid_case(i, &r, &in);
+    const root_restart_plan_result got = root_restart_plan(&spec, &r, &in);
+    const root_child_record back = root_slot_reclaim(&r);
+    fputs("case ", out);
+    slot_record_fields(out, &r);
+    fprintf(out, " ceiling=%u entry=%d faults=%u leak=%llu clock=%d now=%llu",
+            root_restart_ceiling(&spec, &in), in.entry != 0, in.window.faults,
+            (unsigned long long)in.window.leak_ticks, in.clock_available,
+            (unsigned long long)in.now_ticks);
+    fprintf(out, " | action=%s ", slot_action_names[got.action]);
+    slot_record_fields(out, &got.next);
+    fputs(" | reclaim ", out);
+    slot_record_fields(out, &back);
+    fputc('\n', out);
+  }
+  return fclose(out) == 0;
 }
 
 /* One trace per seed: the constants, then each step's inputs and outputs.
@@ -1194,7 +1411,7 @@ static bool emit_traces(const char *dir) {
     return false;
   }
   fprintf(manifest, "root-traces 1\ncount %u\n", trace_count);
-  return fclose(manifest) == 0;
+  return fclose(manifest) == 0 && emit_slot_window(dir);
 }
 
 int main(int argc, char **argv) {
@@ -1208,7 +1425,8 @@ int main(int argc, char **argv) {
   test_cap();
   test_unmapped_identity();
   test_timed_selector();
-  test_slot_hold();
+  test_slot_window();
+  test_slot_window_runs();
 
   cover = (coverage){};
   run_property("identity", model_holds, UINT64_C(0x6a09e667f3bcc908), true,

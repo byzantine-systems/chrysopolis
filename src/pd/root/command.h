@@ -16,16 +16,21 @@
  *   RESTART_CHILD  preconditioned  already_done  stale    already_done
  *   START_SLOT     preconditioned  already_done  stale    already_done
  *   STOP_CHILD     preconditioned  already_done  stale    already_done
+ *   RECLAIM_SLOT   preconditioned  already_done  stale    already_done
  *   RESUME_CHILD   refused
- *   RECLAIM_SLOT   refused
  *
  * START_SLOT {slot, root_generation, seq, generation} runs a stopped slot
  * as a new incarnation. generation must be newer than the slot's: a start at
  * the same or an older one is stale, so one generation is never issued twice.
  * STOP_CHILD {slot, root_generation, seq, generation} stops a running slot,
  * and only the incarnation the caller observed: another generation is stale.
- * Neither charges the slot's fault budget. A stale reply carries
- * {root_generation, seq, the slot's generation, 0}.
+ * RECLAIM_SLOT {slot, root_generation, seq, generation} returns a
+ * quarantined slot to stopped, and only at the generation it was quarantined
+ * at: another is stale, and a slot that is not quarantined is refused. None of
+ * the three charges the slot's fault budget; a reclaim empties its window and
+ * leaves lifetime_count as it was. A START_SLOT of a quarantined slot is
+ * refused. A stale reply carries {root_generation, seq, the slot's generation,
+ * 0}.
  *
  * The fence is the published status seq: a completed command publishes, so
  * the seq it observed never matches again. Only the last completed command
@@ -48,6 +53,8 @@ typedef enum : uint8_t {
   root_command_start_slot,
   /* Stop slot decision.child's running incarnation. */
   root_command_stop_slot,
+  /* Return quarantined slot decision.child to stopped (root_slot_reclaim). */
+  root_command_reclaim_slot,
 } root_command_action;
 
 /* The bucket's refill machine. running accrues tokens from clock samples;
@@ -91,7 +98,7 @@ typedef struct {
   uint64_t seq;
   bool publishing;
   /* Children present in this image, those RESTART_CHILD may address, and
-   * the pool slots START_SLOT and STOP_CHILD may. */
+   * the pool slots START_SLOT, STOP_CHILD and RECLAIM_SLOT may. */
   uint64_t present_mask;
   uint64_t driver_mask;
   uint64_t slot_mask;

@@ -12,7 +12,9 @@ restart path is reached often.
     prop_only_accepted_commands_act/0,
     prop_tallies_add_up/0,
     prop_one_generation_one_start/0,
-    prop_stop_names_the_incarnation/0
+    prop_stop_names_the_incarnation/0,
+    prop_reclaim_names_the_quarantine/0,
+    prop_no_start_while_quarantined/0
 ]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
@@ -22,6 +24,7 @@ restart path is reached often.
 -define(DRIVERS, 16#0f).
 -define(START, 3).
 -define(STOP, 4).
+-define(RECLAIM, 6).
 %% Slots 6..9, present only in slot_view/0.
 -define(SLOTS, 16#3c0).
 
@@ -80,7 +83,8 @@ prop_only_accepted_commands_act() ->
                     none -> true;
                     {restart, _} -> Op =:= ?RESTART;
                     {start_slot, _, _} -> Op =:= ?START;
-                    {stop_slot, _} -> Op =:= ?STOP
+                    {stop_slot, _} -> Op =:= ?STOP;
+                    {reclaim_slot, _} -> Op =:= ?RECLAIM
                 end,
             collect(Result, Matches andalso (Action =:= none orelse Result =:= ok))
         end
@@ -129,6 +133,86 @@ prop_stop_names_the_incarnation() ->
             end
         end
     ).
+
+%% A reclaim acts only on a quarantined slot and only at its own generation;
+%% on a slot in any other state it is refused.
+prop_reclaim_names_the_quarantine() ->
+    ?FORALL(
+        {Slot, State, Held, Asked},
+        {integer(6, 9), oneof([quarantined, stopped, live]), integer(1, 5), generation_menu()},
+        begin
+            View = put_record(slot_view(), Slot, #{
+                state => State, lifetime => 3, slot_generation => Held
+            }),
+            {D, _} = chryso_root_command:decide(
+                chryso_root_command:new(bucket()),
+                View,
+                ?RECLAIM,
+                slot_args(View, Slot, Asked),
+                1000,
+                true
+            ),
+            Got = maps:with([result, action], D),
+            collect(
+                {State, Asked =:= Held},
+                case {State, Asked =:= Held} of
+                    {quarantined, true} -> Got =:= #{result => ok, action => {reclaim_slot, Slot}};
+                    {quarantined, false} -> Got =:= #{result => stale, action => none};
+                    _ -> Got =:= #{result => refused, action => none}
+                end
+            )
+        end
+    ).
+
+%% Over any sequence of starts, stops and reclaims with running slots
+%% quarantined at random, no start acts on a quarantined slot, and a reclaim
+%% is the only way out of quarantine.
+prop_no_start_while_quarantined() ->
+    ?FORALL(
+        Calls,
+        list(
+            frequency([
+                {4, {oneof([?START, ?STOP, ?RECLAIM]), integer(6, 10), generation_menu()}},
+                {1, {quarantine, integer(6, 9)}}
+            ])
+        ),
+        begin
+            {View, Ok} = lists:foldl(fun quarantine_call/2, {slot_view(), true}, Calls),
+            Held = [C || C := #{state := quarantined} <- maps:get(records, View)],
+            Reclaims = length([x || {?RECLAIM, _, _} <- Calls]),
+            aggregate([{quarantined_at_end, Held =/= []}, {reclaims, min(Reclaims, 3)}], Ok)
+        end
+    ).
+
+quarantine_call({quarantine, Slot}, {View, Ok}) ->
+    case maps:get(Slot, maps:get(records, View)) of
+        #{state := live} = R -> {put_record(View, Slot, R#{state := quarantined}), Ok};
+        _ -> {View, Ok}
+    end;
+quarantine_call({Op, Slot, Gen}, {View, Ok}) ->
+    {D, _} = chryso_root_command:decide(
+        chryso_root_command:new(bucket()), View, Op, slot_args(View, Slot, Gen), 1000, true
+    ),
+    Records = maps:get(records, View),
+    case maps:get(action, D) of
+        {start_slot, C, G} ->
+            #{state := Was} = R = maps:get(C, Records),
+            {
+                bump(put_record(View, C, R#{state := live, slot_generation => G})),
+                Ok andalso Was =:= stopped
+            };
+        {stop_slot, C} ->
+            R = maps:get(C, Records),
+            {bump(put_record(View, C, R#{state := stopped})), Ok};
+        {reclaim_slot, C} ->
+            #{state := Was} = R = maps:get(C, Records),
+            {
+                bump(put_record(View, C, chryso_root_policy:reclaim(R))),
+                Ok andalso Was =:= quarantined
+            };
+        none ->
+            {View, Ok}
+    end.
 
 %% Every call adds one to exactly one tally, through frame and decide.
 prop_tallies_add_up() ->

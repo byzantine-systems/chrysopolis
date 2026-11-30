@@ -229,6 +229,14 @@ test "pool counts, budgets, rates and page sizes are bounded" {
     try expectInvalid(bad, "pool.classes[0].stack_size", "stack size is a nonzero page multiple");
 
     bad = system.values;
+    bad.pool.slot_window.faults = 0;
+    try expectInvalid(bad, "pool.slot_window", "a slot window has faults and a length");
+
+    bad = system.values;
+    bad.pool.slot_window.window_ms = 0;
+    try expectInvalid(bad, "pool.slot_window", "a slot window has faults and a length");
+
+    bad = system.values;
     bad.control.hard_budget_max = bad.restart.beam_budget - 1;
     try expectInvalid(bad, "control.hard_budget_max", "hard limit covers driver and BEAM budgets");
 

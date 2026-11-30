@@ -88,6 +88,8 @@ pub const RootControlKind = enum(u32) {
     start_slot = 3,
     // An accepted STOP_CHILD of a pool slot: b = the generation it stopped.
     stop_slot = 4,
+    // An accepted RECLAIM_SLOT: b = the generation of the slot it reclaimed.
+    reclaim_slot = 5,
 };
 
 /// `RootEvent.detail` of a `spec_reject` event: why Root did not apply the
@@ -330,7 +332,10 @@ pub const RequestState = enum(u8) {
 /// `complete` is a completion other than `cancelled`, `complete_cancelled`
 /// the worker's `cancelled` answer to a CANCEL the BEAM published. `cancel`
 /// settles a request the worker never saw, `expire` one whose deadline
-/// passed while queued, and `lose` the loss of the slot.
+/// passed while queued, and `lose` the loss of the slot. `withdraw` settles
+/// a published request the worker's final `request_ack` stopped below: the
+/// worker publishes its ack before any effect of an entry, so one past its
+/// last ack never ran.
 pub const RequestEvent = enum(u8) {
     publish = 1,
     publish_taken = 2,
@@ -340,6 +345,7 @@ pub const RequestEvent = enum(u8) {
     cancel = 6,
     expire = 7,
     lose = 8,
+    withdraw = 9,
 };
 
 pub const RequestTransition = struct {
@@ -364,6 +370,7 @@ pub const request_transitions = [_]RequestTransition{
     .{ .from = .published, .to = .completed, .event = .complete },
     .{ .from = .published, .to = .cancelled, .event = .complete_cancelled },
     .{ .from = .published, .to = .unknown, .event = .lose },
+    .{ .from = .published, .to = .cancelled, .event = .withdraw },
     .{ .from = .active, .to = .completed, .event = .complete },
     .{ .from = .active, .to = .cancelled, .event = .complete_cancelled },
     .{ .from = .active, .to = .unknown, .event = .lose },
@@ -680,11 +687,13 @@ pub const SpecPage = extern struct {
 // while publication is stopped. RESTART_CHILD: values {RootEventKind of the
 // outcome, RootGiveupReason or 0, lifetime_count, seq after publication}.
 // START_SLOT: args {slot, root_generation, seq, generation}; runs a stopped
-// slot at a generation newer than its own, never charging its fault budget.
-// STOP_CHILD: the same args with the slot's running generation; stops that
-// incarnation only. Both reply {slot generation, seq after publication,
-// lifetime_count, 0}, and stale {root_generation, seq, slot generation, 0}.
-// RESUME_CHILD and RECLAIM_SLOT are refused. Every well-formed request
+// slot at a generation newer than its own, never charging its fault budget,
+// and is refused on a quarantined slot. STOP_CHILD: the same args with the
+// slot's running generation; stops that incarnation only. RECLAIM_SLOT: the
+// same args with a quarantined slot's generation; returns it to stopped,
+// clearing its fault window and leaving lifetime_count as it was. All three
+// reply {slot generation, seq after publication, lifetime_count, 0}, and
+// stale {root_generation, seq, slot generation, 0}. RESUME_CHILD is refused. Every well-formed request
 // spends a rate token; an empty bucket answers rate_limited.
 pub const CtlCommand = extern struct {
     magic: u64,

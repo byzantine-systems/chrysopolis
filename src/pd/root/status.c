@@ -49,6 +49,8 @@ static uint8_t wire_state(root_child_state state) {
     return chryso_root_child_wire_state_live;
   case root_child_stopped:
     return chryso_root_child_wire_state_stopped;
+  case root_child_quarantined:
+    return chryso_root_child_wire_state_quarantined;
   case root_child_gone:
     break;
   }
