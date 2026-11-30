@@ -32,6 +32,14 @@ before its message is sent and the time it waits in the mailbox counts. A caller
 to the dispatcher, which still settles it and gives its place back; a late
 reply to a dead caller is dropped by the runtime.
 
+**Settles (B6.10).** The slot lifecycle's `{settle, K, G}` is answered
+only when the core emits `{settled, K, G}`, so the lifecycle commits no
+newer generation before every request of the faulted slot has its answer
+(law F1). The core's `{settle_read, K, G}` is a completions read sent at
+once, whose answer alone may settle the slot, so the ack it decides by was
+read after the fault was known. A read that fails settles nothing; the
+lifecycle asks again, and its own deadline bounds the wait.
+
 Counters (`stats/0`): `offered` (every call), `pending_refused` (refused
 by the bound), `down` (the dispatcher was not running), and the core's
 tallies. Law: once quiet, `offered = pending_refused + down + core
@@ -76,6 +84,8 @@ how often completions and routes are read, and where routes come from.
     callers := #{pos_integer() => gen_server:from()},
     requests := gen_server:request_id_collection(),
     timers := #{pos_integer() => reference()},
+    %% The lifecycle's one waiting settle per slot: its generation and caller.
+    settles := #{non_neg_integer() => {pos_integer(), gen_server:from()}},
     reading := boolean(),
     router := none | {pid(), reference()},
     routes := fun(() -> [chryso_route:route()]),
@@ -202,6 +212,7 @@ init(#{max_pending := Max, drain_ms := Drain, routes_ms := RoutesMs, routes := S
         callers => #{},
         requests => gen_server:reqids_new(),
         timers => #{},
+        settles => #{},
         reading => false,
         router => none,
         routes => Source,
@@ -226,6 +237,14 @@ handle_call({Kind, K, G}, _From, D) when
     %% From the slot lifecycle: drain slot K at G, or, past the drain's
     %% deadline, abandon what it holds there.
     {reply, ok, feed({Kind, K, G}, D)};
+handle_call({settle, K, G}, From, #{settles := Settles} = D) when
+    is_integer(K), K >= 0, is_integer(G), G > 0
+->
+    %% From the slot lifecycle: K faulted at G. Answered once settled. One
+    %% waiter per slot: a repeat replaces the caller it repeats (that one has
+    %% passed its deadline), and a newer generation supersedes an older one,
+    %% so a settle that never completes holds nothing for long.
+    {noreply, feed({settle, K, G}, D#{settles := Settles#{K => {G, From}}})};
 handle_call(stats, _From, #{counters := Counters, core := Core} = D) ->
     #{tallies := T} = chryso_dispatch_core:view(Core),
     Stats = #{
@@ -303,6 +322,10 @@ answered({probed, K, G}, Response, D) ->
     feed({probed, K, G, port_answer(Response)}, D);
 answered({acked, K, G}, Response, D) ->
     feed({acked, K, G, port_answer(Response)}, D);
+answered({settle_read, K, G}, {reply, Windows}, D) when is_map(Windows) ->
+    feed({settle_window, K, G, maps:get(K, Windows, none)}, D);
+answered({settle_read, _K, _G}, _Error, D) ->
+    D;
 answered({drained, _K, _G}, _Response, D) ->
     %% The fleet admitted or refused the notice; a lost one leaves the slot
     %% draining until its deadline fences it, which is the failure path.
@@ -344,6 +367,16 @@ perform({ack, K, G, Seq}, D) ->
 perform({drained, K, G}, D) ->
     %% The drain's gate opened: tell the slot lifecycle, without waiting.
     send({chryso_pool_fleet, {intent, {drain_complete, K, G}}}, {drained, K, G}, D);
+perform({settle_read, K, G}, D) ->
+    send(chryso_pool_port:completions_request(), {settle_read, K, G}, D);
+perform({settled, K, G}, #{settles := Settles} = D) ->
+    case Settles of
+        #{K := {G, From}} ->
+            gen_server:reply(From, ok),
+            D#{settles := maps:remove(K, Settles)};
+        #{} ->
+            D
+    end;
 perform({deadline, Id, At}, #{timers := T} = D) ->
     Epoch = persistent_term:get({?MODULE, epoch}),
     Ref = erlang:start_timer(At + Epoch, self(), {deadline, Id}, [{abs, true}]),

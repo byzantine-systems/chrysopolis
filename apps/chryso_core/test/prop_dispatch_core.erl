@@ -29,13 +29,22 @@ Every law is checked after every step:
 | G1 gate | drained reported on the fence alone | prop_dispatch_laws (g1) |
 | G3 fence | work published after the DRAIN | prop_dispatch_laws (g3) |
 | G3 admission | a draining slot still chosen for new work | prop_dispatch_laws (g3b) |
+| F2 terminality | a request the worker took answered `{retry, moved}` (the withdrawal at the head, not the final ack) | prop_dispatch_laws (f2) |
+| F2 terminality | a lost publish answered `{retry, moved}` (`pin_lost/1` skipped) | prop_dispatch_laws (f2) |
+| F2 every answer | a settle that leaves a request of the slot waiting | prop_dispatch_laws (f2) |
+| F3 old effects inert | the generation not compared on a window | prop_an_old_page_answers_nothing |
+
+A fault stops a slot's worker, whose last ack is then final, and tells the
+core to settle the slot; the core's `settle_read` is answered with that
+worker's window (sometimes lost or torn). A read now and then reports the
+previous generation's worker, which must answer nothing.
 
 `prop_every_answer_is_reached` guards against vacuity: each answer kind and
 each effect kind occurs across the generated histories.
 """.
 -include_lib("proper/include/proper.hrl").
 
--export([prop_dispatch_laws/0, prop_every_answer_is_reached/0]).
+-export([prop_dispatch_laws/0, prop_every_answer_is_reached/0, prop_an_old_page_answers_nothing/0]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
 -define(CLASSES, #{0 => 0, 1 => 0, 2 => 1, 3 => 1}).
@@ -64,11 +73,56 @@ action() ->
         {2, {tick, oneof([0, 3, 40, 2000])}},
         {2, {drain, range(0, 3)}},
         {2, drain_queued},
-        {1, {abandon, range(0, 3)}}
+        {1, {abandon, range(0, 3)}},
+        {1, {fault, range(0, 3)}},
+        {1, fault_busy},
+        {1, fault_lost},
+        {1, {read_old, range(0, 3)}}
     ]).
 
+%% Mostly single actions; now and then the aimed run a lost publish needs:
+%% the publish answered lost after it applied, the worker taking it, then a
+%% fault of that slot.
+step_or_run() ->
+    frequency([
+        {12, ?LET(A, action(), [A])},
+        {1, exactly([lost_applied, {work_all, 4}, fault_lost])},
+        %% Aimed: a request that fails on the worker and is read back, so a
+        %% failing completion's answer is met in every batch.
+        {1,
+            exactly([
+                {routes, 15},
+                {submit, 0, 3, <<9, 9>>},
+                {answer, 0, 0},
+                {work, 0, 4, 8},
+                {work, 1, 4, 8},
+                {read, 0, 5},
+                {read, 1, 5}
+            ])}
+    ]).
+
+%% After a reset, request ids start over: a new request is published to
+%% slot 0 and the old workers' pages are read, whose completions carry the
+%% same ids (law F3).
+reset_tail(false) ->
+    [];
+reset_tail(true) ->
+    [reset_beam, {submit, 0, 3, <<1, 2>>}, {answer, 0, 0}, {read_old, 0}, {read_old, 1}].
+
+%% A quarter of the histories have one BEAM reset somewhere in them.
 plan() ->
-    ?SIZED(S, resize(S * 3, list(action()))).
+    ?SIZED(
+        S,
+        ?LET(
+            {Before, After, Reset},
+            {
+                resize(S * 2, list(step_or_run())),
+                resize(S, list(step_or_run())),
+                frequency([{3, false}, {1, true}])
+            },
+            lists:append(Before) ++ reset_tail(Reset) ++ lists:append(After)
+        )
+    ).
 
 %% --- the simulated pool -----------------------------------------------------------
 
@@ -83,6 +137,8 @@ world(Config) ->
         routed => [],
         gens => #{K => 1 || K := _ <- ?CLASSES},
         devices => #{K => device(1) || K := _ <- ?CLASSES},
+        %% Each slot's device before its last move.
+        old => #{},
         out => [],
         armed => [],
         replied => #{},
@@ -102,7 +158,12 @@ device(G) ->
         cack => 0,
         done => #{},
         draining => false,
-        owed => none
+        owed => none,
+        %% Work taken but not finished: answered on a later turn, as the
+        %% worker runs a job after its acceptance (W1).
+        queue => [],
+        %% Root holds the worker stopped: it takes and publishes nothing more.
+        stopped => false
     }.
 
 routes(#{routed := Routed, gens := Gens}) ->
@@ -142,15 +203,91 @@ input({read, K, Var}, #{devices := Ds, gens := Gens} = W) ->
         }},
         W
     };
+input({read_old, K}, #{old := Old} = W) ->
+    %% The previous generation's worker and its completions, as a page read
+    %% across a move or a BEAM reset shows them (law F3).
+    case Old of
+        #{K := #{g := OG} = D} ->
+            {
+                {window, K, #{
+                    window => window(D),
+                    request_ack => maps:get(taken, D),
+                    worker_generation => OG
+                }},
+                W
+            };
+        #{} ->
+            none
+    end;
+input(fault_busy, #{model := M} = W) ->
+    %% Aimed: fault a slot holding work the worker may have taken.
+    #{slots := Slots} = chryso_dispatch_core:view(M),
+    case
+        lists:sort([
+            K
+         || K := #{ledger := #{requests := Rs}} <- Slots,
+            lists:any(fun(S) -> S =:= published orelse S =:= active end, maps:values(Rs))
+        ])
+    of
+        [] -> none;
+        [K | _] -> input({fault, K}, W)
+    end;
+input(fault_lost, #{model := M} = W) ->
+    %% Aimed: fault a slot whose last work publish is unanswered or lost.
+    #{slots := Slots} = chryso_dispatch_core:view(M),
+    case
+        lists:sort([
+            K
+         || K := #{out := {Phase, work, _}} <- Slots,
+            Phase =:= publish orelse Phase =:= probe orelse Phase =:= retry
+        ])
+    of
+        [] -> none;
+        [K | _] -> input({fault, K}, W)
+    end;
+input(lost_applied, #{out := Out} = W) ->
+    case [E || {publish, _, _, #{kind := work}} = E <- Out] of
+        [] -> none;
+        [Effect | _] -> answer(Effect, 6, W#{out := lists:delete(Effect, Out)})
+    end;
+input({work_all, N}, W) ->
+    {none, lists:foldl(fun(K, Acc) -> work(K, N, 5, Acc) end, W, lists:seq(0, 3))};
+input(reset_beam, #{config := Config, now := Now, gens := Gens, devices := Ds, old := Old} = W) ->
+    %% A BEAM reset: a fresh dispatcher whose ids start over, every slot
+    %% committed again at a newer generation, the old workers' pages (and
+    %% their completions) still readable (law F3).
+    Moved = #{K => G + 1 || K := G <- Gens},
+    Fresh = chryso_dispatch_core:new(Config, Now),
+    W1 = W#{
+        model := Fresh,
+        base := Fresh,
+        next_id := 1,
+        out := [],
+        armed := [],
+        replied := #{},
+        drained_pub := #{},
+        inputs := [],
+        effects := [],
+        gens := Moved,
+        devices := #{K => device(G) || K := G <- Moved},
+        old := maps:merge(Old, Ds),
+        routed := lists:seq(0, 3)
+    },
+    %% The restarted fleet brings every slot back at its new generation.
+    {{routes, routes(W1)}, W1};
+input({fault, K}, #{devices := Ds, gens := Gens} = W) ->
+    #{K := D} = Ds,
+    {{settle, K, maps:get(K, Gens)}, W#{devices := Ds#{K := D#{stopped := true}}}};
 input({routes, Mask}, W) ->
     Routed = [K || K <- lists:seq(0, 3), Mask band (1 bsl K) =/= 0],
     W1 = W#{routed := Routed},
     {{routes, routes(W1)}, W1};
-input({move, K}, #{gens := Gens, devices := Ds, routed := Routed} = W) ->
+input({move, K}, #{gens := Gens, devices := Ds, routed := Routed, old := Old} = W) ->
     G = maps:get(K, Gens) + 1,
     W1 = W#{
         gens := Gens#{K := G},
         devices := Ds#{K := device(G)},
+        old := Old#{K => maps:get(K, Ds)},
         routed := lists:usort([K | Routed])
     },
     {{routes, routes(W1)}, W1};
@@ -207,6 +344,26 @@ answer({publish, K, G, Entry}, Var, #{devices := Ds} = W) ->
         true ->
             {{published, K, G, Id, {refused, not_stopped, T}}, W}
     end;
+answer({settle_read, K, G}, Var, #{devices := Ds, gens := Gens} = W) ->
+    #{K := D} = Ds,
+    case Var of
+        9 ->
+            {none, W};
+        _ ->
+            Window =
+                case Var of
+                    0 -> torn;
+                    _ -> window(D)
+                end,
+            {
+                {settle_window, K, G, #{
+                    window => Window,
+                    request_ack => maps:get(taken, D),
+                    worker_generation => maps:get(K, Gens)
+                }},
+                W
+            }
+    end;
 answer({hint, K, G}, Var, #{devices := Ds} = W) ->
     #{K := #{g := DG, head := H}} = Ds,
     if
@@ -236,6 +393,14 @@ work(K, N, Var, #{devices := Ds} = W) ->
     #{K := D} = Ds,
     W#{devices := Ds#{K := take(N, Var, D)}}.
 
+take(_N, _Var, #{stopped := true} = D) ->
+    D;
+take(N, Var, #{queue := [Id | Rest], comps := Cs, cack := CA, done := Done} = D) when
+    N > 0, length(Cs) - CA < ?CAPACITY
+->
+    %% A job taken on an earlier turn finishes first.
+    C = {Id, work, ok, <<Id:32>>},
+    take(N - 1, Var, D#{queue := Rest, comps := Cs ++ [C], done := Done#{Id => true}});
 take(N, Var, #{owed := Id, comps := Cs, cack := CA} = D) when
     Id =/= none, length(Cs) - CA < ?CAPACITY
 ->
@@ -263,10 +428,18 @@ take(N, Var, #{entries := Es, taken := T, comps := Cs, cack := CA, done := Done}
             case Done of
                 #{Id := _} ->
                     take(N - 1, Var, D#{taken := Seq});
+                #{} when Var =:= 7 ->
+                    %% Accepted now, run later: the ack covers it, no
+                    %% completion yet.
+                    take(N - 1, Var, D#{
+                        taken := Seq,
+                        queue := maps:get(queue, D) ++ [Id],
+                        done := Done#{Id => true}
+                    });
                 #{} ->
                     Status =
                         case Var of
-                            8 -> bad_request;
+                            V when V =:= 6; V =:= 8 -> bad_request;
                             9 -> internal_error;
                             _ -> ok
                         end,
@@ -321,7 +494,8 @@ step(Input, #{model := M, out := Out, armed := Armed, inputs := Ins, effects := 
     After = chryso_dispatch_core:view(M1),
     New = [
         E
-     || E <- Effects, element(1, E) =/= reply, element(1, E) =/= deadline, element(1, E) =/= drained
+     || E <- Effects,
+        not lists:member(element(1, E), [reply, deadline, drained, settled])
     ],
     W1 = W#{
         model := M1,
@@ -361,7 +535,9 @@ check(Input, Effects, Before, After, W0, W1) ->
         {g1, fun() -> g1(Effects, W1) end},
         {g3, fun() -> g3(Effects, W0) end},
         {g3b, fun() -> g3b(Input, Before, After) end},
-        {g4, fun() -> g4(Effects, After) end}
+        {g4, fun() -> g4(Effects, After) end},
+        {f2, fun() -> f2(Input, Effects, Before, After, W0) end},
+        {f3, fun() -> f3(Input, Effects, Before) end}
     ],
     case [Law || {Law, F} <- Checks, not F()] of
         [] -> ok;
@@ -422,6 +598,7 @@ d3(Input, Effects, Before, #{slots := Slots}) ->
                                 {true, _} -> moved;
                                 {false, {drain, K, _}} -> draining;
                                 {false, {abandon, K, _}} -> draining;
+                                {false, {settle_window, K, _, _}} -> moved;
                                 _ -> Cause0
                             end,
                         case Rs of
@@ -442,6 +619,7 @@ d3(Input, Effects, Before, #{slots := Slots}) ->
 expected({completed, ok, R}, _) -> {answer, {ok, R}};
 expected({completed, S, R}, _) -> {answer, {failed, S, R}};
 expected(expired, Cause) when Cause =/= moved, Cause =/= draining -> {answer, expired};
+expected(cancelled, moved) -> {answer, {retry, moved}};
 expected(cancelled, deadline) -> {answer, expired};
 expected(cancelled, _) -> {answer, cancelled};
 expected(unknown, _) -> {answer, unknown};
@@ -556,6 +734,59 @@ g4(Effects, #{waiting := Waiting}) ->
         Effects
     ).
 
+%% F2: a settle answers every request of the slot at its generation, by
+%% where it stood in the stopped worker's journal: success only with a
+%% completion, `{retry, moved}` only for one the final ack never reached.
+f2({settle_window, K, G, _}, Effects, #{waiting := Before}, #{waiting := After}, #{devices := Ds}) ->
+    case lists:member({settled, K, G}, Effects) of
+        false ->
+            true;
+        true ->
+            #{K := #{entries := Es, taken := T, comps := Cs, g := DG}} = Ds,
+            Ours = [Id || Id := #{slot := S, generation := Gen} <- Before, S =:= K, Gen =:= G],
+            Answered = lists:all(
+                fun
+                    ({reply, Id, Answer}) ->
+                        case lists:member(Id, Ours) of
+                            false -> true;
+                            true -> f2_answer(Answer, Id, Es, T, Cs, DG =:= G)
+                        end;
+                    (_) ->
+                        true
+                end,
+                Effects
+            ),
+            Left = [Id || Id := #{slot := S, generation := Gen} <- After, S =:= K, Gen =:= G],
+            Answered andalso Left =:= []
+    end;
+f2(_Input, _Effects, _Before, _After, _W) ->
+    true.
+
+f2_answer({ok, _}, Id, _Es, _T, Cs, _Same) ->
+    lists:keymember(Id, 1, Cs);
+f2_answer({failed, _, _}, Id, _Es, _T, Cs, _Same) ->
+    lists:keymember(Id, 1, Cs);
+f2_answer({retry, moved}, Id, Es, T, _Cs, true) ->
+    %% Never taken: not in the journal, or past the worker's final ack.
+    case [Seq || {Seq, work, I} <- Es, I =:= Id] of
+        [] -> true;
+        Seqs -> lists:min(Seqs) > T
+    end;
+f2_answer(_Answer, _Id, _Es, _T, _Cs, _Same) ->
+    true.
+
+%% F3: a window from a worker at a generation the slot's ledger does not
+%% follow, with that worker's completions, answers nothing.
+f3({window, K, #{worker_generation := WG}}, Effects, #{slots := Slots}) ->
+    case Slots of
+        #{K := #{ledger := #{generation := G}}} when WG =/= G ->
+            [x || {reply, _, _} <- Effects] =:= [];
+        #{} ->
+            true
+    end;
+f3(_Input, _Effects, _Before) ->
+    true.
+
 %% --- properties -------------------------------------------------------------------
 
 prop_dispatch_laws() ->
@@ -577,6 +808,53 @@ prop_dispatch_laws() ->
         end
     ).
 
+%% F3, directed: after a BEAM reset request ids start over, so a page from
+%% the previous generation's worker can carry a completion whose id names a
+%% request now in flight at the new generation. It answers nothing; the same
+%% completion at the request's own generation answers it, so the case is
+%% live.
+prop_an_old_page_answers_nothing() ->
+    ?FORALL(
+        {Payload, Status, Old},
+        {binary(4), oneof([ok, bad_request, internal_error]), range(1, 3)},
+        begin
+            New = Old + 1,
+            Config = #{slot_max => 13, keep => 8, burst => 64, window => 1000},
+            M0 = chryso_dispatch_core:new(Config, 1000),
+            Route = [#{slot => 0, class => 0, generation => New}],
+            {_, M1} = chryso_dispatch_core:step({routes, Route}, M0),
+            Request = #{workload => 1, payload => <<1, 2>>},
+            {_, M2} = chryso_dispatch_core:step({submit, 1, 0, Request, 100000, 1000}, M1),
+            {_, M3} = chryso_dispatch_core:step({published, 0, New, 1, {ok, 1}}, M2),
+            Window = fun(G) ->
+                {window, 0, #{
+                    window => #{
+                        generation => G,
+                        head => 1,
+                        entries => [
+                            {1, #{
+                                request_id => 1,
+                                workload_id => 1,
+                                kind => work,
+                                status => Status,
+                                payload => Payload
+                            }}
+                        ]
+                    },
+                    request_ack => 1,
+                    worker_generation => G
+                }}
+            end,
+            {Stale, _} = chryso_dispatch_core:step(Window(Old), M3),
+            {Own, _} = chryso_dispatch_core:step(Window(New), M3),
+            ?WHENFAIL(
+                io:format("old page ~p~nown page ~p~n", [Stale, Own]),
+                [x || {reply, _, _} <- Stale] =:= [] andalso
+                    [x || {reply, 1, _} <- Own] =:= [x]
+            )
+        end
+    ).
+
 -define(WANTED, [
     {reply, ok},
     {reply, failed},
@@ -591,6 +869,8 @@ prop_dispatch_laws() ->
     {reply, retry, draining},
     {publish, drain},
     drained,
+    settle_read,
+    settled,
     {publish, work},
     {publish, cancel},
     hint,
@@ -604,7 +884,7 @@ prop_every_answer_is_reached() ->
         1,
         ?FORALL(
             Batch,
-            vector(200, {config(), resize(40, plan())}),
+            vector(300, {config(), resize(40, plan())}),
             begin
                 Seen = lists:foldl(
                     fun({C, P}, Acc) ->

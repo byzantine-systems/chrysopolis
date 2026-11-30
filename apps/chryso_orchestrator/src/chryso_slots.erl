@@ -17,7 +17,7 @@ Calls time out after 5 seconds. A slot whose controller is down answers
 
 -export([start_slot/2, slot_spec/2, operator_spec/1, fleet_spec/1, name/1, slots/1]).
 -export([status/0, describe/1, want/3, revive/1, deployed/2]).
--export([assign/2, release/1, reclaim/1, fleet/0, fleet_replay/0, ready_routes/1]).
+-export([assign/2, release/1, reclaim/1, pardon/1, fleet/0, fleet_replay/0, ready_routes/1]).
 -export_type([config/0, fleet_config/0]).
 
 -define(OPERATOR, chryso_pool_operator).
@@ -52,6 +52,10 @@ the pool degraded.
     disruption => [map()],
     %% How long a release's drain may take before the slot is fenced.
     drain_deadline_ms => pos_integer(),
+    %% How long a faulted slot waits for the dispatcher's settle.
+    settle_deadline_ms => pos_integer(),
+    %% Quarantines of one workload's slots before it is refused.
+    poison_budget => pos_integer() | infinity,
     start_deadline_ms := pos_integer(),
     backoff := chryso_backoff:config(),
     degraded_percent := 0..100
@@ -65,6 +69,8 @@ the pool degraded.
     resync_ms := pos_integer(),
     disruption => [map()],
     drain_deadline_ms => pos_integer(),
+    settle_deadline_ms => pos_integer(),
+    poison_budget => pos_integer() | infinity,
     atom() => term()
 }.
 
@@ -127,10 +133,12 @@ fleet_spec(#{layout := #{classes := Classes, child_base := Base}} = Config) ->
             life => #{
                 start_deadline_ms => maps:get(start_deadline_ms, Config),
                 drain_deadline_ms => maps:get(drain_deadline_ms, Config, 30000),
+                settle_deadline_ms => maps:get(settle_deadline_ms, Config, 5000),
                 command_ms => ?COMMAND_MS,
                 backoff => maps:get(backoff, Config)
             },
-            budgets => maps:get(disruption, Config, [#{limit => {count, 1}, window => always}])
+            budgets => maps:get(disruption, Config, [#{limit => {count, 1}, window => always}]),
+            poison_budget => maps:get(poison_budget, Config, 2)
         },
         adapter => chryso_slot_fleet_adapter,
         adapter_params => #{classes => Classes, child_base => Base},
@@ -142,7 +150,9 @@ fleet_spec(#{layout := #{classes := Classes, child_base := Base}} = Config) ->
 
 -doc """
 Place workload `Ref` (a 64-bit reference the worker sees) on the lowest
-unassigned slot of `Class`: `{assigned, K}`, or `{error, no_slot | conflict}`.
+unassigned slot of `Class`: `{assigned, K}`, or `{error, no_slot | conflict
+| poisoned}`, the last once `Ref`'s slots were quarantined the poison
+budget's times (`pardon/1` lifts it).
 The slot is ready only once Root runs it and its worker reports the
 identity committed for it (`fleet/0` shows when).
 """.
@@ -156,10 +166,18 @@ assign(Ref, Class) ->
 release(Ref) ->
     chryso_controller:intent(?FLEET, {release, Ref}, ?TIMEOUT).
 
--doc "Return quarantined slot `K` to unassigned.".
+-doc """
+Return quarantined slot `K` to unassigned: RECLAIM_SLOT goes to Root, and
+the slot is unassigned once Root's row shows it stopped.
+""".
 -spec reclaim(K :: non_neg_integer()) -> {reclaimed, non_neg_integer()} | {error, atom()}.
 reclaim(K) ->
     chryso_controller:intent(?FLEET, {reclaim, K}, ?TIMEOUT).
+
+-doc "Clear workload `Ref`'s quarantine tally, so it may be assigned again.".
+-spec pardon(Ref :: non_neg_integer()) -> pardoned | {error, atom()}.
+pardon(Ref) ->
+    chryso_controller:intent(?FLEET, {pardon, Ref}, ?TIMEOUT).
 
 -doc "Every slot's lifecycle view, or `unknown` when the fleet is down.".
 -spec fleet() -> #{non_neg_integer() => map()} | unknown.

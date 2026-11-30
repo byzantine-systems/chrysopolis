@@ -81,20 +81,23 @@ command_request(Ref, Child, Fence, At) ->
     {?NAME, {command, Ref, Child, Fence, At}}.
 
 -doc """
-The server and request to START (`start`) or STOP (`stop`) pool slot
-`Child` at slot generation `Gen`, fenced by Root's generation and status
+The server and request to START (`start`), STOP (`stop`) or RECLAIM
+(`reclaim`, a quarantined slot back to stopped) pool slot `Child` at slot
+generation `Gen`, fenced by Root's generation and status
 sequence, unless the monotonic millisecond `At` has passed when the port
 gets to it. The answer is an `answer()`, as for `command_request/4`.
 """.
 -spec slot_command_request(
     Ref :: term(),
-    Op :: start | stop,
+    Op :: start | stop | reclaim,
     Child :: non_neg_integer(),
     Fence :: #{root_generation := non_neg_integer(), seq := non_neg_integer()},
     Gen :: pos_integer(),
     At :: integer()
 ) -> {atom(), term()}.
-slot_command_request(Ref, Op, Child, Fence, Gen, At) when Op =:= start; Op =:= stop ->
+slot_command_request(Ref, Op, Child, Fence, Gen, At) when
+    Op =:= start; Op =:= stop; Op =:= reclaim
+->
     {?NAME, {slot_command, Ref, Op, Child, Fence, Gen, At}}.
 
 -doc """
@@ -158,7 +161,8 @@ handle_call(
             Opcode =
                 case Op of
                     start -> ?CHRYSO_PP_OPCODE_START_SLOT;
-                    stop -> ?CHRYSO_PP_OPCODE_STOP_CHILD
+                    stop -> ?CHRYSO_PP_OPCODE_STOP_CHILD;
+                    reclaim -> ?CHRYSO_PP_OPCODE_RECLAIM_SLOT
                 end,
             {reply, call(Opcode, [Child, RG, S, Gen], Ref, Child, State), State}
     end;

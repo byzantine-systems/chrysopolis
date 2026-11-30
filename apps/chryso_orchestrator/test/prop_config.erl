@@ -90,6 +90,9 @@ keys() ->
         pool_scan_ms,
         start_deadline_ms,
         pool_drain_deadline_ms,
+        pool_settle_deadline_ms,
+        pool_poison_budget,
+        pool_completions_ms,
         slot_backoff_ms,
         slot_budget,
         slot_window_ms,
@@ -120,6 +123,8 @@ bad(slot_backoff_ms) ->
     elements([{5, 4}, {0, 5}, {1, 16#100000000}, 100]);
 bad(slot_budget) ->
     elements([0, -1, many]);
+bad(pool_poison_budget) ->
+    elements([0, -1, many]);
 bad(hang_rounds) ->
     elements([1, 0, three]);
 bad(grace_rounds) ->
@@ -135,6 +140,8 @@ bad(K) when
     K =:= pool_resync_ms;
     K =:= start_deadline_ms;
     K =:= pool_drain_deadline_ms;
+    K =:= pool_settle_deadline_ms;
+    K =:= pool_completions_ms;
     K =:= slot_window_ms;
     K =:= class_period_us
 ->

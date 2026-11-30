@@ -43,6 +43,10 @@ class period fails naming `round_ms`.
     pool_scan_ms => 250,
     start_deadline_ms => 2000,
     pool_drain_deadline_ms => 30000,
+    pool_settle_deadline_ms => 5000,
+    pool_poison_budget => 2,
+    %% How often the dispatcher reads completion windows (chryso_dispatch).
+    pool_completions_ms => 20,
     slot_backoff_ms => {100, 5000},
     slot_budget => 5,
     slot_window_ms => 60000,
@@ -131,6 +135,9 @@ pool(#{pool := on} = C) ->
                 scan_ms => maps:get(pool_scan_ms, C),
                 start_deadline_ms => maps:get(start_deadline_ms, C),
                 drain_deadline_ms => maps:get(pool_drain_deadline_ms, C),
+                settle_deadline_ms => maps:get(pool_settle_deadline_ms, C),
+                poison_budget => maps:get(pool_poison_budget, C),
+                dispatch => #{drain_ms => maps:get(pool_completions_ms, C)},
                 backoff => #{
                     first_ms => First,
                     cap_ms => Cap,
@@ -169,6 +176,8 @@ valid(slot_backoff_ms, {First, Cap}) when ?IS_POS(First), ?IS_POS(Cap) ->
     First =< Cap andalso Cap =< 16#FFFFFFFF;
 valid(slot_budget, V) ->
     V =:= infinity orelse ?IS_POS(V);
+valid(pool_poison_budget, V) ->
+    V =:= infinity orelse ?IS_POS(V);
 valid(hang_rounds, V) when is_integer(V) ->
     V >= 2;
 valid(grace_rounds, V) when ?IS_NON_NEG(V) ->
@@ -181,7 +190,8 @@ valid(degraded_percent, V) when is_integer(V) ->
 valid(K, V) when
     (K =:= round_ms orelse K =:= round_deadline_ms orelse K =:= pool_resync_ms orelse
         K =:= start_deadline_ms orelse K =:= slot_window_ms orelse K =:= class_period_us orelse
-        K =:= pool_drain_deadline_ms),
+        K =:= pool_drain_deadline_ms orelse K =:= pool_settle_deadline_ms orelse
+        K =:= pool_completions_ms),
     ?IS_POS(V)
 ->
     true;

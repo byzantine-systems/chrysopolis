@@ -52,6 +52,7 @@ closed sets once.
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
 -define(PAGE, 4096).
+-define(IDENTITY, 64).
 -define(U64, 16#FFFFFFFFFFFFFFFF).
 -define(U32, 16#FFFFFFFF).
 
@@ -397,7 +398,8 @@ equal(Want, Got) ->
 decode(#{classes := Classes} = Layout, Pages, Rows) ->
     Pool = iolist_to_binary(
         [maps:get(K, Pages, <<0:(?PAGE * 8)>>) || K <- lists:seq(0, length(Classes) - 1)] ++
-            [<<0:(?PAGE * 8)>> || _ <- Classes]
+            [<<0:(?PAGE * 8)>> || _ <- Classes] ++
+            [<<0:(?IDENTITY * 8)>> || _ <- Classes]
     ),
     chryso_pool_page:slots(Pool, root_bytes(Layout, Rows), Layout).
 
@@ -489,7 +491,7 @@ closed(#{root := R, worker := W, stats := #{reject := Rej}}) ->
         (lists:member(W, [dormant, torn, invalid]) orelse is_map(W)) andalso
         is_atom(Rej).
 
-accepted_not_invalid(Pool, Got, N) when byte_size(Pool) =:= 2 * N * ?PAGE ->
+accepted_not_invalid(Pool, Got, N) when byte_size(Pool) =:= N * (2 * ?PAGE + ?IDENTITY) ->
     lists:all(
         fun(#{slot := K, worker := W, stats := #{reject := R}}) ->
             Page = binary:part(Pool, K * ?PAGE, ?PAGE),
@@ -649,7 +651,7 @@ rows(#{classes := Classes}) ->
     ).
 
 raw_pool(#{classes := Classes}) ->
-    binary(2 * length(Classes) * ?PAGE).
+    binary(length(Classes) * (2 * ?PAGE + ?IDENTITY)).
 
 %% Valid pages with a few bytes overwritten, so the checker sometimes
 %% accepts and sometimes rejects in every way.
@@ -658,8 +660,9 @@ mutated_pool(#{classes := Classes}) ->
         {Pages, Edits},
         {
             [?LET(H, header(K, C), encode(H)) || {K, C} <- lists:enumerate(0, Classes)] ++
-                [<<0:(?PAGE * 8)>> || _ <- Classes],
-            list({integer(0, 2 * length(Classes) * ?PAGE - 1), integer(0, 255)})
+                [<<0:(?PAGE * 8)>> || _ <- Classes] ++
+                [<<0:(?IDENTITY * 8)>> || _ <- Classes],
+            list({integer(0, length(Classes) * (2 * ?PAGE + ?IDENTITY) - 1), integer(0, 255)})
         },
         lists:foldl(
             fun({At, Byte}, Bin) ->
@@ -732,7 +735,7 @@ window_bytes(#{generation := G, head := Head, specs := Specs} = C) ->
 
 %% The window behind one status page, the only slot.
 one_window(Bytes) ->
-    [W] = chryso_pool_page:completions(<<0:(4096 * 8), Bytes/binary>>, 1),
+    [W] = chryso_pool_page:completions(<<0:(4096 * 8), Bytes/binary, 0:(?IDENTITY * 8)>>, 1),
     W.
 
 want_entries(#{specs := Specs} = C) ->

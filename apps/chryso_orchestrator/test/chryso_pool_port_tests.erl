@@ -141,7 +141,7 @@ refusals_and_answers_decode(_) ->
 
 every_read_takes_a_fresh_snapshot(_) ->
     _ = start_port(),
-    ok = pool_device_script:set(pool, <<0:(6 * 4096 * 8)>>),
+    ok = pool_device_script:set(pool, <<0:(3 * (2 * 4096 + 64) * 8)>>),
     _ = [request(chryso_pool_port:read_request(K)) || K <- [0, 1, 2, 1]],
     [
         ?_assertEqual(4, pool_device_script:count(read_pool)),
@@ -150,7 +150,7 @@ every_read_takes_a_fresh_snapshot(_) ->
 
 unreadable_files_read_unknown_and_torn(_) ->
     _ = start_port(),
-    ok = pool_device_script:set(pool, <<0:(6 * 4096 * 8)>>),
+    ok = pool_device_script:set(pool, <<0:(3 * (2 * 4096 + 64) * 8)>>),
     Dormant = request(chryso_pool_port:read_request(2)),
     ok = pool_device_script:set(pool, <<>>),
     Torn = request(chryso_pool_port:read_request(0)),

@@ -21,9 +21,26 @@ Inputs carry the caller's clock (`Now`, monotonic milliseconds):
 | `{window, K, Window}` | slot `K`'s completion window from one port read |
 | `{deadline, Id, Now}` | a deadline the shell armed for `Id` passed |
 | `{tick, Now}` | the shell's tick: retries a held slot |
+| `{drain, K, G}`, `{abandon, K, G}` | the slot lifecycle: drain slot `K`, or fence what it holds |
+| `{settle, K, G}` | the slot lifecycle: slot `K` faulted at `G` and Root holds it stopped |
+| `{settle_window, K, G, Window}` | slot `K`'s window from the read a settle asked for |
 
 Effects: `{reply, Id, Answer}`, `{publish, K, G, Entry}`, `{hint, K, G}`,
-`{ack, K, G, Seq}` and `{deadline, Id, At}`.
+`{ack, K, G, Seq}`, `{deadline, Id, At}`, `{drained, K, G}`,
+`{settle_read, K, G}` (a completions read issued now, answered as
+`settle_window`) and `{settled, K, G}`.
+
+**Fault recovery (B6.10).** A settle is decided from one completions read
+issued after the fault was known, so the worker it reads is stopped and its
+`request_ack` final. The worker publishes its ack before any effect of an
+entry (W1), so each request of the slot at `G` answers by where it stood
+(law F2): a completion in the read gives its result; one taken by the final
+ack and not completed may have run, `unknown`; one published past the ack
+never ran (`chryso_request:withdraw/2`), and one still queued never left,
+both `{retry, moved}`. A publish whose answer the port lost may or may not
+be in the journal, so it is taken as published at the next sequence, and
+the ack decides it the same way. Nothing is success without a completion
+at `G`. The slot then stays closed until the routes move it.
 
 A slot has at most one port command of each kind out (a publish or a hint
 probing a lost publish, and an ack), so journal sequences are known exactly.
@@ -67,6 +84,15 @@ Laws (`prop_dispatch_core`), each with the planted defect that breaks it:
   before publishing dropped)
 - replay: folding `step/2` over the logged inputs gives the logged effects
   (an effect taken from the shell's state instead of the input)
+- F2 terminality: after a settle, a request answers success only with a
+  completion at its generation, `{retry, moved}` only if the worker's final
+  ack never reached it, and every request of the slot is answered (an
+  accepted request answered `{retry, moved}`; a lost publish answered
+  `{retry, moved}`)
+- F3 old effects inert: a window at a generation no ledger follows answers
+  nothing (the generation not compared on a window)
+- R2 no route before fence: work is published to a slot only at the
+  generation its route names (the D2 law, across resets)
 """.
 
 -export([new/2, step/2, replay/2, view/1, pending/1, in_flight/1]).
@@ -105,6 +131,8 @@ Laws (`prop_dispatch_core`), each with the planted defect that breaks it:
     | {probed, non_neg_integer(), pos_integer(), term()}
     | {acked, non_neg_integer(), pos_integer(), term()}
     | {window, non_neg_integer(), term()}
+    | {settle, non_neg_integer(), pos_integer()}
+    | {settle_window, non_neg_integer(), pos_integer(), term()}
     | {deadline, pos_integer(), non_neg_integer()}
     | {tick, non_neg_integer()}.
 
@@ -115,7 +143,9 @@ Laws (`prop_dispatch_core`), each with the planted defect that breaks it:
     | {hint, non_neg_integer(), pos_integer()}
     | {ack, non_neg_integer(), pos_integer(), pos_integer()}
     | {deadline, pos_integer(), non_neg_integer()}
-    | {drained, non_neg_integer(), pos_integer()}.
+    | {drained, non_neg_integer(), pos_integer()}
+    | {settle_read, non_neg_integer(), pos_integer()}
+    | {settled, non_neg_integer(), pos_integer()}.
 
 %% A slot's port command out: a publish of work or a cancel, or a hint
 %% probing one the port lost (`retry` once a probe itself failed).
@@ -137,7 +167,9 @@ Laws (`prop_dispatch_core`), each with the planted defect that breaks it:
     cancels := [pos_integer()],
     seen := non_neg_integer(),
     cack := non_neg_integer(),
-    drain := drain_state()
+    drain := drain_state(),
+    %% The generation a settle waits on a read for, or none.
+    settle := none | pos_integer()
 }.
 
 %% A slot's drain: none, a DRAIN entry to publish under its id, published
@@ -223,7 +255,8 @@ view(#{gate := Gate, slots := Slots, requests := Reqs, routes := Routes, corrupt
                     cancels => Cs,
                     seen => S,
                     cack => CA,
-                    drain => drain_view(Dr)
+                    drain => drain_view(Dr),
+                    settle => St
                 }
              || K := #{
                     ledger := L,
@@ -234,7 +267,8 @@ view(#{gate := Gate, slots := Slots, requests := Reqs, routes := Routes, corrupt
                     cancels := Cs,
                     seen := S,
                     cack := CA,
-                    drain := Dr
+                    drain := Dr,
+                    settle := St
                 } <- Slots
             }
     }.
@@ -271,6 +305,10 @@ absorb({drain, K, G}, M) ->
     drain(K, G, M);
 absorb({abandon, K, G}, M) ->
     abandon(K, G, M);
+absorb({settle, K, G}, M) ->
+    settle_slot(K, G, M);
+absorb({settle_window, K, G, Window}, M) ->
+    settle_window(K, G, Window, M);
 absorb({published, K, G, Id, Answer}, M) ->
     with_slot(K, G, M, fun(S) -> published(K, Id, Answer, S, M) end);
 absorb({probed, K, G, Answer}, M) ->
@@ -370,7 +408,8 @@ ensure_slot(K, G, #{slots := Slots, config := #{slot_max := Max, keep := Keep}} 
                 cancels => [],
                 seen => 0,
                 cack => 0,
-                drain => none
+                drain => none,
+                settle => none
             },
             M#{slots := Slots#{K => S}}
     end.
@@ -425,8 +464,12 @@ move(K, G, M) ->
 %% newer generation) also starts the slot's journal positions from zero; an
 %% abandoned drain (`same_journal`) keeps them, since the journal is the same
 %% and a command may still be out on it.
-fence_slot(K, G, Cause, Journal, #{slots := Slots, requests := Reqs} = M) ->
-    #{K := #{ledger := L0} = S} = Slots,
+fence_slot(K, G, Cause, Journal, #{slots := Slots0, requests := Reqs} = M) ->
+    %% A publish the port lost may be in the journal: never queued again.
+    #{K := S0} = Slots0,
+    S = pin_lost(S0),
+    Slots = Slots0#{K := S},
+    #{ledger := L0} = S,
     Queued = lists:sort([
         Id
      || Id := #{slot := Slot} <- Reqs, Slot =:= K, chryso_request:state(Id, L0) =:= queued
@@ -469,7 +512,8 @@ fence_slot(K, G, Cause, Journal, #{slots := Slots, requests := Reqs} = M) ->
                     cancels := [],
                     seen := 0,
                     cack := 0,
-                    drain := none
+                    drain := none,
+                    settle := none
                 };
             %% The same journal (an abandoned drain): its positions and any
             %% command still out stay as they are.
@@ -478,6 +522,86 @@ fence_slot(K, G, Cause, Journal, #{slots := Slots, requests := Reqs} = M) ->
         end,
     Settled = lists:sort([{Id, expired} || Id <- Queued] ++ [{Id, unknown} || Id <- Lost]),
     settle(Settled, M#{slots := Slots#{K := S1}, requests := Reqs1}).
+
+%% A work publish whose answer is still out or was lost may have reached the
+%% journal at the next sequence. Taken as published there, it settles as a
+%% request in flight would: never as never-sent.
+pin_lost(#{out := {Phase, work, Id}, head := Head, ledger := L} = S) when
+    Phase =:= publish; Phase =:= probe; Phase =:= retry
+->
+    case chryso_request:published(Id, Head + 1, L) of
+        {ok, L1} -> S#{ledger := L1, head := Head + 1, out := none};
+        {_, _} -> S
+    end;
+pin_lost(S) ->
+    S.
+
+%% --- fault recovery -------------------------------------------------------------
+
+%% Slot K faulted at G. A slot with no ledger at G holds nothing there, and
+%% is settled at once; otherwise a completions read is asked for, issued now,
+%% after the fault was known (law F2).
+settle_slot(K, G, #{slots := Slots} = M) ->
+    case Slots of
+        #{K := #{ledger := L} = S} ->
+            case chryso_request:generation(L) of
+                G -> {[{settle_read, K, G}], slots_put(K, S#{settle := G}, M)};
+                _ -> {[{settled, K, G}], M}
+            end;
+        #{} ->
+            {[{settled, K, G}], M}
+    end.
+
+%% The read a settle asked for. Its completions are applied as any window's,
+%% then the worker's ack, final now, decides every request still held. A
+%% window that does not show the worker at G leaves no final ack: every
+%% request in flight is then unknown.
+settle_window(K, G, Window, #{slots := Slots} = M0) ->
+    case Slots of
+        #{K := #{settle := G, ledger := L}} ->
+            case chryso_request:generation(L) of
+                G ->
+                    {E1, M1} = window(K, Window, M0),
+                    {E2, M2} = finish_settle(K, G, final_ack(G, Window), M1),
+                    {E1 ++ E2 ++ [{settled, K, G}], M2};
+                _ ->
+                    {[{settled, K, G}], M0}
+            end;
+        #{} ->
+            {[], M0}
+    end.
+
+final_ack(G, #{window := W, request_ack := RAck, worker_generation := G}) when is_map(W) ->
+    case maps:get(generation, W) of
+        G -> RAck;
+        _ -> none
+    end;
+final_ack(_G, _Window) ->
+    none.
+
+finish_settle(K, G, Ack, #{slots := Slots, requests := Reqs} = M) ->
+    #{K := S0} = Slots,
+    #{ledger := L0, head := Head} = S = pin_lost(S0),
+    {Withdrawn, L1} =
+        case Ack of
+            none -> {[], L0};
+            _ -> chryso_request:withdraw(min(Ack, Head), L0)
+        end,
+    Reqs1 = maps:map(
+        fun(Id, Info) ->
+            case lists:member(Id, Withdrawn) of
+                true -> Info#{cause := moved};
+                false -> Info
+            end
+        end,
+        Reqs
+    ),
+    {E1, M1} = settle(
+        [{Id, cancelled} || Id <- Withdrawn],
+        slots_put(K, S#{ledger := L1, settle := none}, M#{requests := Reqs1})
+    ),
+    {E2, #{slots := #{K := S2}} = M2} = fence_slot(K, G, moved, same_journal, M1),
+    {E1 ++ E2, slots_put(K, S2#{drain := abandoned}, M2)}.
 
 %% --- drains ---------------------------------------------------------------------
 
@@ -697,6 +821,8 @@ answer({completed, Status, Result}, _) -> {failed, Status, Result};
 answer(expired, moved) -> {retry, moved};
 answer(expired, draining) -> {retry, draining};
 answer(expired, _) -> expired;
+%% Withdrawn by a settle: the worker never ran it.
+answer(cancelled, moved) -> {retry, moved};
 answer(cancelled, deadline) -> expired;
 answer(cancelled, _) -> cancelled;
 answer(unknown, _) -> unknown;

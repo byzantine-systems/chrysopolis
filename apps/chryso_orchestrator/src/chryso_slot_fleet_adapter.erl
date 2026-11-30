@@ -4,8 +4,10 @@ The `chryso_controller_adapter` of the slot lifecycle (`chryso_slot_fleet`).
 It reads every slot from one pool snapshot (`chryso_pool_port`), commits
 identities through the port, STARTs and STOPs slots through
 `chryso_root_port`, fenced by the snapshot's Root generation and sequence,
-and tells `chryso_dispatch` to drain a slot, or to abandon what it holds
-when the drain timed out.
+and tells `chryso_dispatch` to drain a slot, to abandon what it holds
+when the drain timed out, or to settle a faulted slot's requests before a
+newer generation is committed (B6.10). A RECLAIM_SLOT goes to Root as a
+START or STOP does.
 
 A commit's success carries the identity CRC `chryso_pool_identity`
 computes from what was committed, so readiness is judged under the CRC the
@@ -15,9 +17,10 @@ else refused. An answer that is no outcome (never sent, or lost) feeds
 nothing, so the deadline settles it, and a lost read feeds nothing either:
 a slot is never judged from an unread pool.
 
-Kept across a restart: nothing yet. A restarted fleet starts with every
-slot unassigned, and an incarnation it did not start keeps running until
-B6.10's reconciliation fences it.
+Kept across a restart: nothing here. A restarted fleet rebuilds each slot
+from its first snapshot (`chryso_slot_life:adopt/2`): the owner comes from
+the identity page, and an incarnation it did not start is STOPped before
+anything is committed to the slot.
 
 Params: `#{classes := [Class], child_base := Base}`.
 """.
@@ -46,11 +49,15 @@ observation(lost, _N, _Now, _Params) ->
 -spec perform(term(), #{term() => integer()}, params()) -> {request, term(), {atom(), term()}}.
 perform({commit, K, Ref, G, Workload}, _Deadlines, _Params) ->
     {request, Ref, chryso_pool_port:commit_request(K, G, Workload)};
-perform({Kind, K, _Ref, G} = Effect, _Deadlines, _Params) when Kind =:= drain; Kind =:= abandon ->
+perform({Kind, K, _Ref, G} = Effect, _Deadlines, _Params) when
+    Kind =:= drain; Kind =:= abandon; Kind =:= settle
+->
     %% The dispatcher holds the slot's journal: only it publishes the DRAIN
     %% and answers what it still holds.
     {request, element(3, Effect), {chryso_dispatch, {Kind, K, G}}};
-perform({Op, K, Ref, G, Fence}, Deadlines, #{child_base := Base}) when Op =:= start; Op =:= stop ->
+perform({Op, K, Ref, G, Fence}, Deadlines, #{child_base := Base}) when
+    Op =:= start; Op =:= stop; Op =:= reclaim
+->
     At = maps:get(Ref, Deadlines, erlang:monotonic_time(millisecond) + 1000),
     {request, Ref, chryso_root_port:slot_command_request(Ref, Op, Base + K, Fence, G, At)}.
 
@@ -61,9 +68,13 @@ outcome({commit, K, Ref, G, Workload}, ok, _Mark, #{classes := Classes}) ->
     [{to, K, {committed, Ref, Crc}}];
 outcome({commit, K, Ref, _G, _W}, {refused, Why}, _Mark, _Params) ->
     [{to, K, {commit_refused, Ref, Why}}];
-outcome({Op, K, Ref, _G, _Fence}, {ok, Result}, _Mark, _Params) when Op =:= start; Op =:= stop ->
+outcome({Op, K, Ref, _G, _Fence}, {ok, Result}, _Mark, _Params) when
+    Op =:= start; Op =:= stop; Op =:= reclaim
+->
     [{to, K, {root_reply, Ref, class(Result)}}];
-outcome({Kind, K, Ref, _G}, ok, _Mark, _Params) when Kind =:= drain; Kind =:= abandon ->
+outcome({Kind, K, Ref, _G}, ok, _Mark, _Params) when
+    Kind =:= drain; Kind =:= abandon; Kind =:= settle
+->
     [{to, K, {answered, Ref}}];
 outcome(_Effect, _NoOutcome, _Mark, _Params) ->
     [].

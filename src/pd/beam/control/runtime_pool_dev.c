@@ -4,15 +4,18 @@
  *
  * O_RDONLY: each open reads one snapshot: every slot's WorkerStatus page,
  * slot 0 first, then every slot's completion window, chryso_pool_slots
- * pages of 4096 bytes each, then EOF. Reopen to read again. A completion
- * window is the slot's completion journal page as the BEAM may read it: the
- * header with the head acquire-loaded once, and only the entries past the
- * BEAM's own completion_ack up to that head; every other entry is zero.
- * Credit keeps exactly those entries whole (the worker never rewrites an
- * entry the BEAM has not acked), so the copy never races a write; the
- * header is copied around published_seq, as journal_take does. Each status
- * page is copied under its own seqlock with bounded attempts
- * (worker_status_reader.c):
+ * pages of 4096 bytes each, then every slot's WorkerIdentityHeader, then
+ * EOF. The identity headers are this PD's own writes (COMMIT_IDENTITY,
+ * BUMP_ROUND and ACK_COMPLETION, all served by this file one at a time), so
+ * a plain copy is whole; they outlive a BEAM restart, which is how a new
+ * incarnation learns what each slot was running before it fences it. Reopen to
+ * read again. A completion window is the slot's completion journal page as the
+ * BEAM may read it: the header with the head acquire-loaded once, and only the
+ * entries past the BEAM's own completion_ack up to that head; every other entry
+ * is zero. Credit keeps exactly those entries whole (the worker never rewrites
+ * an entry the BEAM has not acked), so the copy never races a write; the header
+ * is copied around published_seq, as journal_take does. Each status page is
+ * copied under its own seqlock with bounded attempts (worker_status_reader.c):
  *   - a page a worker published, or a never-written one, is handed out as
  *     read (a dormant page is all zero),
  *   - a stable page the checker rejects is handed out as read, so the
@@ -89,7 +92,8 @@ static constexpr unsigned int pool_attempts = 3;
 
 static constexpr size_t pool_snapshot_size =
     (size_t)chryso_pool_slots *
-    (sizeof(chryso_worker_status) + sizeof(chryso_journal_page));
+    (sizeof(chryso_worker_status) + sizeof(chryso_journal_page) +
+     sizeof(chryso_worker_identity_header));
 
 /* Copy attempts for Root's page before COMMIT_IDENTITY is refused. */
 static constexpr unsigned int root_attempts = 3;
@@ -226,6 +230,13 @@ static ssize_t pool_read(void *data, size_t count, int fd) {
   for (unsigned int slot = 0; slot < chryso_pool_slots; slot++) {
     snapshot_window(slot, &window);
     memcpy(windows + (size_t)slot * sizeof(window), &window, sizeof(window));
+  }
+  unsigned char *identities =
+      windows + (size_t)chryso_pool_slots * sizeof(window);
+  for (unsigned int slot = 0; slot < chryso_pool_slots; slot++) {
+    memcpy(identities + (size_t)slot * sizeof(chryso_worker_identity_header),
+           (const unsigned char *)&identity_page(slot)->header,
+           sizeof(chryso_worker_identity_header));
   }
   e->file_ptr = (off_t)pool_snapshot_size;
   return (ssize_t)pool_snapshot_size;

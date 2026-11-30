@@ -85,14 +85,16 @@ committed set does not survive a port restart.
 -doc """
 Every slot's facts and Root's fence from one snapshot of the pool and of
 Root's page. The fence is `none` when Root's page could not be read, so a
-command is never planned from it.
+command is never planned from it. `identity` is the slot's last commit, as
+`chryso_pool_page:identities/2` reads it: what a restarted BEAM adopts.
 """.
 -type snapshot() :: #{
     slots := [
         #{
             slot := non_neg_integer(),
             root := chryso_slot_observe:root_row(),
-            worker := chryso_slot_observe:worker()
+            worker := chryso_slot_observe:worker(),
+            identity := none | #{generation := pos_integer(), workload := non_neg_integer()}
         }
     ],
     fence := none | #{root_generation := non_neg_integer(), seq := non_neg_integer()}
@@ -480,8 +482,10 @@ snapshot(#{device := Device, layout := Layout}) ->
             #{root_generation := G, seq := S} -> #{root_generation => G, seq => S}
         end,
     Slots = [
-        #{slot => K, root => Row, worker => Worker}
-     || #{slot := K, root := Row, worker := Worker} <- chryso_pool_page:slots(Pool, Root, Layout)
+        #{slot => K, root => Row, worker => Worker, identity => Identity}
+     || {#{slot := K, root := Row, worker := Worker}, Identity} <- lists:zip(
+            chryso_pool_page:slots(Pool, Root, Layout), chryso_pool_page:identities(Pool, Layout)
+        )
     ],
     #{slots => Slots, fence => Fence}.
 

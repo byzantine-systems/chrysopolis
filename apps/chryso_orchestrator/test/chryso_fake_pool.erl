@@ -162,7 +162,8 @@ handle_call(read_pool, _From, #{slots := Slots} = S) ->
     Keys = lists:sort(maps:keys(Slots)),
     Pages = [page(K, maps:get(K, Slots), S) || K <- Keys],
     Windows = [window_bytes(K, maps:get(K, Slots)) || K <- Keys],
-    {reply, {ok, iolist_to_binary([Pages, Windows])}, S};
+    Identities = [identity_bytes(K, maps:get(K, Slots)) || K <- Keys],
+    {reply, {ok, iolist_to_binary([Pages, Windows, Identities])}, S};
 handle_call({stop_row, K}, _From, #{slots := Slots} = S) ->
     #{K := #{row := {_, G}} = Slot} = Slots,
     {reply, ok, root_changed(S#{slots := Slots#{K := Slot#{row := {stopped, G}}}})};
@@ -307,7 +308,8 @@ command(?CHRYSO_POOL_OP_COMMIT_IDENTITY, K, G, Body, _Now, #{slots := Slots} = S
                     generation => G,
                     crc => chryso_pool_identity:crc(K, maps:get(class, Slot), G, Ref),
                     round => 0,
-                    valid => true
+                    valid => true,
+                    workload => Ref
                 },
                 requests := chryso_journal:new(G, ?CAPACITY, ?RESERVE),
                 bodies := #{},
@@ -502,6 +504,24 @@ publish(K, #{slots := Slots} = S) ->
 %% newest-wins register never sees two different rows under one stamp.
 root_changed(#{seq := Seq} = S) ->
     S#{seq := Seq + 2}.
+
+%% The slot's identity header as beam_server copies it into a snapshot: all
+%% zero before any want or commit, otherwise its fields and seal.
+identity_bytes(_K, #{identity := none}) ->
+    <<0:(64 * 8)>>;
+identity_bytes(K, #{class := Class, identity := #{generation := G, crc := Crc} = Id}) ->
+    chryso_abi_codec:worker_identity_header_to_binary(#{
+        magic => ?CHRYSO_MAGIC_WORKER_IDENTITY,
+        abi_version => ?CHRYSO_ABI_VERSION,
+        slot => K,
+        class => Class,
+        generation => G,
+        workload_ref => maps:get(workload, Id, 0),
+        crc32 => Crc,
+        desired => 0,
+        completion_ack => 0,
+        round => maps:get(round, Id, 0)
+    }).
 
 identity_set(K, Field, Value, #{slots := Slots} = S) ->
     #{K := #{identity := Identity} = Slot} = Slots,

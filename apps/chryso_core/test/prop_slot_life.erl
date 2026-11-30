@@ -1,7 +1,8 @@
 -module(prop_slot_life).
 -moduledoc """
 Laws of `chryso_slot_life`, run against a simulated slot: Root's row (which
-moves only on an accepted START or STOP, a worker fault, or Root giving up),
+moves only on an accepted START, STOP or RECLAIM, a worker fault, Root
+quarantining or giving up, or an incarnation nobody owns appearing),
 the device's committed identity (a commit is refused unless Root's row is
 stopped and the generation is above both the page's and Root's), and the
 worker's page (booting after a START, then ready or failed at its
@@ -14,7 +15,7 @@ too. Every law is checked after every step.
 |---|---|---|
 | L1 rows | backoff to starting without `retry` (a retry taken on any tick) | prop_life_laws (l1, l3) |
 | L3 backoff | the retry taken at the failure | prop_life_laws (l3) |
-| L4 absorbing | reclaim accepted from backoff | prop_life_laws (l4) |
+| L4 absorbing | reclaim accepted from backoff | prop_life_laws (l4, r3) |
 | L4 owners | a gone slot keeping its owner | prop_life_laws (l4) |
 | L5 readiness | ready on a START acted | prop_life_laws (l5) |
 | L5 readiness | the CRC comparison dropped (a wrong identity read as ready) | prop_life_laws (l5) |
@@ -24,6 +25,11 @@ too. Every law is checked after every step.
 | L9 paced | the wait for a new snapshot after an answer dropped | prop_life_laws (l9) |
 | G5 timeout | a timed-out drain going STOP first, never telling the dispatcher | prop_life_laws (g5) |
 | G5 owner | the owner kept when the slot returns to unassigned | prop_life_laws (g5, l4) |
+| F1 settle | the retry not waiting for the settle (a commit planned at once) | prop_life_laws (f1) |
+| F1 settle | a fault of a ready slot not asking the dispatcher to settle | prop_life_laws (f1) |
+| R1 fence | the stop of an incarnation nobody owns skipped | prop_life_laws (r1) |
+| R3 Root decides | the backoff's own quarantine kept (budget not forced to infinity) | prop_life_laws (r3, l3) |
+| R3 Root decides | leaving quarantine on the intent, before Root's row moves | prop_life_laws (r3) |
 
 `prop_every_move_is_reached` guards against vacuity: each row of
 `transitions/0` and each effect kind occurs across a large batch.
@@ -37,11 +43,18 @@ too. Every law is checked after every step.
 
 config() ->
     ?LET(
-        {Deadline, Budget, First, Drain},
-        {oneof([50, 400]), oneof([1, 2, 3, infinity]), oneof([10, 100]), oneof([50, 400, 30000])},
+        {Deadline, Budget, First, Drain, Settle},
+        {
+            oneof([50, 400]),
+            oneof([1, 2, 3, infinity]),
+            oneof([10, 100]),
+            oneof([50, 400, 30000]),
+            oneof([30, 400])
+        },
         #{
             start_deadline_ms => Deadline,
             drain_deadline_ms => Drain,
+            settle_deadline_ms => Settle,
             command_ms => 30,
             backoff => #{
                 first_ms => First,
@@ -63,8 +76,10 @@ action() ->
         {1, observe_unknown},
         {3, {worker, oneof([ready, ready, wrong_crc, failed])}},
         {2, fault},
+        {1, root_quarantine},
+        {1, foreign},
         {1, oneof([gone, observe, observe, observe])},
-        {2, {intent, oneof([assign, release, release, reclaim])}},
+        {2, {intent, oneof([assign, release, release, reclaim, reclaim, adopt])}},
         {2, drain_complete},
         {1, {stray, range(1, 5)}},
         {4, {tick, oneof([1, 20, 60, 500, 2000])}}
@@ -95,7 +110,8 @@ to_ready() ->
 %% --- the simulated slot -----------------------------------------------------------
 
 world(Config) ->
-    {ok, B} = chryso_backoff:new(maps:get(backoff, Config)),
+    %% The life paces retries only; quarantine is Root's (law R3).
+    {ok, B} = chryso_backoff:new((maps:get(backoff, Config))#{budget => infinity}),
     #{
         life => chryso_slot_life:new(?K, Config, 0),
         reference => B,
@@ -146,10 +162,29 @@ resolve(fault, #{root := #{state := live, slot_generation := G}} = W) ->
     {none, bump(W#{root := #{state => stopped, slot_generation => G}})};
 resolve(fault, _W) ->
     skip;
+resolve(root_quarantine, #{root := #{state := S, slot_generation := G}} = W) when
+    S =:= live; S =:= stopped
+->
+    %% Root's window filled: the slot is held quarantined at its generation.
+    {none, bump(W#{root := #{state => quarantined, slot_generation => G}})};
+resolve(root_quarantine, _W) ->
+    skip;
+resolve(foreign, #{root := #{state := S}} = W) when S =:= stopped; S =:= unset ->
+    %% An incarnation nobody here started (a BEAM before a restart): live
+    %% above every generation the life has seen.
+    G = maps:get(seen_gens, W) + 5,
+    {none,
+        bump(W#{
+            root := #{state => live, slot_generation => G}, worker := worker(G, ready, 7)
+        })};
+resolve(foreign, _W) ->
+    skip;
 resolve(gone, #{root := #{slot_generation := G}} = W) ->
     {none, bump(W#{root := #{state => gone, slot_generation => G}})};
 resolve({intent, assign}, W) ->
     {{assign, workload_a}, W};
+resolve({intent, adopt}, W) ->
+    {{adopt, workload_a}, W};
 resolve({intent, Other}, W) ->
     {Other, W};
 resolve(drain_complete, #{life := L} = W) ->
@@ -205,7 +240,17 @@ answer({start, _, Ref, G, _}, V, #{root := Root, identity := Id} = W) ->
         Can -> {{root_reply, Ref, acted}, Started};
         true -> {{root_reply, Ref, acted}, W}
     end;
-answer({Kind, _, Ref, _G}, V, W) when Kind =:= drain; Kind =:= abandon ->
+answer({reclaim, _, Ref, G, _}, V, #{root := Root} = W) ->
+    Held = Root =:= #{state => quarantined, slot_generation => G},
+    Back = bump(W#{root := #{state => stopped, slot_generation => G}}),
+    if
+        V =:= 6 -> {{root_reply, Ref, retry}, W};
+        V =:= 8, Held -> {{deadline, Ref}, Back};
+        V >= 8 -> {{deadline, Ref}, W};
+        Held -> {{root_reply, Ref, acted}, Back};
+        true -> {{root_reply, Ref, {refused, refused}}, W}
+    end;
+answer({Kind, _, Ref, _G}, V, W) when Kind =:= drain; Kind =:= abandon; Kind =:= settle ->
     case V of
         9 -> {{deadline, Ref}, W};
         _ -> {{answered, Ref}, W}
@@ -251,7 +296,14 @@ step(Input, #{life := L0, effects := All, moves := Ms, steps := N} = W) ->
             [C] -> C;
             [] -> maps:get(out, W)
         end,
-    Seen = lists:max([maps:get(seen_gens, W), root_g(W), page_gen(maps:get(worker, W))]),
+    %% Generations the life has read: only a snapshot shows it the world.
+    Seen =
+        case Input of
+            {observed, _} ->
+                lists:max([maps:get(seen_gens, W), root_g(W), page_gen(maps:get(worker, W))]);
+            _ ->
+                maps:get(seen_gens, W)
+        end,
     W1 = W#{
         life := L1,
         out := Out,
@@ -296,7 +348,8 @@ l3_window(_L1, unchanged) ->
 l3_window(L1, {retry_at, At}) ->
     case chryso_slot_life:view(L1) of
         #{phase := backoff, retry_at := At} -> [];
-        #{phase := P} when P =:= gone -> [];
+        %% Root quarantined it in the same step (law R3), or gave up.
+        #{phase := P} when P =:= gone; P =:= quarantined -> [];
         _ -> [l3]
     end;
 l3_window(L1, quarantined) ->
@@ -317,10 +370,13 @@ check(Input, Effects, L0, L1, W0, W1) ->
         {l3, fun() -> l3(L0, L1) end},
         {l4, fun() -> l4(Input, Effects, L0, L1) end},
         {l5, fun() -> l5(L0, L1, W1) end},
-        {l6, fun() -> l6(Input, Effects, L0, L1, W0) end},
+        {l6, fun() -> l6(Input, Effects, L0, L1, W1) end},
         {l7, fun() -> l7(Input, Effects, L0) end},
         {l9, fun() -> l9(Input, Effects, L0) end},
-        {g5, fun() -> g5(Effects, L0, L1) end}
+        {g5, fun() -> g5(Effects, L0, L1) end},
+        {f1, fun() -> f1(Effects, L0, L1) end},
+        {r1, fun() -> r1(Input, Effects, L0, L1, W0) end},
+        {r3, fun() -> r3(L0, L1) end}
     ],
     [Law || {Law, F} <- Laws, not F()].
 
@@ -357,9 +413,12 @@ l4(Input, Effects, L0, L1) ->
     Gone =
         P0 =/= gone orelse
             (Effects =:= [] andalso chryso_slot_life:view(L0) =:= chryso_slot_life:view(L1)),
+    %% Out of quarantine only by the reclaim row (r3 holds when it may move).
     Quarantine =
-        P0 =/= quarantined orelse P1 =:= quarantined orelse
-            (Input =:= reclaim andalso P1 =:= unassigned) orelse P1 =:= gone,
+        P0 =/= quarantined orelse P1 =:= quarantined orelse P1 =:= gone orelse
+            (P1 =:= unassigned andalso
+                lists:member({quarantined, reclaim, unassigned}, chryso_slot_life:moves(L1))),
+    _ = Input,
     Owner =
         (P1 =/= gone andalso P1 =/= unassigned) orelse chryso_slot_life:owner(L1) =:= none,
     Gone andalso Quarantine andalso Owner.
@@ -438,6 +497,64 @@ g5(Effects, L0, L1) ->
             chryso_slot_life:owner(L1) =:= none,
     Complete andalso TimedOut andalso Owner.
 
+%% F1: a slot that faulted while serving asks the dispatcher to settle, and
+%% commits or starts nothing while the settle is unanswered.
+f1(Effects, L0, L1) ->
+    Moves = chryso_slot_life:moves(L1),
+    Served = [x || {From, fault, backoff} <- Moves, From =:= ready orelse From =:= draining],
+    Asked =
+        Served =:= [] orelse chryso_slot_life:phase(L1) =:= gone orelse
+            maps:get(notify, chryso_slot_life:view(L1)) =:= settle orelse
+            lists:keymember(settle, 1, Effects),
+    Waiting =
+        maps:get(notify, chryso_slot_life:view(L0)) =:= settle andalso
+            maps:get(notify, chryso_slot_life:view(L1)) =:= settle,
+    Quiet =
+        not Waiting orelse
+            [x || {K, _, _, _, _} <- Effects, K =:= commit orelse K =:= start] =:= [],
+    Asked andalso Quiet.
+
+%% R1: nothing is committed or started while the row the life last read
+%% shows another incarnation live, and an unassigned slot that sees one live
+%% stops it. Judged on the life's own read: a commit planned from an older
+%% read is refused by the device unless Root holds the slot stopped.
+r1(Input, Effects, L0, L1, _W0) ->
+    Root = maps:get(root, chryso_slot_life:view(L1)),
+    G = chryso_slot_life:generation(L1),
+    Other =
+        case Root of
+            #{state := live, slot_generation := RG} -> RG =/= G;
+            _ -> false
+        end,
+    Blind =
+        not Other orelse [x || {K, _, _, _, _} <- Effects, K =:= commit orelse K =:= start] =:= [],
+    Stops =
+        case {Input, chryso_slot_life:phase(L1), chryso_slot_life:out(L0), Root} of
+            {{observed, #{fence := F}}, unassigned, none, #{state := live, slot_generation := RG2}} when
+                F =/= none
+            ->
+                [x || {stop, _, _, SG, _} <- Effects, SG =:= RG2] =/= [];
+            _ ->
+                true
+        end,
+    Blind andalso Stops.
+
+%% R3: into quarantined only with Root's row quarantined, out only once it
+%% is not, both as the life last read the row.
+r3(L0, L1) ->
+    Moves = chryso_slot_life:moves(L1),
+    RowNow = maps:get(root, chryso_slot_life:view(L1)),
+    Held =
+        case RowNow of
+            #{state := quarantined} -> true;
+            _ -> false
+        end,
+    In = not lists:keymember(quarantined, 3, Moves) orelse Held,
+    Out =
+        chryso_slot_life:phase(L0) =/= quarantined orelse
+            not lists:member({quarantined, reclaim, unassigned}, Moves) orelse not Held,
+    In andalso Out.
+
 %% L9: a step whose input answered the command out plans no command.
 l9(Input, Effects, L0) ->
     case chryso_slot_life:out(L0) of
@@ -451,6 +568,7 @@ answers({committed, Ref, _}, Ref) -> true;
 answers({commit_refused, Ref, _}, Ref) -> true;
 answers({root_reply, Ref, _}, Ref) -> true;
 answers({deadline, Ref}, Ref) -> true;
+answers({answered, Ref}, Ref) -> true;
 answers(_, _) -> false.
 
 %% --- properties -------------------------------------------------------------------
@@ -486,7 +604,7 @@ prop_every_move_is_reached() ->
                 ),
                 Missing =
                     (chryso_slot_life:transitions() -- Moves) ++
-                        ([commit, start, stop, arm] -- Kinds),
+                        ([commit, start, stop, reclaim, settle, arm] -- Kinds),
                 ?WHENFAIL(io:format("never reached: ~p~n", [lists:usort(Missing)]), Missing =:= [])
             end
         )

@@ -14,6 +14,8 @@ other help, then serves an echo through `chryso_dispatch`, and a fault
 | a fault not backed off (the slot left ready) | a_fault_comes_back_at_a_newer_generation |
 | the adapter dropping the drain notice (the slot never stops) | a_drain_waits_for_work_in_flight |
 | an abandon leaving work in flight unanswered | a_drain_past_its_deadline_is_fenced |
+| a restarted fleet not adopting from the identity | a_restarted_fleet_adopts_and_fences |
+| an adopted slot declared ready at its old generation | a_restarted_fleet_adopts_and_fences |
 """.
 -include_lib("eunit/include/eunit.hrl").
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
@@ -25,6 +27,9 @@ config() ->
         device => chryso_fake_pool,
         layout => ?LAYOUT,
         start_deadline_ms => 2000,
+        %% No dispatcher runs in most of these tests: a faulted slot goes on
+        %% once the settle deadline passes.
+        settle_deadline_ms => 300,
         resync_ms => 20,
         backoff => #{
             first_ms => 20,
@@ -92,7 +97,8 @@ fleet_test_() ->
         fun an_assigned_workload_becomes_ready_and_serves/1,
         fun placement_and_refusals/1,
         fun a_release_drains_and_leaves_the_routes/1,
-        fun a_fault_comes_back_at_a_newer_generation/1
+        fun a_fault_comes_back_at_a_newer_generation/1,
+        fun a_restarted_fleet_adopts_and_fences/1
     ]}.
 
 an_assigned_workload_becomes_ready_and_serves(_) ->
@@ -164,6 +170,28 @@ a_fault_comes_back_at_a_newer_generation(_) ->
     ok = chryso_fake_pool:stop_row(0),
     Back = until(fun() -> phase(0) =:= ready andalso gen(0) > G0 end),
     [?_assertEqual(ok, Back), ?_assert(gen(0) > G0)].
+
+%% A fleet killed while slot 0 runs workload 9, and a fresh one started: the
+%% fresh fleet learns the owner from the identity page, stops the old
+%% incarnation, and brings the slot back ready at a newer generation (law R1).
+a_restarted_fleet_adopts_and_fences([Fleet | _]) ->
+    {assigned, 0} = chryso_slots:assign(9, 0),
+    ok = until(fun() -> phase(0) =:= ready end),
+    G0 = gen(0),
+    kill(Fleet),
+    {ok, Fresh} = chryso_controller:start_link(
+        chryso_pool_fleet, chryso_slots:fleet_spec(config())
+    ),
+    unlink(Fresh),
+    Back = until(fun() -> phase(0) =:= ready andalso gen(0) > G0 end),
+    Owner = maps:get(owner, maps:get(0, chryso_slots:fleet())),
+    Again = chryso_slots:assign(9, 0),
+    kill(Fresh),
+    [
+        ?_assertEqual(ok, Back),
+        ?_assertEqual(9, Owner),
+        ?_assertEqual({assigned, 0}, Again)
+    ].
 
 %% --- drains ------------------------------------------------------------------------
 

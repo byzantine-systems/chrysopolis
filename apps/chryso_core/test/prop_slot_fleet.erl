@@ -16,6 +16,10 @@ keeps that pair as the witness that the product is not everything.
 | L4 owners | an assign admitted for a workload already placed | prop_one_slot_per_workload |
 | L8 placement | the highest free slot taken | prop_lowest_free_slot |
 | G2 budget | stopping slots not counted as disrupting | prop_budget_holds |
+| P1 poison | the tally never consulted | prop_poison_budget |
+| P1 poison | a pardon that does not clear the tally | prop_poison_budget |
+| R1 adoption | a stopped slot's identity adopted | prop_adoption |
+| R1 adoption | a workload adopted by every slot naming it | prop_adoption |
 """.
 -include_lib("proper/include/proper.hrl").
 
@@ -24,7 +28,9 @@ keeps that pair as the witness that the product is not everything.
     prop_budget_couples_releases/0,
     prop_one_slot_per_workload/0,
     prop_lowest_free_slot/0,
-    prop_budget_holds/0
+    prop_budget_holds/0,
+    prop_poison_budget/0,
+    prop_adoption/0
 ]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
@@ -346,3 +352,153 @@ within(Limit, M, Admitted) ->
         {count, _} -> Disrupting =< Cap;
         {percent, _} -> not Admitted orelse Disrupting =< Cap
     end.
+
+%% --- P1: the poison budget --------------------------------------------------------
+
+%% Two workloads on slots 0 and 1 (class 0). Root quarantines a slot, the
+%% slot is reclaimed and Root's row stops, assigns come and go, and pardons
+%% clear. The property counts each workload's quarantines itself, from the
+%% phases it sees move, and holds every assign to that count.
+poison_action() ->
+    %% A quarantine cycle is assign, quarantine, reclaim, then Root's row
+    %% stopping: each step is common enough that the budget is often spent.
+    frequency([
+        {4, {assign, range(0, 1)}},
+        {4, {quarantine, range(0, 1)}},
+        {3, {reclaim, range(0, 1)}},
+        {3, {root_stopped, range(0, 1)}},
+        {1, {pardon, range(0, 1)}}
+    ]).
+
+prop_poison_budget() ->
+    ?FORALL(
+        {Budget, Actions},
+        {range(1, 3), ?SIZED(Size, resize(Size * 3, list(poison_action())))},
+        begin
+            {ok, M0} = chryso_slot_fleet:init((params(unlimited))#{poison_budget => Budget}),
+            {_, _, Wrong, Refused} = lists:foldl(
+                fun(A, {M, Count, Bad, R}) -> poison_step(A, Budget, M, Count, Bad, R) end,
+                {M0, #{}, [], 0},
+                Actions
+            ),
+            aggregate(
+                [{refused, min(Refused, 2)}],
+                ?WHENFAIL(io:format("~p~n", [Wrong]), Wrong =:= [])
+            )
+        end
+    ).
+
+poison_step({assign, W}, Budget, M, Count, Bad, R) ->
+    Poisoned = maps:get(W, Count, 0) >= Budget,
+    case chryso_slot_fleet:admit({assign, {w, W}, 0}, M) of
+        {error, poisoned} when Poisoned ->
+            {M, Count, Bad, R + 1};
+        {error, poisoned} ->
+            {M, Count, [{refused_early, W, Count} | Bad], R};
+        {ok, {assigned, _}, Events} when Poisoned ->
+            %% Already placed: an identical repeat is ok and changes nothing.
+            case Events of
+                [] -> {M, Count, Bad, R};
+                _ -> {M, Count, [{placed_poisoned, W, Count} | Bad], R}
+            end;
+        {ok, _, Events} ->
+            poison_tally(M, run(M, Events), Count, Bad, R);
+        {error, _} ->
+            {M, Count, Bad, R}
+    end;
+poison_step({quarantine, K}, _Budget, M, Count, Bad, R) ->
+    G = chryso_slot_life:generation(chryso_slot_fleet:life(K, M)),
+    Obs = obs(K, #{state => quarantined, slot_generation => G}, dormant, fence()),
+    poison_tally(M, run(M, [Obs]), Count, Bad, R);
+poison_step({reclaim, K}, _Budget, M, Count, Bad, R) ->
+    case chryso_slot_fleet:admit({reclaim, K}, M) of
+        {ok, _, Events} -> poison_tally(M, run(M, Events), Count, Bad, R);
+        {error, _} -> {M, Count, Bad, R}
+    end;
+poison_step({root_stopped, K}, _Budget, M, Count, Bad, R) ->
+    G = chryso_slot_life:generation(chryso_slot_fleet:life(K, M)),
+    Obs = obs(K, #{state => stopped, slot_generation => G}, dormant, fence()),
+    poison_tally(M, run(M, [Obs]), Count, Bad, R);
+poison_step({pardon, W}, _Budget, M, Count, Bad, R) ->
+    {ok, pardoned, Events} = chryso_slot_fleet:admit({pardon, {w, W}}, M),
+    {run(M, Events), maps:remove(W, Count), Bad, R}.
+
+%% The property's own count: a slot that moved into quarantined counts once
+%% for the workload that owns it.
+poison_tally(M0, M1, Count, Bad, R) ->
+    Hit = [
+        W
+     || K := L <- chryso_slot_fleet:slots(M1),
+        chryso_slot_life:phase(L) =:= quarantined,
+        chryso_slot_life:phase(chryso_slot_fleet:life(K, M0)) =/= quarantined,
+        {w, W} <- [chryso_slot_life:owner(L)]
+    ],
+    {M1, lists:foldl(fun(W, C) -> C#{W => maps:get(W, C, 0) + 1} end, Count, Hit), Bad, R}.
+
+fence() -> #{root_generation => 1, seq => erlang:unique_integer([positive, monotonic])}.
+
+%% --- R1: adoption -----------------------------------------------------------------
+
+%% A first snapshot of every slot: Root's row and the identity's last
+%% commit, with workloads drawn from a small set so two slots often name one.
+adoption_slot(K) ->
+    ?LET(
+        {State, RowGen, Identity},
+        {
+            oneof([unset, live, stopped, quarantined, gone]),
+            range(0, 3),
+            oneof([
+                none, ?LET({G, W}, {range(1, 3), range(0, 2)}, #{generation => G, workload => W})
+            ])
+        },
+        #{
+            slot => K,
+            root => #{state => State, slot_generation => RowGen},
+            worker => dormant,
+            identity => Identity
+        }
+    ).
+
+prop_adoption() ->
+    ?FORALL(
+        Facts,
+        [adoption_slot(K) || K <- lists:seq(0, 3)],
+        begin
+            M0 = fleet(unlimited),
+            M1 = chryso_slot_fleet:observe(#{slots => Facts, fence => fence()}, M0),
+            {Effects, M2} = chryso_slot_fleet:plan(M1),
+            Owners = #{K => chryso_slot_life:owner(L) || K := L <- chryso_slot_fleet:slots(M2)},
+            %% The independent reading: a slot may be adopted when Root shows
+            %% its identity's commit live or quarantined; a workload goes to
+            %% the lowest such slot.
+            Adoptable = lists:sort([
+                {K, W}
+             || #{slot := K, identity := #{generation := G, workload := W}, root := Row} <- Facts,
+                maps:get(slot_generation, Row) =:= G,
+                lists:member(maps:get(state, Row), [live, quarantined])
+            ]),
+            Want = lists:foldl(
+                fun({K, W}, Acc) ->
+                    case lists:member(W, maps:values(Acc)) of
+                        true -> Acc;
+                        false -> Acc#{K => W}
+                    end
+                end,
+                #{},
+                Adoptable
+            ),
+            Got = #{K => W || K := W <- Owners, W =/= none},
+            LiveRows = [
+                K
+             || #{slot := K, root := #{state := live}} <- Facts
+            ],
+            Blind = [E || {commit, K, _, _, _} = E <- Effects, lists:member(K, LiveRows)],
+            aggregate(
+                [{adopted, map_size(Want)}],
+                ?WHENFAIL(
+                    io:format("want ~p~ngot ~p~nblind ~p~n", [Want, Got, Blind]),
+                    Got =:= Want andalso Blind =:= []
+                )
+            )
+        end
+    ).

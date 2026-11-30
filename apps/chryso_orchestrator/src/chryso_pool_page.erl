@@ -16,8 +16,17 @@ A page reads:
 | otherwise | the decoded fields |
 
 The snapshot is every slot's status page, then every slot's completion
-window (16 + 16 pages of 4096 bytes for the shipped pool). A snapshot of the
-wrong length reads every slot `torn`, with reject `size`.
+window (16 + 16 pages of 4096 bytes for the shipped pool), then every slot's
+64-byte identity header. A snapshot of the wrong length reads every slot
+`torn`, with reject `size`.
+
+`identities/2` reads the identity headers, which only the BEAM writes and
+which outlive a BEAM restart. A header names a commit only when its seal is
+the one `chryso_pool_identity:crc/4` computes from its slot, the slot's
+class, its generation and its workload: `#{generation, workload}`. Anything
+else, a never-written header included, is `none`. So a restarted BEAM learns
+which workload a slot ran only from a commit some BEAM made, never from
+bytes that merely look like one.
 
 `completions/2` reads the windows. beam_server copies only the entries past
 the BEAM's own `completion_ack` up to the head, and leaves the others zero,
@@ -69,7 +78,7 @@ Laws (`prop_pool_page`):
   snapshot
 """.
 
--export([slots/3, completions/2, wants/2, report/2]).
+-export([slots/3, completions/2, identities/2, wants/2, report/2]).
 -export_type([layout/0, slot/0, stats/0, reject/0, want_spec/0, window/0, completion/0]).
 
 -doc """
@@ -129,6 +138,10 @@ controller compares across reads of one generation.
 -type want_spec() :: {non_neg_integer(), pos_integer(), non_neg_integer()}.
 
 -define(PAGE, 4096).
+-define(IDENTITY, 64).
+%% One slot's share of a snapshot: its status page, its completion window
+%% and its identity header.
+-define(PER_SLOT, (2 * ?PAGE + ?IDENTITY)).
 -define(U64, 16#FFFFFFFFFFFFFFFF).
 -define(U32, 16#FFFFFFFF).
 %% Compared with =:=, which compiles to one exact test against a literal. A
@@ -139,7 +152,7 @@ controller compares across reads of one generation.
 -spec slots(Pool :: binary(), Root :: binary(), layout()) -> [slot()].
 slots(Pool, Root, #{classes := Classes, child_base := Base}) ->
     Rows = root_rows(Root),
-    Whole = byte_size(Pool) =:= 2 * length(Classes) * ?PAGE,
+    Whole = byte_size(Pool) =:= length(Classes) * ?PER_SLOT,
     [
         slot(K, Class, Whole, Pool, row(Rows, Base + K))
      || {K, Class} <- lists:enumerate(0, Classes)
@@ -147,10 +160,43 @@ slots(Pool, Root, #{classes := Classes, child_base := Base}) ->
 
 -doc "Each slot's completion window, slot 0 first, from a pool snapshot of `Slots` slots.".
 -spec completions(Pool :: binary(), Slots :: non_neg_integer()) -> [window()].
-completions(Pool, Slots) when byte_size(Pool) =:= 2 * Slots * ?PAGE ->
+completions(Pool, Slots) when byte_size(Pool) =:= Slots * ?PER_SLOT ->
     [window(binary:part(Pool, (Slots + K) * ?PAGE, ?PAGE)) || K <- lists:seq(0, Slots - 1)];
 completions(_Pool, Slots) ->
     lists:duplicate(Slots, torn).
+
+-doc """
+Each slot's last commit, slot 0 first, from a pool snapshot: `none`, or
+the generation and workload of a header the BEAM sealed for that slot.
+""".
+-spec identities(Pool :: binary(), layout()) ->
+    [none | #{generation := pos_integer(), workload := non_neg_integer()}].
+identities(Pool, #{classes := Classes}) ->
+    N = length(Classes),
+    case byte_size(Pool) =:= N * ?PER_SLOT of
+        true ->
+            [
+                identity(K, Class, binary:part(Pool, 2 * N * ?PAGE + K * ?IDENTITY, ?IDENTITY))
+             || {K, Class} <- lists:enumerate(0, Classes)
+            ];
+        false ->
+            lists:duplicate(N, none)
+    end.
+
+-spec identity(non_neg_integer(), non_neg_integer(), binary()) ->
+    none | #{generation := pos_integer(), workload := non_neg_integer()}.
+identity(K, Class, Bytes) ->
+    case chryso_abi_codec:worker_identity_header_from_binary(Bytes) of
+        #{slot := K, class := Class, generation := G, workload_ref := W, crc32 := Crc} when
+            G > 0
+        ->
+            case chryso_pool_identity:crc(K, Class, G, W) of
+                Crc -> #{generation => G, workload => W};
+                _ -> none
+            end;
+        _ ->
+            none
+    end.
 
 -spec window(binary()) -> window().
 window(Bytes) when Bytes =:= ?ZERO_PAGE ->

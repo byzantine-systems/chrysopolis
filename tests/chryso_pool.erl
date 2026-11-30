@@ -48,6 +48,7 @@ them.
 -include("orchestrator_abi.hrl").
 
 -export([slots/4, requests/4, notified/6, lifecycle/4, drain/4]).
+-export([fault_matrix/4, before_reset/4, after_reset/4]).
 
 -define(POOL, "/dev/chrysopool").
 %% The echo's payload, checked byte for byte in the completion.
@@ -430,8 +431,12 @@ atom_or(_) -> other.
 %% nothing to retry here. Every reason is an atom, which a frame can carry.
 -spec read_pool(non_neg_integer()) -> {ok, binary()} | {error, atom()}.
 read_pool(Slots) ->
-    %% Every status page, then every completion window.
-    Size = Slots * (?CHRYSO_WORKER_STATUS_SIZE + ?CHRYSO_JOURNAL_PAGE_SIZE),
+    %% Every status page, then every completion window, then every
+    %% identity header.
+    Size =
+        Slots *
+            (?CHRYSO_WORKER_STATUS_SIZE + ?CHRYSO_JOURNAL_PAGE_SIZE +
+                ?CHRYSO_WORKER_IDENTITY_HEADER_SIZE),
     case file:open(?POOL, [read, raw, binary]) of
         {ok, F} ->
             Result = file:read(F, Size),
@@ -587,10 +592,11 @@ drain(Tag, {Small, Large}, ChildBase, Mode) ->
         {pool_resync_ms, 200},
         {pool_drain_deadline_ms, DeadlineMs}
     ]),
-    Records = drain_script(7171, Small + Large, Chunks),
+    Records = drain_script(7171, {Small, Large}, Chunks),
     chryso_test:emit_run("POOL." ++ Name, Records, 0).
 
-drain_script(Ref, Slots, Chunks) ->
+drain_script(Ref, {Small, Large}, Chunks) ->
+    Slots = Small + Large,
     Assigned = chryso_slots:assign(Ref, 0),
     K =
         case Assigned of
@@ -598,7 +604,8 @@ drain_script(Ref, Slots, Chunks) ->
             _ -> none
         end,
     {ReadyPhases, _Waited, _Page} = await_ready(K, Slots, [], 0),
-    ok = await_routed(K, 0),
+    %% The spin must land on K: no other small slot may take it.
+    ok = sole_route(K, Small),
     Self = self(),
     Spin = #{workload => ?CHRYSO_NATIVE_WORKLOAD_SPIN, payload => <<Chunks:32/little>>},
     _ = spawn(fun() -> Self ! {spin, chryso_dispatch:submit(0, Spin, 180000)} end),
@@ -685,3 +692,330 @@ await_routed(K, N) ->
             timer:sleep(50),
             await_routed(K, N + 1)
     end.
+
+%% --- fault recovery (B6.10) -------------------------------------------------------
+
+%% pool-crash-image's worker (WORKER_DEFECT_CRASH): 0xC0 traps when run,
+%% after the worker announced it accepted; 0xC1 traps when offered, before
+%% its ack moves.
+-define(CRASH_RUN, 16#C0).
+-define(CRASH_OFFER, 16#C1).
+
+-doc """
+Print `POOL.<TAG>` with one record per step of the fault matrix on
+pool-crash-image, a pool of `Small` small and `Large` large slots whose
+slot 0 is Root child `ChildBase`, for workload `Ref`. The dispatcher reads
+completions only every 30 s, so a completion waits unread on the page when
+the next crash comes. Three faults on one slot: after a completion was
+published (an echo, then a crash once the echo's completion is on the page),
+before acceptance (a crash at offer with an echo behind it), and a third
+crash, which fills Root's window and quarantines the slot. Then a START is
+refused, the slot is reclaimed, the workload is refused as poisoned (budget
+1), and a pardoned workload comes back ready.
+""".
+-spec fault_matrix(
+    atom(), {non_neg_integer(), non_neg_integer()}, non_neg_integer(), pos_integer()
+) ->
+    ok.
+fault_matrix(Tag, {Small, Large}, ChildBase, Ref) ->
+    Name = string:uppercase(atom_to_list(Tag)),
+    ok = chryso_orch:ensure([
+        {pool, on},
+        {pool_layout, {Small, Large, ChildBase}},
+        {start_deadline_ms, 60000},
+        {pool_resync_ms, 200},
+        {pool_completions_ms, 30000},
+        {pool_settle_deadline_ms, 30000},
+        {pool_poison_budget, 1}
+    ]),
+    Records = matrix_script(Ref, {Small, Large}, ChildBase),
+    chryso_test:emit_run("POOL." ++ Name, Records, 0).
+
+matrix_script(Ref, {Small, Large}, ChildBase) ->
+    Slots = Small + Large,
+    Assigned = chryso_slots:assign(Ref, 0),
+    K =
+        case Assigned of
+            {assigned, Slot} -> Slot;
+            _ -> none
+        end,
+    {_, _, _} = await_ready(K, Slots, [], 0),
+    G1 = slot_gen(K),
+    ok = sole_route(K, Small),
+    %% 1. After completion publication: the echo's completion is on the page,
+    %% unread, when the crash comes.
+    Head0 = completion_head(K),
+    EchoA = async(echo()),
+    Published = await_head(K, Head0 + 1, 0),
+    CrashC = async(#{workload => ?CRASH_RUN, payload => <<>>}),
+    {A, C} = {collect(EchoA), collect(CrashC)},
+    G2 = await_back(K, G1, 0),
+    ok = await_routed_at(K, G2, 0),
+    ok = sole_route(K, Small),
+    %% 2. Before acceptance: the crash traps when offered; the echo behind it
+    %% is never taken.
+    CrashD = async(#{workload => ?CRASH_OFFER, payload => <<>>}),
+    EchoE = async(echo()),
+    {D, E} = {collect(CrashD), collect(EchoE)},
+    G3 = await_back(K, G2, 0),
+    ok = await_routed_at(K, G3, 0),
+    ok = sole_route(K, Small),
+    %% 3. A third fault: Root's window fills and the slot is quarantined.
+    CrashX = async(#{workload => ?CRASH_RUN, payload => <<>>}),
+    X = collect(CrashX),
+    {Phases, _} = await_phase(K, quarantined, [], 0),
+    Row = slot_row(K),
+    Start = start_result(chryso_ctl:start_slot(ChildBase + slot_or0(K), slot_gen(K) + 100)),
+    Reclaimed = chryso_slots:reclaim(slot_or0(K)),
+    {After, _} = await_phase(K, unassigned, [], 0),
+    Poisoned = chryso_slots:assign(Ref, 0),
+    Pardoned = chryso_slots:pardon(Ref),
+    Again = chryso_slots:assign(Ref, 0),
+    K2 =
+        case Again of
+            {assigned, S2} -> S2;
+            _ -> none
+        end,
+    {ReadyAgain, _, _} = await_ready(K2, Slots, [], 0),
+    [
+        {assign, [{result, element(1, Assigned)}, {slot, slot_or(K)}, {generation, G1}]},
+        {published, [{seen, Published}]},
+        {after_completion, [{echo, answer(A)}, {crash, answer(C)}, {generation, G2}]},
+        {before_acceptance, [{crash, answer(D)}, {echo, answer(E)}, {generation, G3}]},
+        {quarantine, [
+            {crash, answer(X)},
+            {final, lists:last([none | Phases])},
+            {row, maps:get(state, Row, unknown)}
+        ]},
+        {start, [{result, Start}]},
+        {reclaim, [
+            {result, element(1, Reclaimed)}, {final, lists:last([none | After])}
+        ]},
+        {poison, [
+            {assign, reason(Poisoned)},
+            {pardon, Pardoned},
+            {again, reason(Again)},
+            {ready, lists:last([none | ReadyAgain])}
+        ]},
+        {replay, [{result, replay_result(chryso_slots:fleet_replay())}]}
+    ].
+
+echo() -> #{workload => ?CHRYSO_NATIVE_WORKLOAD_ECHO, payload => ?ECHO}.
+
+%% The dispatcher routes work to any ready slot of the class, so a probe
+%% that aims at slot K first makes it the class's only ready slot: every
+%% other owned small slot (the fixture's, adopted by the fleet) is released
+%% and left to drain, then the dispatcher's own routes must name K alone.
+sole_route(none, _Small) ->
+    ok;
+sole_route(K, Small) ->
+    sole_route(K, Small, 0).
+
+sole_route(_K, _Small, N) when N >= 900 ->
+    ok;
+sole_route(K, Small, N) ->
+    Fleet =
+        case chryso_slots:fleet() of
+            #{} = F -> F;
+            unknown -> #{}
+        end,
+    Others = [
+        {S, P, O}
+     || S := #{phase := P, owner := O} <- Fleet, S =/= K, S < Small, P =:= ready
+    ],
+    [_ = chryso_slots:release(O) || {_, ready, O} <- Others, O =/= none],
+    case Others =:= [] andalso only_route(K, Small) of
+        true ->
+            ok;
+        false ->
+            timer:sleep(200),
+            sole_route(K, Small, N + 1)
+    end.
+
+%% The dispatcher's newest routes input names K and no other small slot.
+only_route(K, Small) ->
+    case [Rs || {{routes, Rs}, _} <- chryso_dispatch:decisions()] of
+        [] ->
+            false;
+        Inputs ->
+            Small0 = [S || #{slot := S} <- lists:last(Inputs), S < Small],
+            Small0 =:= [K]
+    end.
+
+%% A submit from its own process; collect/1 waits for its answer.
+async(Request) ->
+    Self = self(),
+    Ref = make_ref(),
+    _ = spawn(fun() -> Self ! {Ref, chryso_dispatch:submit(0, Request, 120000)} end),
+    Ref.
+
+collect(Ref) ->
+    receive
+        {Ref, Answer} -> Answer
+    after 180000 -> {error, timeout}
+    end.
+
+%% The head of slot K's completion journal, from one port read. A read the
+%% port is slow to serve (a loaded host) reads as no head yet, and the
+%% caller polls again.
+completion_head(none) ->
+    0;
+completion_head(K) ->
+    try gen_statem:call(chryso_pool_port, completions, 10000) of
+        #{K := #{window := #{head := H}}} -> H;
+        _ -> 0
+    catch
+        exit:{timeout, _} -> 0
+    end.
+
+await_head(_K, _Want, N) when N >= 600 ->
+    false;
+await_head(K, Want, N) ->
+    case completion_head(K) >= Want of
+        true ->
+            true;
+        false ->
+            timer:sleep(50),
+            await_head(K, Want, N + 1)
+    end.
+
+%% Waits until slot K is ready again at a generation above G.
+await_back(none, G, _N) ->
+    G;
+await_back(_K, G, N) when N >= 900 ->
+    G;
+await_back(K, G, N) ->
+    case {slot_phase(K), slot_gen(K)} of
+        {ready, G1} when G1 > G ->
+            G1;
+        _ ->
+            timer:sleep(200),
+            await_back(K, G, N + 1)
+    end.
+
+%% Waits until the dispatcher has taken a route naming slot K at G.
+await_routed_at(none, _G, _N) ->
+    ok;
+await_routed_at(_K, _G, N) when N >= 200 ->
+    ok;
+await_routed_at(K, G, N) ->
+    Routed = lists:any(
+        fun
+            ({{routes, Routes}, _}) ->
+                lists:any(fun(#{slot := S, generation := RG}) -> {S, RG} =:= {K, G} end, Routes);
+            (_) ->
+                false
+        end,
+        chryso_dispatch:decisions()
+    ),
+    case Routed of
+        true ->
+            ok;
+        false ->
+            timer:sleep(50),
+            await_routed_at(K, G, N + 1)
+    end.
+
+slot_row(none) ->
+    #{};
+slot_row(K) ->
+    case chryso_slots:fleet() of
+        #{K := #{root := #{} = Row}} -> Row;
+        _ -> #{}
+    end.
+
+slot_or0(none) -> 0;
+slot_or0(K) -> K.
+
+start_result({ok, R}) when is_atom(R) -> R;
+start_result({ok, 2}) -> refused;
+start_result({ok, R}) when is_integer(R) -> code;
+start_result({error, _}) -> error.
+
+reason({assigned, _}) -> assigned;
+reason({error, Why}) when is_atom(Why) -> Why;
+reason(_) -> other.
+
+-doc """
+Print `POOL.<TAG>` for the boot before a BEAM reset on pool-image: workload
+`Ref` assigned and ready, an echo completed but not yet read (the
+dispatcher reads completions only every 30 s), a spin accepted and running.
+The scenario then halts the BEAM with the workers still live.
+""".
+-spec before_reset(
+    atom(), {non_neg_integer(), non_neg_integer()}, non_neg_integer(), pos_integer()
+) ->
+    ok.
+before_reset(Tag, {Small, Large}, ChildBase, Ref) ->
+    Name = string:uppercase(atom_to_list(Tag)),
+    ok = chryso_orch:ensure([
+        {pool, on},
+        {pool_layout, {Small, Large, ChildBase}},
+        {start_deadline_ms, 60000},
+        {pool_resync_ms, 200},
+        {pool_completions_ms, 30000}
+    ]),
+    Assigned = chryso_slots:assign(Ref, 0),
+    K =
+        case Assigned of
+            {assigned, Slot} -> Slot;
+            _ -> none
+        end,
+    {_, _, _} = await_ready(K, Small + Large, [], 0),
+    G = slot_gen(K),
+    ok = sole_route(K, Small),
+    Head0 = completion_head(K),
+    _ = async(echo()),
+    Published = await_head(K, Head0 + 1, 0),
+    _ = async(#{workload => ?CHRYSO_NATIVE_WORKLOAD_SPIN, payload => <<8192:32/little>>}),
+    Running = await_pending(K, 0),
+    Records = [
+        {assign, [{result, element(1, Assigned)}, {slot, slot_or(K)}, {generation, G}]},
+        {pending, [{published, Published}, {running, Running}]}
+    ],
+    chryso_test:emit_run("POOL." ++ Name, Records, 0).
+
+-doc """
+Print `POOL.<TAG>` for the boot after a BEAM reset: the orchestrator starts
+over the live workers, and slot `Slot` must be adopted for workload `Ref`
+from its identity, its old incarnation (generation `OldGen`) stopped, and
+the slot ready at a newer generation, where a fresh echo answers its own
+payload. Old completions are counted inert by the new dispatcher.
+""".
+-spec after_reset(atom(), {non_neg_integer(), non_neg_integer()}, non_neg_integer(), {
+    pos_integer(), non_neg_integer(), pos_integer()
+}) ->
+    ok.
+after_reset(Tag, {Small, Large}, ChildBase, {Ref, Slot, OldGen}) ->
+    Name = string:uppercase(atom_to_list(Tag)),
+    ok = chryso_orch:ensure([
+        {pool, on},
+        {pool_layout, {Small, Large, ChildBase}},
+        {start_deadline_ms, 60000},
+        {pool_resync_ms, 200}
+    ]),
+    {Phases, _, _} = await_ready(Slot, Small + Large, [], 0),
+    G = slot_gen(Slot),
+    Owner =
+        case chryso_slots:fleet() of
+            #{Slot := #{owner := O}} -> O;
+            _ -> unknown
+        end,
+    ok = await_routed_at(Slot, G, 0),
+    Echo = collect(async(echo())),
+    Records = [
+        {adopt, [
+            {owner, owner_or(Owner, Ref)},
+            {phases, lists:flatten(lists:join(">", [atom_to_list(P) || P <- Phases]))},
+            {old_generation, OldGen},
+            {generation, G}
+        ]},
+        {echo, [{answer, answer(Echo)}, {payload, payload(Echo)}]},
+        {replay, [{result, replay_result(chryso_slots:fleet_replay())}]}
+    ],
+    chryso_test:emit_run("POOL." ++ Name, Records, 0).
+
+%% The owner as a frame can carry it: whether it is the workload asked for.
+owner_or(Ref, Ref) -> match;
+owner_or(none, _Ref) -> none;
+owner_or(_, _Ref) -> other.
