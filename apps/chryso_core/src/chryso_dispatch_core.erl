@@ -95,7 +95,7 @@ Laws (`prop_dispatch_core`), each with the planted defect that breaks it:
   generation its route names (the D2 law, across resets)
 """.
 
--export([new/2, step/2, replay/2, view/1, pending/1, in_flight/1]).
+-export([new/2, step/2, replay/2, view/1, pending/1, in_flight/1, stats/2]).
 -export_type([model/0, input/0, effect/0, answer/0, config/0, request/0]).
 
 -doc "The dispatcher's bounds and rate.".
@@ -191,10 +191,14 @@ Laws (`prop_dispatch_core`), each with the planted defect that breaks it:
             slot := non_neg_integer(),
             generation := pos_integer(),
             deadline := non_neg_integer(),
-            cause := none | deadline | cancel | moved | draining
+            cause := none | deadline | cancel | moved | draining,
+            %% When the caller submitted it, for the oldest pending age.
+            submitted := non_neg_integer()
         }
     },
-    corrupt := non_neg_integer()
+    corrupt := non_neg_integer(),
+    %% Every reply sent, by answer kind (`ok`, `failed`, `retry`, ...).
+    answers := #{atom() => non_neg_integer()}
 }.
 
 -doc "A dispatcher with no routes at `Now`.".
@@ -210,7 +214,8 @@ new(#{slot_max := Max, keep := Keep, burst := Burst, window := Window} = Config,
         routes => [],
         slots => #{},
         requests => #{},
-        corrupt => 0
+        corrupt => 0,
+        answers => #{}
     }.
 
 -doc "Absorb one input; the effects to perform, in order, and the new model.".
@@ -218,7 +223,21 @@ new(#{slot_max := Max, keep := Keep, burst := Burst, window := Window} = Config,
 step(Input, M0) ->
     {Effects, M1} = absorb(Input, M0),
     {Planned, M2} = plan(M1),
-    {Effects ++ Planned, M2}.
+    All = Effects ++ Planned,
+    {All, tally_answers(All, M2)}.
+
+%% Every reply counted once, by the kind of its answer.
+tally_answers(Effects, #{answers := Answers} = M) ->
+    M#{
+        answers := lists:foldl(
+            fun(Kind, Acc) -> Acc#{Kind => maps:get(Kind, Acc, 0) + 1} end,
+            Answers,
+            [answer_kind(A) || {reply, _, A} <- Effects]
+        )
+    }.
+
+answer_kind(A) when is_atom(A) -> A;
+answer_kind(A) when is_tuple(A) -> element(1, A).
 
 -doc "Fold `step/2` over `Inputs` from `Model`: every step's effects, and the last model.".
 -spec replay(model(), [input()]) -> {[[effect()]], model()}.
@@ -238,12 +257,15 @@ The one observation: the tallies, each slot's ledger view and port state,
 and the requests waiting for an answer.
 """.
 -spec view(model()) -> map().
-view(#{gate := Gate, slots := Slots, requests := Reqs, routes := Routes, corrupt := C}) ->
+view(#{
+    gate := Gate, slots := Slots, requests := Reqs, routes := Routes, corrupt := C, answers := As
+}) ->
     #{
         tallies => chryso_admit:tallies(Gate),
         routes => Routes,
         waiting => Reqs,
         corrupt => C,
+        answers => As,
         slots =>
             #{
                 K => #{
@@ -275,6 +297,27 @@ view(#{gate := Gate, slots := Slots, requests := Reqs, routes := Routes, corrupt
 
 drain_view({published, D}) -> {published, chryso_drain:view(D)};
 drain_view(Other) -> Other.
+
+-doc """
+The figures a metrics reader takes at `Now`: the gate's tallies (`core`),
+each slot's requests not yet terminal (`per_slot`) and those published or
+taken (`in_flight`), every reply counted by its kind (`answers`), and the
+age of the oldest request still waiting (`oldest_pending_ms`, `none` with
+none waiting). One read of one model, so the counts agree with each other.
+""".
+-spec stats(model(), Now :: integer()) -> map().
+stats(#{gate := Gate, requests := Reqs, answers := As} = M, Now) ->
+    #{
+        core => chryso_admit:tallies(Gate),
+        per_slot => pending(M),
+        in_flight => in_flight(M),
+        answers => As,
+        oldest_pending_ms =>
+            case [Now - At || _ := #{submitted := At} <- Reqs] of
+                [] -> none;
+                Ages -> lists:max(Ages)
+            end
+    }.
 
 -doc "Requests published or taken by the worker, per slot.".
 -spec in_flight(model()) -> #{non_neg_integer() => non_neg_integer()}.
@@ -367,7 +410,9 @@ submit(Id, Class, Request, Deadline, #{gate := Gate, now := Now} = M0) ->
             place(Id, Class, Request, Deadline, M#{gate := Gate1})
     end.
 
-place(Id, Class, Request, Deadline, #{routes := Routes0, config := #{slot_max := Max}} = M) ->
+place(
+    Id, Class, Request, Deadline, #{routes := Routes0, config := #{slot_max := Max}, now := Now} = M
+) ->
     %% A slot being drained takes no new work, whatever the routes still say
     %% (law G3: admission closes with the drain, not with the next routes).
     Routes = [R || #{slot := K} = R <- Routes0, not draining(K, M)],
@@ -381,7 +426,9 @@ place(Id, Class, Request, Deadline, #{routes := Routes0, config := #{slot_max :=
             #{slots := Slots, requests := Reqs} = M1 = ensure_slot(K, G, M),
             #{K := #{ledger := L} = S} = Slots,
             {queued, L1} = chryso_request:submit(Id, Request, L),
-            Info = #{slot => K, generation => G, deadline => Deadline, cause => none},
+            Info = #{
+                slot => K, generation => G, deadline => Deadline, cause => none, submitted => Now
+            },
             {[{deadline, Id, Deadline}], M1#{
                 slots := Slots#{K := S#{ledger := L1}},
                 requests := Reqs#{Id => Info}
@@ -621,6 +668,25 @@ draining(K, #{slots := Slots}) ->
 %% and generation changes nothing; a drain of a generation the slot does not
 %% follow is ignored.
 drain(K, G, M0) ->
+    %% A drain at a generation newer than the slot's ledger first moves the
+    %% slot there, as routes would: the fleet releases a slot the moment it
+    %% is ready, before the next routes reach the dispatcher, and a drain
+    %% left at the old generation would never be published (S38, law G5).
+    case M0 of
+        #{slots := #{K := #{ledger := L0}}} ->
+            case chryso_request:generation(L0) < G of
+                true ->
+                    {Moved, M1} = move(K, G, M0),
+                    {Drained, M2} = drain(K, G, M1),
+                    {Moved ++ Drained, M2};
+                false ->
+                    drain_at(K, G, M0)
+            end;
+        #{} ->
+            drain_at(K, G, M0)
+    end.
+
+drain_at(K, G, M0) ->
     M = ensure_slot(K, G, M0),
     #{slots := #{K := #{drain := D, ledger := L} = S}, requests := Reqs} = M,
     case {chryso_request:generation(L), D} of

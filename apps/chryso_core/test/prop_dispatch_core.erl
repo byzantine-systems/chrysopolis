@@ -29,6 +29,7 @@ Every law is checked after every step:
 | G1 gate | drained reported on the fence alone | prop_dispatch_laws (g1) |
 | G3 fence | work published after the DRAIN | prop_dispatch_laws (g3) |
 | G3 admission | a draining slot still chosen for new work | prop_dispatch_laws (g3b) |
+| G5 drain never dropped | a drain at a generation the ledger has not reached ignored (the code before S38) | prop_dispatch_laws (g5) |
 | F2 terminality | a request the worker took answered `{retry, moved}` (the withdrawal at the head, not the final ack) | prop_dispatch_laws (f2) |
 | F2 terminality | a lost publish answered `{retry, moved}` (`pin_lost/1` skipped) | prop_dispatch_laws (f2) |
 | F2 every answer | a settle that leaves a request of the slot waiting | prop_dispatch_laws (f2) |
@@ -45,6 +46,10 @@ each effect kind occurs across the generated histories.
 -include_lib("proper/include/proper.hrl").
 
 -export([prop_dispatch_laws/0, prop_every_answer_is_reached/0, prop_an_old_page_answers_nothing/0]).
+%% The simulated pool, for laws over dispatcher histories elsewhere
+%% (`prop_pool_metrics` M6): `run/2`'s world keeps every step's model,
+%% newest first, under `models`.
+-export([config/0, plan/0, run/2]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
 -define(CLASSES, #{0 => 0, 1 => 0, 2 => 1, 3 => 1}).
@@ -68,6 +73,7 @@ action() ->
         {5, {read, range(0, 3), range(0, 9)}},
         {2, {routes, range(0, 15)}},
         {1, {move, range(0, 3)}},
+        {1, {move_quiet, range(0, 3)}},
         {2, {deadline, range(0, 7)}},
         {2, {cancel, range(0, 7)}},
         {2, {tick, oneof([0, 3, 40, 2000])}},
@@ -87,6 +93,13 @@ step_or_run() ->
     frequency([
         {12, ?LET(A, action(), [A])},
         {1, exactly([lost_applied, {work_all, 4}, fault_lost])},
+        %% Aimed: a slot with a ledger moves to a new incarnation and is
+        %% drained before any routes say so (G5), as the fleet releases a
+        %% slot the moment it is ready.
+        {1,
+            exactly([
+                {routes, 15}, {submit, 1, 3, <<5, 5>>}, {answer, 0, 0}, {move_quiet, 2}, {drain, 2}
+            ])},
         %% Aimed: a request that fails on the worker and is read back, so a
         %% failing completion's answer is met in every batch.
         {1,
@@ -135,6 +148,9 @@ world(Config) ->
         now => Now,
         next_id => 1,
         routed => [],
+        %% The generation each slot's routes last named to the model: what
+        %% the dispatcher was told, which a quiet move runs ahead of (D2).
+        told => #{},
         gens => #{K => 1 || K := _ <- ?CLASSES},
         devices => #{K => device(1) || K := _ <- ?CLASSES},
         %% Each slot's device before its last move.
@@ -291,6 +307,16 @@ input({move, K}, #{gens := Gens, devices := Ds, routed := Routed, old := Old} = 
         routed := lists:usort([K | Routed])
     },
     {{routes, routes(W1)}, W1};
+%% A new incarnation of slot K whose routes have not reached the dispatcher
+%% yet: the world moves, the model hears nothing until the next routes.
+input({move_quiet, K}, #{gens := Gens, devices := Ds, routed := Routed, old := Old} = W) ->
+    G = maps:get(K, Gens) + 1,
+    {none, W#{
+        gens := Gens#{K := G},
+        devices := Ds#{K := device(G)},
+        old := Old#{K => maps:get(K, Ds)},
+        routed := lists:usort([K | Routed])
+    }};
 input({deadline, _}, #{armed := []}) ->
     none;
 input({deadline, Pick}, #{armed := Armed, now := Now} = W) ->
@@ -499,6 +525,14 @@ step(Input, #{model := M, out := Out, armed := Armed, inputs := Ins, effects := 
     ],
     W1 = W#{
         model := M1,
+        told := maps:merge(
+            maps:get(told, W),
+            case Input of
+                {routes, Rs} -> #{K => G || #{slot := K, generation := G} <- Rs};
+                _ -> #{}
+            end
+        ),
+        models => [M1 | maps:get(models, W, [])],
         out := Out ++ New,
         armed := Armed ++ [{Id, At} || {deadline, Id, At} <- Effects],
         inputs := Ins ++ [Input],
@@ -536,6 +570,7 @@ check(Input, Effects, Before, After, W0, W1) ->
         {g3, fun() -> g3(Effects, W0) end},
         {g3b, fun() -> g3b(Input, Before, After) end},
         {g4, fun() -> g4(Effects, After) end},
+        {g5, fun() -> g5(Input, Before, After) end},
         {f2, fun() -> f2(Input, Effects, Before, After, W0) end},
         {f3, fun() -> f3(Input, Effects, Before) end}
     ],
@@ -550,8 +585,10 @@ d1(#{tallies := T, slots := Slots}) ->
     O =:= A + R + N + F + E andalso A =:= Taken.
 
 %% Every work publish goes to the slot and generation its request was
-%% placed at; a placement went to a routed slot of the request's class.
-d2(Input, Effects, Before, After, #{gens := Gens, routed := Routed}) ->
+%% placed at; a placement went to a routed slot of the request's class, at
+%% the generation the routes last told the dispatcher (a quiet move runs
+%% the world ahead of what the dispatcher knows).
+d2(Input, Effects, Before, After, #{told := Told, routed := Routed}) ->
     Waiting = maps:merge(maps:get(waiting, Before), maps:get(waiting, After)),
     Publishes = lists:all(
         fun
@@ -571,7 +608,7 @@ d2(Input, Effects, Before, After, #{gens := Gens, routed := Routed}) ->
                 case maps:get(waiting, After) of
                     #{Id := #{slot := K, generation := G}} ->
                         maps:get(K, ?CLASSES) =:= Class andalso lists:member(K, Routed) andalso
-                            maps:get(K, Gens) =:= G;
+                            maps:get(K, Told, none) =:= G;
                     #{} ->
                         true
                 end;
@@ -673,12 +710,22 @@ deadline(Effects, Before, After, #{now := Now}) ->
 
 %% G1: the fleet is told a slot drained only when its worker took the DRAIN
 %% and published the drained completion naming it, at that generation.
-g1(Effects, #{devices := Ds}) ->
+g1(Effects, #{devices := Ds, old := Old}) ->
     lists:all(
         fun
             ({drained, K, G}) ->
-                case Ds of
-                    #{K := #{g := G, entries := Es, taken := T, comps := Cs}} ->
+                %% The device of generation G, current or the one a quiet
+                %% move filed as old: a dispatcher not yet told of the newer
+                %% generation still reads, and is told of, the older one.
+                case
+                    [
+                        D
+                     || D <- [maps:get(K, Ds, none), maps:get(K, Old, none)],
+                        is_map(D),
+                        map_get(g, D) =:= G
+                    ]
+                of
+                    [#{entries := Es, taken := T, comps := Cs} | _] ->
                         Drains = [{Seq, Id} || {Seq, drain, Id} <- Es],
                         lists:any(
                             fun({Seq, Id}) ->
@@ -687,7 +734,7 @@ g1(Effects, #{devices := Ds}) ->
                             end,
                             Drains
                         );
-                    #{} ->
+                    [] ->
                         false
                 end;
             (_) ->
@@ -720,6 +767,24 @@ g3b({submit, Id, _, _, _, _}, #{slots := Before}, #{waiting := Waiting}) ->
             true
     end;
 g3b(_Input, _Before, _After) ->
+    true.
+
+%% G5: a drain is never dropped. Told to drain slot K at G newer than its
+%% ledger (or with no ledger yet), the dispatcher moves the slot to G, as
+%% routes would, and its drain is pending there: the fleet releases a slot
+%% the moment it is ready, before the next routes reach the dispatcher.
+g5({drain, K, G}, #{slots := Before}, #{slots := After}) ->
+    Older =
+        case Before of
+            #{K := #{ledger := #{generation := BG}}} -> BG < G;
+            #{} -> true
+        end,
+    case {Older, After} of
+        {false, _} -> true;
+        {true, #{K := #{ledger := #{generation := G}, drain := D}}} -> D =/= none;
+        {true, _} -> false
+    end;
+g5(_Input, _Before, _After) ->
     true.
 
 %% G4: when the fleet is told, no request of that slot and generation waits.
