@@ -881,12 +881,24 @@
       # from the same beams the disk carries (nix/orch-release.escript). Host
       # OTP is the OTP ERTS is cross-built from, so its kernel and stdlib are
       # the guest's.
+      # orchConfig is the orchestrator's settings as an attrset, rendered with
+      # builtins.toJSON and checked by the guest's own decoder and validate/1
+      # inside the escript, so a bad setting fails this build. An empty set
+      # passes no document, and orch.config is unchanged.
       mkOrchRelease =
-        { core, orchestrator }:
+        {
+          core,
+          orchestrator,
+          orchConfig ? { },
+        }:
+        let
+          document = pkgs.writeText "orch-config.json" (builtins.toJSON orchConfig);
+          flag = pkgs.lib.optionalString (orchConfig != { }) "--orch-config ${document}";
+        in
         pkgs.runCommand "chrysopolis-orch-release" { nativeBuildInputs = [ pkgs.beamPackages.erlang ]; } ''
           export HOME=$TMPDIR
           # The umbrella's relx declaration names what the orch role ships.
-          escript ${../nix/orch-release.escript} $out ${../apps/rebar.config} orch \
+          escript ${../nix/orch-release.escript} ${flag} $out ${../apps/rebar.config} orch \
             ${config.packages.telemetry-modules} ${core} ${config.packages.abi-modules} ${orchestrator}
         '';
 
@@ -897,10 +909,11 @@
           name ? "chrysopolis-fat.img",
           core ? config.packages.core-modules,
           orchestrator ? config.packages.orchestrator-modules,
+          orchConfig ? { },
         }:
         let
           otp = "${pkgs.beamPackages.erlang}/lib/erlang";
-          release = mkOrchRelease { inherit core orchestrator; };
+          release = mkOrchRelease { inherit core orchestrator orchConfig; };
         in
         pkgs.runCommand name
           {

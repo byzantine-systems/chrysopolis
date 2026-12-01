@@ -863,6 +863,27 @@
               touch $out
             '';
 
+        # The orchestrator's config gate through its command line: the release
+        # escript with --orch-config, judged by what it leaves behind, over
+        # Hypothesis-drawn documents (nix/test-orch-config.py). The decoder
+        # and validate/1 themselves are prop_orch_config's.
+        orch-config-gate =
+          pkgs.runCommand "chrysopolis-orch-config-gate"
+            {
+              nativeBuildInputs = [
+                (pkgs.python3.withPackages (ps: [ ps.hypothesis ]))
+                pkgs.beamPackages.erlang
+              ];
+            }
+            ''
+              export HOME=$TMPDIR
+              python3 ${../nix/test-orch-config.py} ${../nix/orch-release.escript} ${../apps/rebar.config} \
+                ${config.packages.orchestrator-modules}/ebin \
+                ${config.packages.telemetry-modules} ${config.packages.core-modules} \
+                ${config.packages.abi-modules} ${config.packages.orchestrator-modules}
+              touch $out
+            '';
+
         # The negative control proves the smoke only if it differs from
         # pool-image in the one way intended: the same SDF, capacity manifest
         # and patched sections, and a worker.elf whose symbols differ by the

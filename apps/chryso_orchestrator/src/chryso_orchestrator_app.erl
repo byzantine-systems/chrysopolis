@@ -13,8 +13,10 @@ slot 0 (`interfaces/system_abi.zig`). One rule spans keys: with the pool on,
 never judged hung. It fails naming `round_ms`.
 
 Laws (`prop_config`): the defaults validate, a config with exactly one bad
-key fails naming that key, and a pool whose rounds are too short for its
-class period fails naming `round_ms`.
+key fails naming that key, a key the defaults do not name fails as
+`{unknown_config, Key}` (W28), and a pool whose rounds are too short for its
+class period fails naming `round_ms`. A config document from Nix is decoded
+by `chryso_orch_config` and checked here at build time (`orch-release.escript`).
 """.
 -behaviour(application).
 
@@ -83,17 +85,31 @@ stop(_State) ->
     _ = persistent_term:erase({chryso_orchestrator, wants}),
     ok.
 
--doc "The defaults, overridden by the application environment. Not yet validated.".
+-doc """
+The defaults, overridden by the whole application environment, so a key the
+defaults do not name reaches `validate/1` and is refused there (W28). Not yet
+validated.
+""".
 -spec config() -> #{atom() => term()}.
 config() ->
-    maps:map(
-        fun(Key, Default) -> application:get_env(chryso_orchestrator, Key, Default) end,
-        ?DEFAULTS
-    ).
+    maps:merge(?DEFAULTS, maps:from_list(application:get_all_env(chryso_orchestrator))).
 
--doc "Check every key, in a fixed order, and report the first bad one.".
--spec validate(#{atom() => term()}) -> {ok, settings()} | {error, {bad_config, atom(), term()}}.
+-doc """
+Check every key, in a fixed order, and report the first bad one. A key the
+defaults do not name is refused first, as `{unknown_config, Key}`: a
+misspelled key would otherwise boot on its default.
+""".
+-spec validate(#{atom() => term()}) ->
+    {ok, settings()} | {error, {bad_config, atom(), term()} | {unknown_config, term()}}.
 validate(Config) ->
+    case lists:sort(maps:keys(maps:without(maps:keys(?DEFAULTS), Config))) of
+        [] -> validate_known(Config);
+        [Unknown | _] -> {error, {unknown_config, Unknown}}
+    end.
+
+-spec validate_known(#{atom() => term()}) ->
+    {ok, settings()} | {error, {bad_config, atom(), term()}}.
+validate_known(Config) ->
     Bad = [
         {K, V}
      || K <:- lists:sort(maps:keys(?DEFAULTS)),

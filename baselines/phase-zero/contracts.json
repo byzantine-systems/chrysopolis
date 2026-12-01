@@ -442,6 +442,12 @@
       "pool-quiet-image differs from pool-image only by its beam_test: the same system.sdf and capacity.json, and beam_test symbols that differ by the injector's marker alone"
     ]
   },
+  "orch-config-gate": {
+    "kind": "pure",
+    "protects": [
+      "the release escript accepts every orchestrator config document drawn from each key's domain and writes exactly it into orch.config, adds nothing for an empty one, and refuses every document with a value outside its domain or a name outside the schema, naming the key and writing nothing"
+    ]
+  },
   "pool-gate-laws": {
     "kind": "pure",
     "protects": [

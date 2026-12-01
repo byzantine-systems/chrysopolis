@@ -1,7 +1,7 @@
 #!/usr/bin/env escript
 %% orch.boot and orch.config for the disk (modules/images.nix).
 %%
-%% Usage: orch-release.escript OUT CONFIG RELEASE APP_DIR...
+%% Usage: orch-release.escript [--orch-config FILE] OUT CONFIG RELEASE APP_DIR...
 %% CONFIG is the umbrella's rebar.config, and RELEASE names one of its relx
 %% releases: the declaration of which applications that role ships. Their
 %% closure is resolved here from the .app files, depth first in `applications`
@@ -20,6 +20,14 @@
 %% the result is checked against that layout. Any failure logs one report and
 %% exits 1. Outputs land in a fresh Nix build directory that is registered
 %% only on success, so a partial write is never seen.
+%%
+%% --orch-config names a JSON document (a Nix attrset through
+%% builtins.toJSON) of orchestrator settings. It is decoded by
+%% chryso_orch_config and checked by chryso_orchestrator_app:validate/1, the
+%% guest's own beams from the APP_DIRs, before anything is written, so a bad
+%% setting fails the build instead of the boot and leaves OUT empty. Its
+%% overrides land in orch.config's chryso_orchestrator section; a document
+%% that sets nothing adds no section, so the file is unchanged.
 -mode(compile).
 
 -include_lib("kernel/include/logger.hrl").
@@ -34,21 +42,28 @@ cli() ->
             #{name => config, type => string, help => "the umbrella's rebar.config"},
             #{name => release, type => string, help => "the relx release to build"},
             #{
+                name => orch_config,
+                long => "-orch-config",
+                type => string,
+                required => false,
+                help => "a JSON document of orchestrator settings"
+            },
+            #{
                 name => apps,
                 type => string,
                 nargs => nonempty_list,
                 help => "application directories"
             }
         ],
-        handler => fun(#{out := Out, config := Rebar, release := Release, apps := Apps}) ->
-            finish(run(Out, Rebar, Release, Apps))
+        handler => fun(#{out := Out, config := Rebar, release := Release, apps := Apps} = Args) ->
+            finish(run(Out, Rebar, Release, Apps, maps:get(orch_config, Args, none)))
         end
     }.
 
 %% A crash in the build is left to crash: escript prints it and exits
 %% nonzero, which fails the derivation as surely as a reported error.
-run(Out, Rebar, Release, AppDirs) ->
-    build(Out, Rebar, list_to_atom(Release), AppDirs).
+run(Out, Rebar, Release, AppDirs, OrchConfig) ->
+    build(Out, Rebar, list_to_atom(Release), AppDirs, OrchConfig).
 
 finish(ok) ->
     ok;
@@ -62,10 +77,11 @@ finish({error, {Step, Reason}}) ->
     ok = logger_std_h:filesync(stderr),
     halt(1).
 
-build(Out, Rebar, Release, AppDirs) ->
+build(Out, Rebar, Release, AppDirs, OrchConfig) ->
     Rel = filename:join(Out, "orch"),
     ConfigFile = filename:join(Out, "orch.config"),
     maybe
+        {ok, Overrides} ?= step(orch_config, overrides(OrchConfig, AppDirs)),
         ok ?= step(outdir, filelib:ensure_path(Out)),
         {ok, Found} ?= step(apps, apps(AppDirs)),
         {ok, {Vsn, Tops}} ?= step(declaration, declared(Rebar, Release)),
@@ -77,10 +93,32 @@ build(Out, Rebar, Release, AppDirs) ->
         ok ?= step(layout, check_script(Rewritten, Apps, Tops)),
         ok ?= step(script, write_term(Rel ++ ".script", Rewritten)),
         ok ?= step(boot, systools:script2boot(Rel)),
-        {ok, Config} ?= step(config, config()),
+        {ok, Config} ?= step(config, config(Overrides)),
         ok ?= step(config, write_term(ConfigFile, Config)),
         {ok, Written} ?= step(config, consult_one(ConfigFile)),
-        step(config, check_config(Written))
+        step(config, check_config(Written, Overrides))
+    end.
+
+%% The orchestrator settings a document names, decoded and validated over the
+%% defaults by the guest's own modules. No document, no overrides.
+overrides(none, _AppDirs) ->
+    {ok, #{}};
+overrides(File, AppDirs) ->
+    maybe
+        ok ?= add_paths(AppDirs),
+        {ok, Text} ?= file:read_file(File),
+        {ok, Overrides} ?= chryso_orch_config:decode(json:decode(Text)),
+        {ok, _Settings} ?=
+            chryso_orchestrator_app:validate(
+                maps:merge(chryso_orchestrator_app:config(), Overrides)
+            ),
+        {ok, Overrides}
+    end.
+
+add_paths(AppDirs) ->
+    case [Dir || Dir <- AppDirs, code:add_patha(filename:join(Dir, "ebin")) =/= true] of
+        [] -> ok;
+        Bad -> {error, {bad_code_path, Bad}}
     end.
 
 step(_Name, ok) -> ok;
@@ -224,25 +262,42 @@ otp_dir(App) ->
 %% (remote_gl, the [otp] domain, no_domain, filter_default stop), which keep
 %% progress and SASL reports off the console. They are taken from this OTP's
 %% running default handler, the guest's, and kept in order after ours.
-config() ->
+config(Overrides) ->
     Quiet = {chryso_orch_quiet, {fun logger_filters:domain/2, {stop, sub, [chryso, orchestrator]}}},
     case logger:get_handler_config(default) of
         {ok, #{filters := Filters, filter_default := Default}} ->
             Handler = #{filter_default => Default, filters => [Quiet | Filters]},
-            {ok, [{kernel, [{logger, [{handler, default, logger_std_h, Handler}]}]}]};
+            Kernel = {kernel, [{logger, [{handler, default, logger_std_h, Handler}]}]},
+            {ok, [Kernel | orchestrator_env(Overrides)]};
         Other ->
             {error, {no_default_handler, Other}}
     end.
 
-%% The file as init reads it: one term whose filter funs resolve. Logger
-%% removes a handler whose filter crashes, so an unresolvable fun would
-%% silently drop the console.
-check_config([{kernel, [{logger, [{handler, default, logger_std_h, #{filters := Filters}}]}]}]) ->
-    case [Id || {Id, {Fun, _Arg}} <- Filters, not resolves(Fun)] of
-        [] -> ok;
-        Unresolved -> {error, {unresolved_filters, Unresolved}}
+%% The orchestrator's section, in key order, only when it sets something.
+orchestrator_env(Overrides) when map_size(Overrides) =:= 0 ->
+    [];
+orchestrator_env(Overrides) ->
+    [{chryso_orchestrator, lists:sort(maps:to_list(Overrides))}].
+
+%% The file as init reads it: one term whose filter funs resolve, and the
+%% orchestrator's section exactly the overrides. Logger removes a handler
+%% whose filter crashes, so an unresolvable fun would silently drop the
+%% console.
+check_config(
+    [{kernel, [{logger, [{handler, default, logger_std_h, #{filters := Filters}}]}]} | Env],
+    Overrides
+) ->
+    case
+        {
+            [Id || {Id, {Fun, _Arg}} <- Filters, not resolves(Fun)],
+            Env =:= orchestrator_env(Overrides)
+        }
+    of
+        {[], true} -> ok;
+        {[], false} -> {error, {orchestrator_env, Env}};
+        {Unresolved, _} -> {error, {unresolved_filters, Unresolved}}
     end;
-check_config(Other) ->
+check_config(Other, _Overrides) ->
     {error, {unexpected_config, Other}}.
 
 resolves(Fun) when is_function(Fun) ->

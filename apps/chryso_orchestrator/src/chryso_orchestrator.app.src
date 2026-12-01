@@ -35,6 +35,7 @@
         chryso_metrics,
         chryso_metrics_sup,
         chryso_operator_adapter,
+        chryso_orch_config,
         chryso_orchestrator,
         chryso_orchestrator_app,
         chryso_orchestrator_sup,
