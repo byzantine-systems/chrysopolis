@@ -625,7 +625,7 @@ drain_script(Ref, {Small, Large}, Chunks) ->
     [
         {assign, [{result, element(1, Assigned)}, {slot, slot_or(K)}]},
         {ready, [{phase, lists:last([none | ReadyPhases])}]},
-        {release, [{result, element(1, Released)}, {in_flight, InFlight}]},
+        {release, [{result, element(1, Released)}, {in_flight, InFlight} | release_why(Released)]},
         {drain, [
             {phases, lists:flatten(lists:join(">", [atom_to_list(P) || P <- Phases]))},
             {final, lists:last([none | Phases])},
@@ -634,6 +634,26 @@ drain_script(Ref, {Small, Large}, Chunks) ->
         {work, [{answer, answer(Answer)}]},
         {replay, [{result, replay_result(chryso_slots:fleet_replay())}]}
     ].
+
+%% Why a release was refused, with the slots then draining or stopping
+%% (what the fleet's disruption budget counts): evidence for a failure the
+%% bare result could not explain. `none` when it was released.
+release_why({released, _}) ->
+    [{reason, none}];
+release_why({error, Reason}) when is_atom(Reason) ->
+    Disrupting =
+        case chryso_slots:fleet() of
+            #{} = Fleet ->
+                [
+                    integer_to_list(K)
+                 || K := #{phase := P} <- Fleet, P =:= draining orelse P =:= stopping
+                ];
+            _ ->
+                ["unknown"]
+        end,
+    [{reason, Reason}, {disrupting, lists:flatten(lists:join(",", ["none" | Disrupting]))}];
+release_why(_Other) ->
+    [{reason, other}].
 
 %% Waits until slot K has one request in flight (published or taken by the
 %% worker), so the spin runs when the slot is released, never still queued.
@@ -824,7 +844,11 @@ sole_route(K, Small, N) ->
      || S := #{phase := P, owner := O} <- Fleet, S =/= K, S < Small, P =:= ready
     ],
     [_ = chryso_slots:release(O) || {_, ready, O} <- Others, O =/= none],
-    case Others =:= [] andalso only_route(K, Small) of
+    %% Quiet only once every release this made has finished: a slot still
+    %% draining or stopping holds the fleet's disruption budget (one at a
+    %% time), so the caller's own release would be refused `budget` (W24).
+    Disrupting = [S || S := #{phase := P} <- Fleet, S =/= K, P =:= draining orelse P =:= stopping],
+    case Others =:= [] andalso Disrupting =:= [] andalso only_route(K, Small) of
         true ->
             ok;
         false ->
@@ -861,11 +885,14 @@ collect(Ref) ->
 completion_head(none) ->
     0;
 completion_head(K) ->
-    try gen_statem:call(chryso_pool_port, completions, 10000) of
-        #{K := #{window := #{head := H}}} -> H;
-        _ -> 0
-    catch
-        exit:{timeout, _} -> 0
+    %% The request API, its results matched (the erlang skill's gen-server
+    %% reference, section 6): a timeout abandons the request and reads as no
+    %% head yet; a port that is gone has no clause, so it fails the probe.
+    Port = whereis(chryso_pool_port),
+    case gen_statem:receive_response(gen_statem:send_request(Port, completions), 10000) of
+        {reply, #{K := #{window := #{head := H}}}} -> H;
+        {reply, #{}} -> 0;
+        timeout -> 0
     end.
 
 await_head(_K, _Want, N) when N >= 600 ->

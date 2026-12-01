@@ -114,14 +114,19 @@ def drive(profile: Profile, overlay: Path, log: Path | None = None) -> list[str]
     return [arg for n in nodes for arg in ("-blockdev", json.dumps(n))]
 
 
+#: The board and CPU every machine boots (argv); measurements record them.
+MACHINE: Final = "virt,virtualization=on"
+CPU: Final = "cortex-a53"
+
+
 def argv(
     tools: Tools, profile: Profile, disk: Path, qmp: Path, log: Path | None = None
 ) -> list[str]:
     netdev = f"user,id={NETDEV}" + "".join(f",hostfwd=tcp::{h}-:{g}" for h, g in profile.hostfwd)
     return [
         tools.qemu,
-        "-machine", "virt,virtualization=on",
-        "-cpu", "cortex-a53",
+        "-machine", MACHINE,
+        "-cpu", CPU,
         "-m", "size=2G",
         "-device", f"loader,file={profile.image / 'sel4-beam.img'},addr={LOAD_ADDRESS},cpu-num=0",
         "-global", "virtio-mmio.force-legacy=false",

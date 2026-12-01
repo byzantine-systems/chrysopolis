@@ -1,0 +1,430 @@
+{
+  "note": "pool-measure, 5 runs (MEASURE_ITERATION 1 to 5), watcher off, under the testbed's QEMU command (TCG, cortex-a53, virt,virtualization=on). Judged by laws only, never by these figures: TCG timing is the emulator's, not hardware's. Timing rows give the median across runs of each run's p50, p90 and p99, and the maximum of every run's max. answer_latency at offered 128 per second is above the admission rate, so about 130 submits per run are refused and tallied invalid by reason (M1), never counted as zero. service/spin128 and service/spin512 p99 and max carry W26: while a worker spins, a pool device operation can take about 1 s, and two submits per run stalled 12 to 21 s (2 MEASURE_SLOW_SERVICE lines per run, no slow drain). tick_lateness missed counts deadlines a tick overran; the wake law (an idle tick at a period of 10 ms or more meets more deadlines than it misses) held in every run.",
+  "schema": "chryso.trace/1",
+  "runs": 5,
+  "machine": "virt,virtualization=on",
+  "cpu": "cortex-a53",
+  "accelerator": "tcg",
+  "images": {
+    "clock-measure-image": "/nix/store/79131anbwm45w5hcfxv8dl5ni76b421h-sel4-beam-clock-measure-image",
+    "pool-image": "/nix/store/wv2gp9bll19j10m0ndmr6wjm9dr2r9c6-sel4-beam-pool-image"
+  },
+  "slow_service_lines_per_run": [
+    2,
+    2,
+    2,
+    2,
+    2
+  ],
+  "slow_drain_lines_per_run": [
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "summaries": {
+    "answer_latency/echo/offered128": {
+      "unit": "us",
+      "count_per_run": [
+        124,
+        125,
+        124,
+        123,
+        126
+      ],
+      "p50_median": 763280,
+      "p90_median": 926415,
+      "p99_median": 952362,
+      "max_of_runs": 989972,
+      "invalid_per_run": [
+        132,
+        131,
+        132,
+        133,
+        130
+      ]
+    },
+    "answer_latency/echo/offered32": {
+      "unit": "us",
+      "count_per_run": [
+        64,
+        64,
+        64,
+        64,
+        64
+      ],
+      "p50_median": 73989,
+      "p90_median": 113445,
+      "p99_median": 619977,
+      "max_of_runs": 667007
+    },
+    "answer_latency/echo/offered64": {
+      "unit": "us",
+      "count_per_run": [
+        128,
+        128,
+        128,
+        128,
+        128
+      ],
+      "p50_median": 287080,
+      "p90_median": 448801,
+      "p99_median": 475620,
+      "max_of_runs": 507949
+    },
+    "clock_bracket/none": {
+      "unit": "ns",
+      "count_per_run": [
+        2048,
+        2048,
+        2048,
+        2048,
+        2048
+      ],
+      "p50_median": 112,
+      "p90_median": 112,
+      "p99_median": 112,
+      "max_of_runs": 20976
+    },
+    "clock_call/monotonic_time": {
+      "unit": "ns",
+      "count_per_run": [
+        20,
+        20,
+        20,
+        20,
+        20
+      ],
+      "p50_median": 63647,
+      "p90_median": 70155,
+      "p99_median": 74231,
+      "max_of_runs": 80077
+    },
+    "service/checksum": {
+      "unit": "us",
+      "count_per_run": [
+        30,
+        30,
+        30,
+        30,
+        30
+      ],
+      "p50_median": 55770,
+      "p90_median": 71094,
+      "p99_median": 85997,
+      "max_of_runs": 93772
+    },
+    "service/echo": {
+      "unit": "us",
+      "count_per_run": [
+        30,
+        30,
+        30,
+        30,
+        30
+      ],
+      "p50_median": 60989,
+      "p90_median": 73919,
+      "p99_median": 82971,
+      "max_of_runs": 98685
+    },
+    "service/spin128": {
+      "unit": "us",
+      "count_per_run": [
+        30,
+        30,
+        30,
+        30,
+        30
+      ],
+      "p50_median": 131163,
+      "p90_median": 175038,
+      "p99_median": 17073544,
+      "max_of_runs": 21197106
+    },
+    "service/spin16": {
+      "unit": "us",
+      "count_per_run": [
+        30,
+        30,
+        30,
+        30,
+        30
+      ],
+      "p50_median": 56910,
+      "p90_median": 76749,
+      "p99_median": 89708,
+      "max_of_runs": 104537
+    },
+    "service/spin512": {
+      "unit": "us",
+      "count_per_run": [
+        30,
+        30,
+        30,
+        30,
+        30
+      ],
+      "p50_median": 821627,
+      "p90_median": 878075,
+      "p99_median": 21153738,
+      "max_of_runs": 21648986
+    },
+    "tick_lateness/idle/100ms": {
+      "unit": "us",
+      "count_per_run": [
+        100,
+        100,
+        100,
+        100,
+        100
+      ],
+      "p50_median": 5551,
+      "p90_median": 6691,
+      "p99_median": 7570,
+      "max_of_runs": 8273,
+      "missed_per_run": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    "tick_lateness/idle/10ms": {
+      "unit": "us",
+      "count_per_run": [
+        100,
+        100,
+        100,
+        100,
+        100
+      ],
+      "p50_median": 2575,
+      "p90_median": 4617,
+      "p99_median": 5312,
+      "max_of_runs": 6624,
+      "missed_per_run": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    "tick_lateness/idle/1ms": {
+      "unit": "us",
+      "count_per_run": [
+        100,
+        100,
+        100,
+        100,
+        100
+      ],
+      "p50_median": 1311,
+      "p90_median": 1514,
+      "p99_median": 1681,
+      "max_of_runs": 1896,
+      "missed_per_run": [
+        92,
+        99,
+        93,
+        97,
+        88
+      ]
+    },
+    "tick_lateness/spin/100ms": {
+      "unit": "us",
+      "count_per_run": [
+        100,
+        100,
+        100,
+        100,
+        100
+      ],
+      "p50_median": 3275,
+      "p90_median": 38542,
+      "p99_median": 91618,
+      "max_of_runs": 263066,
+      "missed_per_run": [
+        3,
+        2,
+        0,
+        3,
+        1
+      ]
+    },
+    "tick_lateness/spin/10ms": {
+      "unit": "us",
+      "count_per_run": [
+        100,
+        100,
+        100,
+        100,
+        100
+      ],
+      "p50_median": 2554,
+      "p90_median": 5499,
+      "p99_median": 8366,
+      "max_of_runs": 11954,
+      "missed_per_run": [
+        0,
+        0,
+        3,
+        1,
+        1
+      ]
+    },
+    "tick_lateness/spin/1ms": {
+      "unit": "us",
+      "count_per_run": [
+        100,
+        100,
+        100,
+        100,
+        100
+      ],
+      "p50_median": 1615,
+      "p90_median": 5008,
+      "p99_median": 7306,
+      "max_of_runs": 15368,
+      "missed_per_run": [
+        209,
+        178,
+        157,
+        189,
+        183
+      ]
+    },
+    "timer_ppc/none": {
+      "unit": "ns",
+      "count_per_run": [
+        2048,
+        2048,
+        2048,
+        2048,
+        2048
+      ],
+      "p50_median": 47696,
+      "p90_median": 52320,
+      "p99_median": 73760,
+      "max_of_runs": 430480
+    }
+  },
+  "samples": {
+    "drain/idle": {
+      "unit": "ms",
+      "invalid": {},
+      "n": 20,
+      "min": 386,
+      "median": 428,
+      "max": 680
+    },
+    "drain/spin512": {
+      "unit": "ms",
+      "invalid": {},
+      "n": 10,
+      "min": 250,
+      "median": 413,
+      "max": 453
+    },
+    "start_to_ready/none": {
+      "unit": "ms",
+      "invalid": {},
+      "n": 30,
+      "min": 404,
+      "median": 674,
+      "max": 1324
+    }
+  },
+  "rate_steps": {
+    "32_per_s": {
+      "windows_per_run": 20,
+      "admitted_per_run": [
+        64,
+        64,
+        64,
+        64,
+        64
+      ],
+      "per_window_min_max": [
+        3,
+        4
+      ],
+      "spread_permille_per_run": [
+        312,
+        312,
+        312,
+        312,
+        312
+      ],
+      "oldest_max_ms_per_run": [
+        555,
+        497,
+        490,
+        562,
+        632
+      ],
+      "sampler_unreadable_total": 0
+    },
+    "64_per_s": {
+      "windows_per_run": 20,
+      "admitted_per_run": [
+        128,
+        128,
+        128,
+        128,
+        128
+      ],
+      "per_window_min_max": [
+        5,
+        7
+      ],
+      "spread_permille_per_run": [
+        156,
+        156,
+        156,
+        312,
+        156
+      ],
+      "oldest_max_ms_per_run": [
+        414,
+        406,
+        422,
+        431,
+        391
+      ],
+      "sampler_unreadable_total": 0
+    },
+    "128_per_s": {
+      "windows_per_run": 20,
+      "admitted_per_run": [
+        124,
+        124,
+        124,
+        123,
+        126
+      ],
+      "per_window_min_max": [
+        2,
+        14
+      ],
+      "spread_permille_per_run": [
+        1612,
+        1774,
+        1612,
+        1626,
+        1746
+      ],
+      "oldest_max_ms_per_run": [
+        923,
+        907,
+        922,
+        921,
+        863
+      ],
+      "sampler_unreadable_total": 0
+    }
+  }
+}

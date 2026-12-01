@@ -5,7 +5,15 @@ from __future__ import annotations
 import importlib
 from typing import Final
 
-MODULES: Final[tuple[str, ...]] = ("boot", "restart", "orch", "isolated", "arena", "pool")
+MODULES: Final[tuple[str, ...]] = (
+    "boot",
+    "restart",
+    "orch",
+    "isolated",
+    "arena",
+    "pool",
+    "measure",
+)
 
 
 def load() -> None:

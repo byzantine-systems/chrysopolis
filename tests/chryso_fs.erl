@@ -9,8 +9,9 @@ does no I/O, so it stays cheap and keeps working even once the block device
 has been stopped for good. `file:read_file/1` is the part that actually
 touches the disk.
 
-Results are classified with `try`, so success and failure are both
-printable. After give-up the read must fail, and a probe that could only
+Results are classified by running the operation in its own monitored
+process (`chryso_test:isolated/1`), so success and failure are both
+printable without catching anything. After give-up the read must fail, and a probe that could only
 print success would be unable to tell a failure apart from a hang, which is
 precisely the wedge the give-up path exists to prevent.
 
@@ -101,11 +102,10 @@ when the read raises. Scenarios match on the class alone.
 """.
 -spec read_class(file:name_all()) -> ok | error | 'EXIT'.
 read_class(Path) ->
-    try file:read_file(Path) of
-        {ok, _} -> ok;
-        {error, _} -> error
-    catch
-        _:_ -> 'EXIT'
+    case chryso_test:isolated(fun() -> file:read_file(Path) end) of
+        {value, {ok, _}} -> ok;
+        {value, {error, _}} -> error;
+        {exit, _} -> 'EXIT'
     end.
 
 -define(PROBE_FILE, "/eio-probe.bin").
@@ -168,13 +168,15 @@ any of the three steps.
 """.
 -spec put(atom(), 0..255, byte()) -> ok.
 put(Tag, File, Seed) ->
-    Outcome =
-        try file:open(fuzz_path(File), [write, raw, binary]) of
-            {ok, Fd} -> write_sync_close(Fd, Seed);
-            {error, _} = Error -> Error
-        catch
-            _:_ -> {error, exit}
-        end,
+    Outcome = past_open(fun(Opened) ->
+        case file:open(fuzz_path(File), [write, raw, binary]) of
+            {ok, Fd} ->
+                Opened(),
+                write_sync_close(Fd, Seed);
+            {error, _} = Error ->
+                Error
+        end
+    end),
     chryso_test:emit("FS_PUT_" ++ chryso_test:tag(Tag), Outcome).
 
 -doc """
@@ -189,18 +191,18 @@ nothing races it.
 -spec overwrite(atom(), 0..255, byte()) -> ok.
 overwrite(Tag, File, Seed) ->
     Path = fuzz_path(File),
-    Outcome =
-        try file:read_file_info(Path) of
+    Outcome = past_open(fun(Opened) ->
+        case file:read_file_info(Path) of
             {ok, _} ->
+                Opened(),
                 case file:open(Path, [read, write, raw, binary]) of
                     {ok, Fd} -> write_sync_close(Fd, Seed, 0);
                     {error, _} = Error -> Error
                 end;
             {error, _} = Error ->
                 Error
-        catch
-            _:_ -> {error, exit}
-        end,
+        end
+    end),
     chryso_test:emit("FS_OW_" ++ chryso_test:tag(Tag), Outcome).
 
 -doc """
@@ -209,12 +211,7 @@ The system fuzz: delete file `File` and report `FS_RM_<TAG>|ok` or
 """.
 -spec remove(atom(), 0..255) -> ok.
 remove(Tag, File) ->
-    Outcome =
-        try
-            file:delete(fuzz_path(File))
-        catch
-            _:_ -> {error, exit}
-        end,
+    Outcome = outcome(chryso_test:isolated(fun() -> file:delete(fuzz_path(File)) end)),
     chryso_test:emit("FS_RM_" ++ chryso_test:tag(Tag), Outcome).
 
 -doc """
@@ -223,12 +220,9 @@ The system fuzz: rename file `From` to `To` and report `FS_MV_<TAG>|ok` or
 """.
 -spec rename(atom(), 0..255, 0..255) -> ok.
 rename(Tag, From, To) ->
-    Outcome =
-        try
-            file:rename(fuzz_path(From), fuzz_path(To))
-        catch
-            _:_ -> {error, exit}
-        end,
+    Outcome = outcome(
+        chryso_test:isolated(fun() -> file:rename(fuzz_path(From), fuzz_path(To)) end)
+    ),
     chryso_test:emit("FS_MV_" ++ chryso_test:tag(Tag), Outcome).
 
 -doc """
@@ -239,13 +233,50 @@ whole and every byte is `Seed`, `differs` when it is not, or
 -spec get(atom(), 0..255) -> ok.
 get(Tag, File) ->
     Outcome =
-        try file:read_file(fuzz_path(File)) of
-            {ok, Bin} -> whole(Bin);
-            {error, _} = Error -> Error
-        catch
-            _:_ -> {error, exit}
+        case chryso_test:isolated(fun() -> file:read_file(fuzz_path(File)) end) of
+            {value, {ok, Bin}} -> whole(Bin);
+            {value, {error, _} = Error} -> Error;
+            {exit, _} -> {error, exit}
         end,
     chryso_test:emit("FS_GET_" ++ chryso_test:tag(Tag), Outcome).
+
+%% A file operation that died reads as `{error, exit}`, as a probe must
+%% print a failure after the block driver was given up on, never die with it.
+-spec outcome({value, term()} | {exit, term()}) -> term().
+outcome({value, Result}) -> Result;
+outcome({exit, _Reason}) -> {error, exit}.
+
+%% `Op`, run isolated, may die before it calls `Opened` (the step these
+%% probes print as `{error, exit}`) or after it (a probe bug, which still
+%% crashes the probe, as it always did). Raw files belong to the process
+%% that opened them, so `Op` does the whole operation in one process.
+-spec past_open(fun((fun(() -> ok)) -> term())) -> term().
+past_open(Op) ->
+    Self = self(),
+    case
+        chryso_test:isolated(fun() ->
+            Op(fun() ->
+                Self ! {opened, self()},
+                ok
+            end)
+        end)
+    of
+        {value, Result} ->
+            flush_opened(),
+            Result;
+        {exit, Reason} ->
+            case flush_opened() of
+                opened -> exit(Reason);
+                none -> {error, exit}
+            end
+    end.
+
+-spec flush_opened() -> opened | none.
+flush_opened() ->
+    receive
+        {opened, _} -> opened
+    after 0 -> none
+    end.
 
 -spec whole(binary()) -> {ok, byte()} | differs.
 whole(<<Seed, _/binary>> = Bin) when byte_size(Bin) =:= ?FUZZ_SIZE ->

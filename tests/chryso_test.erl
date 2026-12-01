@@ -30,7 +30,7 @@ with the probes, and chryso_orch:ensure/0 loads the orchestrator's.
 %% Loader, used once per boot by the testbed.
 -export([loaded/1]).
 %% Tag plumbing, shared with the sibling chryso_* modules.
--export([emit/2, tag/1, emit_run/3]).
+-export([emit/2, tag/1, emit_run/3, isolated/1]).
 %% Console framing self-check.
 -export([frame_check/1]).
 %% Assertions.
@@ -137,6 +137,28 @@ into.
 -spec emit_run(string(), [chryso_frame:record()], non_neg_integer()) -> ok.
 emit_run(Run, Records, Unexpected) ->
     ?LOG_NOTICE("~ts", [chryso_frame:encode_run(Run, Records, Unexpected)]).
+
+-doc """
+Run `Fun` in its own monitored process and report how it ended, without
+catching anything: `{value, V}` when it returned `V`, `{exit, Reason}` when
+it raised or exited. For probes that must print a failure rather than die
+with it (a file operation after the block driver was given up on). The
+process owns whatever it opens, so `Fun` must do the whole operation, open
+to close.
+""".
+-spec isolated(fun(() -> term())) -> {value, term()} | {exit, term()}.
+isolated(Fun) ->
+    Self = self(),
+    {Pid, Ref} = spawn_monitor(fun() -> Self ! {?MODULE, self(), Fun()} end),
+    %% The value, sent before the process ends, arrives before its 'DOWN'.
+    receive
+        {'DOWN', Ref, process, Pid, normal} ->
+            receive
+                {?MODULE, Pid, V} -> {value, V}
+            end;
+        {'DOWN', Ref, process, Pid, Reason} ->
+            {exit, Reason}
+    end.
 
 -doc """
 Print a control run `<TAG>.CONTROL`, then `<TAG>.PLANTED` with one CRC digit

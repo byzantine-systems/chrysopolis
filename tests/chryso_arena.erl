@@ -353,10 +353,11 @@ field(Bin, Offset, Bits) ->
 %% erlang:memory/0 raises notsup when an allocator is disabled.
 -spec memory(atom()) -> non_neg_integer().
 memory(Kind) ->
-    try
-        erlang:memory(Kind)
-    catch
-        error:notsup -> 0
+    %% `erlang:memory/1` raises `notsup` for a kind the emulator does not
+    %% keep; that kind reads as 0, observed in its own process, not caught.
+    case chryso_test:isolated(fun() -> erlang:memory(Kind) end) of
+        {value, Bytes} -> Bytes;
+        {exit, {notsup, _Stack}} -> 0
     end.
 
 -spec memory_fields() -> [{atom(), non_neg_integer()}].
