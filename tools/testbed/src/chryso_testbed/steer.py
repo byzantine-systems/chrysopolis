@@ -143,24 +143,48 @@ def _request(model: Model, drivers: list[Driver]) -> st.SearchStrategy[Step]:
     )
 
 
-def enabled(model: Model) -> st.SearchStrategy[Step]:
-    """A step that can matter from `model`. Workload first, so shrinking
-    tends toward plain reads and writes."""
-    choices = [writes(model), _get(model), _overwrite(model), _remove(model), _rename(model)]
-    choices += [_arm(model), _corrupt(model)]
+#: Every family of step `offers` can name, in the order it offers them.
+OFFERS: Final[tuple[str, ...]] = (
+    "put", "get", "overwrite", "remove", "rename", "arm", "corrupt", "disarm", "request",
+    "look", "want", "absorb", "rewant", "ping", "unplug", "pause", "reset", "crash-put",
+)  # fmt: skip
+
+
+def offers(model: Model) -> dict[str, st.SearchStrategy[Step]]:
+    """The families of step that can matter from `model`, by name, each with
+    its strategy. A family that cannot matter now is left out: no disarm with
+    nothing armed, no request with no driver to take one, no reset on a
+    damaged volume. Workload first, so shrinking tends toward plain reads and
+    writes. `enabled` draws from all of them; the state machine
+    (chryso_testbed.stateful) makes each a rule whose precondition is its
+    presence here."""
+    found: dict[str, st.SearchStrategy[Step]] = {
+        "put": writes(model),
+        "get": _get(model),
+        "overwrite": _overwrite(model),
+        "remove": _remove(model),
+        "rename": _rename(model),
+        "arm": _arm(model),
+        "corrupt": _corrupt(model),
+    }
     if model.storage.armed is not None:
-        choices.append(st.just(Disarm(kind="disarm")))
+        found["disarm"] = st.just(Disarm(kind="disarm"))
     if drivers := requestable(model):
-        choices.append(_request(model, drivers))
-    choices += _orchestration(model)
-    choices += [
-        st.just(Ping(kind="ping")),
-        st.builds(Unplug, kind=st.just("unplug"), ms=st.integers(0, 1500)),
-        st.builds(Pause, kind=st.just("pause"), ms=st.integers(0, 1000)),
-    ]
+        found["request"] = _request(model, drivers)
+    found |= _orchestration(model)
+    found |= {
+        "ping": st.just(Ping(kind="ping")),
+        "unplug": st.builds(Unplug, kind=st.just("unplug"), ms=st.integers(0, 1500)),
+        "pause": st.builds(Pause, kind=st.just("pause"), ms=st.integers(0, 1000)),
+    }
     if not model.storage.damaged:  # a damaged volume may not mount again
-        choices += [st.just(Reset(kind="reset")), _crash_put(model)]
-    return st.one_of(choices)
+        found |= {"reset": st.just(Reset(kind="reset")), "crash-put": _crash_put(model)}
+    return found
+
+
+def enabled(model: Model) -> st.SearchStrategy[Step]:
+    """A step that can matter from `model`: any of `offers`."""
+    return st.one_of(list(offers(model).values()))
 
 
 RECOVERABLE: Final[tuple[Literal["blk", "eth"], ...]] = ("blk", "eth")
@@ -201,15 +225,15 @@ def _rewant(model: Model) -> st.SearchStrategy[Step]:
     return st.builds(Rewant, kind=st.just("rewant"), driver=st.sampled_from(wanted))
 
 
-def _orchestration(model: Model) -> list[st.SearchStrategy[Step]]:
-    """The orchestrator's steps that can matter from `model`."""
-    choices = [_look(model)]
+def _orchestration(model: Model) -> dict[str, st.SearchStrategy[Step]]:
+    """The orchestrator's steps that can matter from `model`, by name."""
+    choices = {"look": _look(model)}
     if requestable(model) or not all(model.root.up(d) for d in RECOVERABLE):
-        choices.append(_want(model))
+        choices["want"] = _want(model)
     if any(model.root.up(d) for d in RECOVERABLE):
-        choices.append(_absorb(model))
+        choices["absorb"] = _absorb(model)
     if model.orch.wanted:
-        choices.append(_rewant(model))
+        choices["rewant"] = _rewant(model)
     return choices
 
 

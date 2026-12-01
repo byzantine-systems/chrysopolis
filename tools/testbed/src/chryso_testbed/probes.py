@@ -50,6 +50,13 @@ async def call(machine: Machine, expression: str, expect: str) -> Hit:
     return await machine.console.wait(expect, since=mark)
 
 
+async def preload_orchestrator(machine: Machine) -> None:
+    """Load the orchestrator's code now, while the disk is there: a fuzz step
+    may need it after Root has given up on the block driver."""
+    async with asyncio.timeout(120):
+        await call(machine, "chryso_orch:preload(boot).", r"BOOT_ORCH_LOADED\|ok")
+
+
 async def settle(machine: Machine, seconds: float) -> None:
     """Let `seconds` pass with every failure pattern and QMP event still
     armed: a wait that cannot match, bounded by the window. A failure during

@@ -567,7 +567,8 @@ class StorageModel:
             case "unknown":
                 return frozenset({False, True})
             case "torn":
-                return frozenset({True, Status.ENOENT in chart.model.before})
+                # A first put cut early leaves no entry; a rewrite always does.
+                return frozenset({True, Status.ENOENT not in chart.model.before})
             case _:
                 return frozenset({True})
 
@@ -751,20 +752,37 @@ class StorageModel:
 type NetStep = Ping | Unplug | Pause
 
 
+class ImpossibleOutcome(ValueError):
+    """An outcome a component's own table does not allow: the history is
+    impossible, so the model refuses it rather than absorbing it."""
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class NetModel:
     """The network as the guest sees it. A cut link or a pause is restored
     before the step ends, so nothing outlives a step today."""
 
-    def expect(self, step: NetStep, *, up: bool) -> Allowed[Outcome]:
-        """`up` is whether Root still runs the NIC driver."""
+    def expect(self, step: NetStep, *, up: bool, recovering: bool = False) -> Allowed[Outcome]:
+        """`up` is whether Root still runs the NIC driver, `recovering` whether
+        it is still reconciling after a restart, when a ping may also go
+        unanswered. The component owns this whole table: `Model.expect` only
+        delegates to it, and `after` refuses by it (W20)."""
         match step:
             case Ping():
-                return expect(OK) if up else expect(Status.UNREACHABLE)
+                allowed = expect(OK) if up else expect(Status.UNREACHABLE)
+                return (allowed | expect(Status.UNREACHABLE)) if recovering else allowed
             case Unplug() | Pause():
                 return expect(OK)
 
-    def after(self, step: NetStep, outcome: Outcome) -> NetModel:
+    def after(
+        self, step: NetStep, outcome: Outcome, *, up: bool, recovering: bool = False
+    ) -> NetModel:
+        """Nothing outlives a step, so the state is unchanged, but an outcome
+        outside this component's own table is an impossible history and is
+        refused, as the other components' charts refuse one."""
+        allowed = self.expect(step, up=up, recovering=recovering)
+        if outcome not in allowed:
+            raise ImpossibleOutcome(f"{step!r}: {outcome!r} is not a net outcome here")
         return self
 
     def key(self) -> tuple[object, ...]:
@@ -848,15 +866,10 @@ class Model:
                 return (allowed | expect(EIO, ERROR)) if self.root.recovering("blk") else allowed
             case Arm() | Disarm() | Corrupt():
                 return self.storage.expect(step, up=self.root.up("blk"))
-            case Ping():
-                allowed = self.net.expect(step, up=self.root.up("eth"))
-                return (
-                    (allowed | expect(Status.UNREACHABLE))
-                    if self.root.recovering("eth")
-                    else allowed
+            case Ping() | Unplug() | Pause():
+                return self.net.expect(
+                    step, up=self.root.up("eth"), recovering=self.root.recovering("eth")
                 )
-            case Unplug() | Pause():
-                return self.net.expect(step, up=self.root.up("eth"))
             case Want(driver=d):
                 if not self.orch.observable:
                     return expect(ERROR)
@@ -895,7 +908,15 @@ class Model:
             case Put() | Overwrite() | Get() | Remove() | Rename() | Arm() | Disarm() | Corrupt():
                 model = replace(self, storage=self.storage.after(step, outcome))
             case Ping() | Unplug() | Pause():
-                model = replace(self, net=self.net.after(step, outcome))
+                model = replace(
+                    self,
+                    net=self.net.after(
+                        step,
+                        outcome,
+                        up=self.root.up("eth"),
+                        recovering=self.root.recovering("eth"),
+                    ),
+                )
             case Want(driver=d) if self.orch.observable:
                 restart = Restart(kind="restart", driver=d)
                 model = replace(

@@ -28,7 +28,6 @@ from hypothesis_jsonschema import from_schema
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 from chryso_testbed import crashcheck, crashlog, inject, probes, rootlog
-from chryso_testbed.__main__ import load
 from chryso_testbed.abi import Abi
 from chryso_testbed.blkdebug import PLAN, Expected, Plan, shaped
 from chryso_testbed.blkdebug import SCHEMA as PLAN_SCHEMA
@@ -247,12 +246,6 @@ async def orchestrator_audits(
     event("audited")
 
 
-@pytest.fixture(scope="session")
-def testbed(tmp_path_factory: pytest.TempPathFactory) -> Settings:
-    manifest = Path(os.environ["CHRYSO_TESTBED_MANIFEST"])
-    return load(manifest, tmp_path_factory.mktemp("system"), 1)
-
-
 @pytest.mark.asyncio
 @settings(
     max_examples=KNOBS.examples,
@@ -389,8 +382,15 @@ async def test_the_system_does_what_its_model_allows(testbed: Settings, run: Run
             await m.console.wait(r"SOCKET_SMOKE\|DHCP:")
             banner = await m.console.wait("Eshell")
             await probes.load_test_modules(m, testbed.test_modules, banner)
+            await probes.preload_orchestrator(m)
         model = await inject.check(
-            m, program, model, abi=testbed.abi, modules=testbed.test_modules, observe=observe
+            m,
+            program,
+            model,
+            abi=testbed.abi,
+            modules=testbed.test_modules,
+            observe=observe,
+            ready=probes.preload_orchestrator,
         )
         for driver in model.root.gone:
             event(f"gave up {driver}")

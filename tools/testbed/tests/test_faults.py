@@ -15,6 +15,7 @@ state they need instead of waiting for it. Each caught a planted defect:
 | a reset keeps Root's budgets or the armed fault | test_a_reset_forgets_root_and_keeps_the_disk |
 | a crashed write leaves its file held | test_a_crashed_write_changes_only_its_file |
 | a crashed rewrite may read as anything | test_a_crashed_write_changes_only_its_file |
+| a torn file may be absent only if it existed | test_a_crashed_write_changes_only_its_file |
 | a reset is offered on a damaged volume | test_steer.test_no_reset_is_offered_on_a_damaged_volume |
 | the rename scenario aims at a held target | test_steer.test_the_rename_scenario_moves_... |
 | a rename leaves its source held | test_a_renamed_file_reads_under_its_new_name |
@@ -430,7 +431,10 @@ def test_a_crashed_write_changes_only_its_file(
     model: Model, file: int, seed: int, after: int
 ) -> None:
     """A crash mid-rewrite tears only its own file, which then reads as before,
-    empty (differs) or whole with the new seed, and nothing else."""
+    empty (differs) or whole with the new seed, and nothing else. The file
+    may be missing afterwards only if it was absent before: a first put cut
+    early leaves no entry, a rewrite always leaves one (the state machine
+    found the two swapped, on QEMU)."""
     was = model.storage.file(file)
     crashed = model.after(
         CrashPut(kind="crash-put", file=file, seed=seed, after_ms=after), Status.OK
@@ -449,6 +453,13 @@ def test_a_crashed_write_changes_only_its_file(
         assert crashed.expect(Get(kind="get", file=file)) == expect(
             before[was.at], Status.DIFFERS, Seed(seed)
         )
+        for change in (
+            Remove(kind="remove", file=file),
+            Overwrite(kind="overwrite", file=file, seed=seed),
+        ):
+            allowed = crashed.expect(change)
+            assert (Status.ENOENT in allowed) == (was.at == "absent"), (change, allowed)
+            event(f"torn from {was.at}")
 
 
 # --- storage -------------------------------------------------------------------------
