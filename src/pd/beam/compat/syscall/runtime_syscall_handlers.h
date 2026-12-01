@@ -49,7 +49,6 @@ static_assert(sizeof(void *) == sizeof(uintptr_t));
 
 /* Descriptor plumbing ERTS creates for itself (runtime_sys_fd.c). */
 long runtime_sys_pipe2(va_list ap);
-long runtime_sys_timerfd_create(va_list ap);
 long runtime_sys_socketpair(va_list ap);
 
 /* Readiness and idle waits (runtime_sys_poll.c). */

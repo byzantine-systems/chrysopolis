@@ -1,5 +1,5 @@
 /*
- * pipe2, timerfd_create and socketpair for ERTS-internal plumbing.
+ * pipe2 and socketpair for ERTS-internal plumbing.
  *
  * None of these carries application data. Networking goes through the libc
  * socket layer (sock.c, tcp.c, lwIP), and readiness comes from the serial RX
@@ -10,10 +10,11 @@
  * read end stays readable until drained: erts_poll_wait leaves its wait only
  * when the pipe reads as ready. Each write also pulses idle waiters.
  *
- * timerfd_create: the emulator was cross-built with timerfd support for its
- * time-correction machinery. The descriptor never reports an expiration. The
- * sDDF timer drives the monotonic clock behind clock_gettime and
- * clock_nanosleep.
+ * There is no timerfd. ERTS uses one, when its headers offer it, as the
+ * timeout of every timed epoll_wait (erl_poll.c, check_fd_events), so a
+ * descriptor that never reports an expiration left those waits to end on some
+ * other notification. ERTS is built without it (modules/erts.nix) and passes
+ * its timeout to epoll_pwait, which arms the sDDF timer (runtime_sys_poll.c).
  *
  * socketpair: ERTS's spawn_init opens an AF_UNIX pair to talk to its port
  * forker (erl_child_setup). OS processes cannot be spawned, but spawn_init has
@@ -150,12 +151,6 @@ long runtime_sys_pipe2(va_list ap) {
   pipefd[0] = fds[0];
   pipefd[1] = fds[1];
   return 0;
-}
-
-long runtime_sys_timerfd_create(va_list ap) {
-  (void)ap;
-  return runtime_fd_alloc(runtime_fd_empty_read, runtime_fd_discard_write,
-                          nullptr, O_RDWR | O_NONBLOCK);
 }
 
 long runtime_sys_socketpair(va_list ap) {

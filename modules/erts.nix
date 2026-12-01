@@ -40,7 +40,7 @@
           erl_xcomp_reliable_fpe=no
           erl_xcomp_poll=yes
           erl_xcomp_epoll=yes
-          erl_xcomp_timerfd=yes
+          ac_cv_header_sys_timerfd_h=no
           erl_xcomp_kqueue=no
           erl_xcomp_putenv_copy=no
           erl_xcomp_msgend_copy=no
@@ -51,6 +51,18 @@
                         # The top-level ./configure reads erl_xcomp_* from the
                         # environment; --xcomp-conf is an otp_build-only flag, so we
                         # export the values ourselves instead of passing the file.
+                        #
+                        # ac_cv_header_sys_timerfd_h=no answers configure's check
+                        # for <sys/timerfd.h> (there is no erl_xcomp_ switch for
+                        # it). With the header, erl_poll.c turns every timed
+                        # scheduler wait into timerfd_settime() and an
+                        # epoll_wait() with no timeout, and this system has no
+                        # timerfd: the wait then ended only on some other
+                        # notification, up to 100 ms late (the lwIP tick).
+                        # Without it the wait is epoll_wait() with a millisecond
+                        # timeout, which beam_server arms on the sDDF timer. The
+                        # installPhase refuses an archive that still names
+                        # timerfd.
                         set -a
                         . ./xcomp.conf
                         set +a
@@ -113,6 +125,12 @@
           # That is exactly the liberts.a we want.
           cp bin/$target/libbeam.a $out/lib/liberts.a
           $RANLIB $out/lib/liberts.a
+
+          # See configurePhase: the emulator must not wait on a timerfd.
+          if $NM $out/lib/liberts.a | grep -q 'timerfd'; then
+            echo "liberts.a references timerfd: its timed waits would never be armed" >&2
+            exit 1
+          fi
 
           # Ship the emulator's bundled dependency archives (pcre, ryu,
           # zstd, zlib, micro-openssl, ethread, ...) so the liberts.a 

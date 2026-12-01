@@ -27,7 +27,11 @@ static_assert(SYS_geteuid == 175);
 static_assert(SYS_getegid == 177);
 
 /* Accepted and ignored: signal masks, affinity changes, thread names, madvise
- * hints, timerfd arming and thread signals have no effect in this PD. */
+ * hints and thread signals have no effect in this PD. Only a call whose effect
+ * nothing waits for belongs here. timerfd arming did not: ERTS waited for the
+ * expiry it had been told was armed, so its timed waits ran up to 100 ms late.
+ * The timerfd calls are unregistered now (ENOSYS and a console line), and ERTS
+ * is built without them (modules/erts.nix). */
 static long runtime_sys_ok(va_list ap) {
   (void)ap;
   return 0;
@@ -64,9 +68,6 @@ static const struct syscall_binding defined_syscalls[] = {
      * neither yields nor parks, and ERTS boot needs a cothread-blocking one. */
     {SYS_ppoll, runtime_sys_ppoll},
     {SYS_pipe2, runtime_sys_pipe2},
-    {SYS_timerfd_create, runtime_sys_timerfd_create},
-    {SYS_timerfd_settime, runtime_sys_ok},
-    {SYS_timerfd_gettime, runtime_sys_ok},
     {SYS_tkill, runtime_sys_ok},
     {SYS_tgkill, runtime_sys_ok},
     {SYS_futex, runtime_sys_futex},

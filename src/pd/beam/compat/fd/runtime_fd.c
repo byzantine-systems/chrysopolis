@@ -1,7 +1,7 @@
 /*
  * Synthetic descriptors for ERTS-internal plumbing.
  *
- * ERTS creates pipes, timerfds and socketpairs for its own coordination. None
+ * ERTS creates pipes and socketpairs for its own coordination. None
  * of them carries data here, so their descriptors are callback-backed entries
  * in the libc table. Pipes count unread bytes (runtime_sys_fd.c); the rest
  * discard writes and read as EOF or an always-empty queue. A discarded write
