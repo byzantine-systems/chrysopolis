@@ -843,6 +843,10 @@ pub fn build(b: *std.Build) void {
         beam_test.root_module.addCSourceFile(.{ .file = b.path("src/pd/test_support/arena_fixture.c"), .flags = first_party_flags });
         beam_test.root_module.addCSourceFile(.{ .file = b.path("src/pd/test_support/pool_fixture.c"), .flags = first_party_flags });
         beam_test.root_module.addCSourceFile(.{ .file = b.path("src/pd/test_support/fixture_ppc.c"), .flags = first_party_flags });
+        // The clock cost fixture (B6.11) and its pure summaries, in beam_test.elf only.
+        beam_test.root_module.addCSourceFile(.{ .file = b.path("src/pd/test_support/clock_fixture.c"), .flags = first_party_flags });
+        beam_test.root_module.addCSourceFile(.{ .file = b.path("src/lib/measure/measure.c"), .flags = first_party_flags });
+        beam_test.root_module.addIncludePath(b.path("src/lib/measure"));
         // The pool fixture's identity writer and journal come from the glue.
         beam_test.root_module.addIncludePath(b.path("src/lib/abi"));
         beam_test.root_module.addIncludePath(b.path("src/lib/journal"));

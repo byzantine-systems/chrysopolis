@@ -40,6 +40,9 @@ extern void command_fixture_run(void) __attribute__((weak));
 extern void pool_fixture_run(void) __attribute__((weak));
 /* Also test-image only: probes calloc's zero-fill after libc, before ERTS. */
 extern void arena_fixture_run(void) __attribute__((weak));
+/* Also test-image only: times the timer PPC against the counter, before
+ * ERTS (B6.11). */
+extern void clock_fixture_run(void) __attribute__((weak));
 
 /* Leftover ready cothreads resume on the next timer tick. */
 static void drain_cothreads(void) {
@@ -86,6 +89,9 @@ runtime_status_t runtime_lifecycle_start(void) {
   }
   if (pool_fixture_run != NULL) {
     pool_fixture_run();
+  }
+  if (clock_fixture_run != NULL) {
+    clock_fixture_run();
   }
 
   /* Binding the filesystem precedes libc because libc_init_file installs its

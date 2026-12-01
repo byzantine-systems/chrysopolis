@@ -724,6 +724,25 @@
           touch $out
         '';
 
+        # The clock fixture (B6.11) is in beam_test.elf, where images enable it
+        # by its magic, and in no shipped ELF: its section and storage must be
+        # absent from beam_server.elf and worker.elf. An image that does not
+        # patch it keeps the section zero (check-image.py untouched-sections).
+        clock-fixture-absent = pkgs.runCommand "chrysopolis-clock-fixture-absent" { } ''
+          nm=${chryso.llvm.libllvm}/bin/llvm-nm
+          $nm --defined-only ${config.packages.beam-zig}/bin/beam_test.elf | grep ' clock_fixture_config$' >/dev/null ||
+            { echo "clock-fixture-absent: beam_test.elf has no clock_fixture_config" >&2; exit 1; }
+          for elf in ${config.packages.beam-zig}/bin/beam_server.elf ${config.packages.beam-zig}/bin/worker.elf; do
+            # Defined symbols only: every beam_server carries the lifecycle's weak,
+            # undefined reference to clock_fixture_run, as for every fixture.
+            if $nm --defined-only "$elf" | grep -E ' (clock_fixture_config|clock_fixture_run)$' >/dev/null; then
+              echo "clock-fixture-absent: $elf carries the clock fixture" >&2
+              exit 1
+            fi
+          done
+          touch $out
+        '';
+
         # The worker negative controls stay out of every shipped worker.elf:
         # each flavour's marker is in its own worker and in no other build's.
         pool-nc-absent = pkgs.runCommand "chrysopolis-pool-nc-absent" { } ''

@@ -137,10 +137,17 @@
       "the arena's no-reuse control is built only into arena-bump-image, never into a shipped or traced beam_server, checked against the control ELF"
     ]
   },
+  "clock-fixture-absent": {
+    "kind": "generated-artifact",
+    "protects": [
+      "the clock cost fixture is in beam_test.elf and in no shipped beam_server.elf or worker.elf"
+    ]
+  },
   "test-only-patches": {
     "kind": "pure",
     "protects": [
       "ERTS flags and the arena zero fixture patch only beam_test.elf images, never a production image",
+      "the clock fixture patches only beam_test.elf images, on any profile",
       "each measurement arm changes exactly one ERTS flag",
       "an image names its topology only by profile: an unknown profile, an old topology argument and a test Root outside the restart profile are refused"
     ]

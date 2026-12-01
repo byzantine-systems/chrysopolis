@@ -305,6 +305,10 @@
           # Enable the beam_test-only pool readiness fixture
           # (src/pd/test_support/pool_fixture.c) by patching its magic.
           poolFixture ? false,
+          # Enable the beam_test-only clock cost fixture
+          # (src/pd/test_support/clock_fixture.c) by patching its magic. Any
+          # profile: the timer PPC it times is in every topology.
+          clockFixture ? false,
           # Stage this worker.elf in place of beam-zig's, for the negative
           # control built without the worker's slot check. null stages the
           # shipped one.
@@ -316,6 +320,9 @@
         assert pkgs.lib.assertMsg (
           poolFixture -> pkgs.lib.hasSuffix "/beam_test.elf" beamElf
         ) "${imgName}: poolFixture is for test images (beam_test.elf) only";
+        assert pkgs.lib.assertMsg (
+          clockFixture -> pkgs.lib.hasSuffix "/beam_test.elf" beamElf
+        ) "${imgName}: clockFixture is for test images (beam_test.elf) only";
         assert pkgs.lib.assertMsg (
           (ertsArgs != null || arenaFixture != null) -> pkgs.lib.hasSuffix "/beam_test.elf" beamElf
         ) "${imgName}: ertsArgs and arenaFixture are for test images (beam_test.elf) only";
@@ -335,6 +342,7 @@
             spec = specFixture;
             command = commandFixture;
             pool = poolFixture;
+            clock = clockFixture;
             arena = arenaFixture;
             orch_boot =
               if orchBoot == null then
@@ -724,6 +732,12 @@
             owner = "fixture:pool";
             section = ".pool_fixture_config";
             magic = "0x315849464c4f4f50";
+          })}
+          # "CLOCKFX1" little-endian. The section exists only in beam_test.elf.
+          ${pkgs.lib.optionalString clockFixture (patchFixture {
+            owner = "fixture:clock";
+            section = ".clock_fixture_config";
+            magic = "0x3158464b434f4c43";
           })}
           ${pkgs.lib.optionalString (orchBoot != null) (patchOrchBoot orchBoot)}
           ${pkgs.lib.optionalString (ertsArgs != null) (patchErtsArgs ertsArgs)}
@@ -1248,6 +1262,14 @@
           };
         };
 
+        # The clock cost measurement (B6.11): test-image with the clock fixture,
+        # which times the timer PPC against the counter before ERTS starts.
+        clock-measure-image = mkSel4Image {
+          imgName = "sel4-beam-clock-measure-image";
+          beamElf = "${config.packages.beam-zig}/bin/beam_test.elf";
+          clockFixture = true;
+        };
+
         # The arena measurement. arena-zero-image runs the zero fixture, which
         # asks whether calloc hands a warm incarnation dirty memory.
         # The two arms add one allocator flag each to the default topology:
@@ -1416,6 +1438,17 @@
           profile = "pool";
           poolFixture = true;
         };
+        # The clock fixture is a beam_test.elf affordance on any profile.
+        assert refused {
+          beamElf = production;
+          clockFixture = true;
+        };
+        assert builtins.isString
+          (mkSel4Image {
+            imgName = "control-clock";
+            beamElf = testElf;
+            clockFixture = true;
+          }).drvPath;
         assert builtins.isString
           (mkSel4Image {
             imgName = "control-pool";

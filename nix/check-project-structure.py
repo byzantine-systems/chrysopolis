@@ -100,6 +100,7 @@ def permitted_framework(path: str, kind: str) -> bool:
         "src/pd/test_support/command_fixture.c",
         "src/pd/test_support/arena_fixture.c",
         "src/pd/test_support/pool_fixture.c",
+        "src/pd/test_support/clock_fixture.c",
         "src/pd/test_support/fixture_ppc.c",
     ):
         return kind == "kernel"

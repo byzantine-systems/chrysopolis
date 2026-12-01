@@ -31,6 +31,7 @@
         "fallback-image"
         "fallback-nomap-image"
         "arena-zero-image"
+        "clock-measure-image"
         "arena-dump-image"
         "arena-mcs0-image"
         "arena-sbc-image"

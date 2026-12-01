@@ -26,6 +26,10 @@ void beam_timer_arm(uint64_t deadline_ns) {
   }
 }
 
+uint64_t beam_timer_now(void) {
+  return sddf_timer_time_now(timer_config.driver_id);
+}
+
 void runtime_timer_notified(microkit_channel ch) {
   if (ch == timer_config.driver_id) {
     beam_timer_deadline = 0;

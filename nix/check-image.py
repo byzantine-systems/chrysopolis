@@ -115,6 +115,7 @@ FIXTURE_MAGIC = {
     "spec": b"SPECFIX1",
     "command": b"CMDFIX01",
     "pool": b"POOLFIX1",
+    "clock": b"CLOCKFX1",
     "arena_zero": b"ARENAFX1",
     "arena_dump": b"ARENADMP",
 }
@@ -122,6 +123,7 @@ FIXTURE_SECTION = {
     "spec": ".spec_fixture_config",
     "command": ".command_fixture_config",
     "pool": ".pool_fixture_config",
+    "clock": ".clock_fixture_config",
     "arena": ".arena_fixture_config",
     "orch_boot": ".orchestrator_boot_config",
     "erts_args": ".erts_args_config",
@@ -236,7 +238,7 @@ def fixture_sections(fixtures: dict[str, Any], abi_tool: str | None) -> Sections
             (f"fixture:{name}",), data
         )
 
-    for name in ("spec", "command", "pool"):
+    for name in ("spec", "command", "pool", "clock"):
         if fixtures.get(name):
             put(name, FIXTURE_MAGIC[name])
     if arena := fixtures.get("arena"):
