@@ -182,13 +182,8 @@ prop_bad_counts_are_refused_at_the_call() ->
                     disrupting -> {Bad, 0};
                     not_ready -> {0, Bad}
                 end,
-            Raised =
-                try chryso_budget:allowed(ok(Budgets), 4, D, N, 0) of
-                    _ -> false
-                catch
-                    error:function_clause -> true
-                end,
-            Raised
+            raises:outcome(fun() -> chryso_budget:allowed(ok(Budgets), 4, D, N, 0) end) =:=
+                {raised, function_clause}
         end
     ).
 

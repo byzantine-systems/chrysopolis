@@ -163,6 +163,8 @@ Laws (`prop_slot_life`), each with the planted defect that breaks it:
     notify := none | drain | abandon | settle,
     settle_at := none | integer(),
     reclaim := boolean(),
+    %% When the slot last became ready; `started_at` is when that start began.
+    ready_at := none | non_neg_integer(),
     retry_at := none | integer(),
     backoff := chryso_backoff:backoff(),
     moves := [{phase(), atom(), phase()}]
@@ -194,6 +196,7 @@ new(K, #{start_deadline_ms := D, command_ms := C, backoff := BC} = Config, Now) 
         notify => none,
         settle_at => none,
         reclaim => false,
+        ready_at => none,
         retry_at => none,
         backoff => B,
         moves => []
@@ -270,6 +273,7 @@ view(L) ->
             notify,
             settle_at,
             reclaim,
+            ready_at,
             now
         ],
         L
@@ -445,9 +449,14 @@ lift(L) ->
 
 judge_starting(L) ->
     case conditions(L) of
-        #{initialized := true} -> move(matching_readiness, ready, L);
-        #{failed := true} -> fault(L);
-        _ -> starting_clock(L)
+        #{initialized := true} ->
+            %% The start-to-ready time is the measurement B6.11 records.
+            #{now := Now} = L,
+            move(matching_readiness, ready, L#{ready_at := Now});
+        #{failed := true} ->
+            fault(L);
+        _ ->
+            starting_clock(L)
     end.
 
 %% Started at the slot's generation and then lost it: Root holds the slot
