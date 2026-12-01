@@ -28,7 +28,8 @@
         ${config.packages.abi-tool}/bin/gen-orchestrator-abi erlang ${dir}/erlang
         ${config.packages.abi-tool}/bin/gen-orchestrator-abi vectors ${dir}/vectors
       '';
-      # The orchestrator umbrella's test deps (PropEr, Snabbkaffe), exported by the
+      # The orchestrator umbrella's deps (telemetry, and PropEr and Snabbkaffe for
+      # tests), exported by the
       # rebar3_nix plugin (`rebar3 as test nix lock -o rebar-deps.nix` in apps/), so
       # nothing comes from Hex at build time.
       chrysoAppsDeps = import ../apps/rebar-deps.nix {
@@ -63,6 +64,7 @@
             ];
           };
           beamDeps = [
+            chrysoAppsDeps.telemetry
             chrysoAppsDeps.proper
             chrysoAppsDeps.snabbkaffe
           ];

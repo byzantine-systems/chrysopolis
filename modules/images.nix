@@ -887,7 +887,7 @@
           export HOME=$TMPDIR
           # The umbrella's relx declaration names what the orch role ships.
           escript ${../nix/orch-release.escript} $out ${../apps/rebar.config} orch \
-            ${core} ${config.packages.abi-modules} ${orchestrator}
+            ${config.packages.telemetry-modules} ${core} ${config.packages.abi-modules} ${orchestrator}
         '';
 
       # The FAT disk, as a function of the orchestrator's guest beams, so a
@@ -990,6 +990,9 @@
             mcopy -i $part ${config.packages.abi-modules}/ebin/* ::/lib/chryso_abi/ebin/
             mmd -i $part ::/lib/chryso_orchestrator ::/lib/chryso_orchestrator/ebin
             mcopy -i $part ${orchestrator}/ebin/* ::/lib/chryso_orchestrator/ebin/
+            # telemetry, the orchestrator's one runtime dependency.
+            mmd -i $part ::/lib/telemetry ::/lib/telemetry/ebin
+            mcopy -i $part ${config.packages.telemetry-modules}/ebin/* ::/lib/telemetry/ebin/
 
             # A large inert read target for blk-fault-smoke. Small BEAM files
             # can cross the virtio block path before the coordinated fault

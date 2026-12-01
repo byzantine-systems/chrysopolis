@@ -85,7 +85,7 @@ prop_slots() ->
         begin
             Sup = start(),
             {History, State, Result} = run_commands(?MODULE, Cmds),
-            Final = (catch settled(State)),
+            Final = settled(State),
             stop(Sup),
             ?WHENFAIL(
                 io:format(
@@ -332,6 +332,8 @@ start() ->
     erase_wants(),
     {ok, _} = chryso_fake_root:start(),
     {ok, _} = chryso_fake_pool:start(?LAYOUT),
+    %% The dispatcher emits telemetry events (B6.11).
+    {ok, _} = application:ensure_all_started(telemetry),
     {ok, Sup} = chryso_orchestrator_sup:start_link(chryso_fake_root, ?DRIVERS, ?POOL),
     unlink(Sup),
     ok = until(fun() -> length(children()) =:= length(?SLOTS) end),

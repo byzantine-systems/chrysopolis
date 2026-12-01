@@ -47,6 +47,8 @@ the pool degraded.
     scan_ms => non_neg_integer(),
     %% Overrides of the dispatcher's defaults (chryso_pool_sup).
     dispatch => map(),
+    %% The metrics sampler's period and ring (chryso_metrics).
+    metrics => #{period_ms => non_neg_integer(), ring => pos_integer()},
     %% The slot lifecycle's disruption budgets (chryso_budget), default one
     %% release at a time.
     disruption => [map()],
@@ -182,10 +184,9 @@ pardon(Ref) ->
 -doc "Every slot's lifecycle view, or `unknown` when the fleet is down.".
 -spec fleet() -> #{non_neg_integer() => map()} | unknown.
 fleet() ->
-    try
-        chryso_slot_fleet:view(chryso_controller:model(?FLEET, ?TIMEOUT))
-    catch
-        exit:_ -> unknown
+    case chryso_controller:ask(?FLEET, model, ?TIMEOUT) of
+        {reply, Model} -> chryso_slot_fleet:view(Model);
+        unknown -> unknown
     end.
 
 -doc "Refold the fleet's decision log through its pure step.".
@@ -270,8 +271,7 @@ deployed(K, G) ->
 
 -spec report(atom()) -> map() | unknown.
 report(Name) ->
-    try
-        chryso_controller:report(Name, ?TIMEOUT)
-    catch
-        exit:_ -> unknown
+    case chryso_controller:ask(Name, report, ?TIMEOUT) of
+        {reply, Report} -> Report;
+        unknown -> unknown
     end.

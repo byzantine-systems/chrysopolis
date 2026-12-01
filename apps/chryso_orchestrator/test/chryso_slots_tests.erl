@@ -11,6 +11,8 @@ and each kill restarts only what the supervision boundaries say.
 | the pool supervisor `one_for_all` | a_killed_keeper_leaves_the_controllers_running |
 | the top supervisor `rest_for_one` with the pool first | a_pool_crash_leaves_the_drivers_alone |
 | the top supervisor restarting a half that gave up | a_crash_looping_pool_stops_the_tree |
+| the sampler a permanent child of the pool supervisor | a_crash_looping_sampler_leaves_the_pool_alone |
+| the sampler's supervisor a temporary child of the pool | a_port_crash_brings_the_sampler_back |
 """.
 -include_lib("eunit/include/eunit.hrl").
 
@@ -57,12 +59,16 @@ slots_test_() ->
         fun a_killed_port_restarts_the_controllers/1,
         fun a_pool_crash_leaves_the_drivers_alone/1,
         fun a_want_survives_its_controller/1,
+        fun a_crash_looping_sampler_leaves_the_pool_alone/1,
+        fun a_port_crash_brings_the_sampler_back/1,
         fun a_crash_looping_pool_stops_the_tree/1
     ]}.
 
 setup() ->
     {ok, _} = chryso_fake_root:start(),
     {ok, _} = chryso_fake_pool:start(?LAYOUT),
+    %% The dispatcher emits telemetry events (B6.11).
+    {ok, _} = application:ensure_all_started(telemetry),
     {ok, Sup} = chryso_orchestrator_sup:start_link(chryso_fake_root, ?DRIVERS, ?POOL),
     unlink(Sup),
     ok = until(fun() -> length(children()) =:= 3 end),
@@ -160,6 +166,64 @@ a_want_survives_its_controller(_) ->
     exit(whereis(chryso_slots:name(2)), kill),
     Deployed = until(fun() -> chryso_slots:deployed(2, 4) end),
     ?_assertEqual(ok, Deployed).
+
+%% The sampler observes the pool and nothing depends on it, so its crashes
+%% are its own: killed once it comes back, and killed until its supervisor
+%% gives up it is gone, with the pool and the dispatcher the same processes.
+a_crash_looping_sampler_leaves_the_pool_alone(_) ->
+    Pool = whereis(chryso_pool_sup),
+    Dispatch = whereis(chryso_dispatch),
+    First = whereis(chryso_metrics),
+    exit(First, kill),
+    Back = until(fun() ->
+        case whereis(chryso_metrics) of
+            P when is_pid(P) -> P =/= First;
+            undefined -> false
+        end
+    end),
+    Keeper = whereis(chryso_metrics_sup),
+    Gone = sampler_gone(20),
+    timer:sleep(50),
+    [
+        ?_assertEqual(ok, Back),
+        ?_assertEqual(ok, Gone),
+        ?_assertEqual(Pool, whereis(chryso_pool_sup)),
+        ?_assertEqual(Dispatch, whereis(chryso_dispatch)),
+        ?_assertEqual(Keeper, whereis(chryso_metrics_sup)),
+        ?_assert(is_process_alive(Pool))
+    ].
+
+%% A sampler that gave up is started again with the pool's later children
+%% when the port restarts, with an empty ring.
+a_port_crash_brings_the_sampler_back(_) ->
+    ok = sampler_gone(20),
+    exit(whereis(chryso_pool_port), kill),
+    Again = until(fun() -> is_pid(whereis(chryso_metrics)) end),
+    ?_assertEqual(ok, Again).
+
+%% Kill the sampler each time it comes back, until the supervisor that
+%% restarts it has given up: the outer one then has no child left, which is
+%% the fact itself, where a sampler merely not registered yet is not.
+sampler_gone(0) ->
+    still_restarting;
+sampler_gone(N) ->
+    case supervisor:which_children(chryso_metrics_sup) of
+        [] ->
+            ok;
+        [_Retrying] ->
+            case whereis(chryso_metrics) of
+                P when is_pid(P) ->
+                    Ref = monitor(process, P),
+                    exit(P, kill),
+                    receive
+                        {'DOWN', Ref, process, P, _} -> ok
+                    end;
+                undefined ->
+                    ok
+            end,
+            timer:sleep(30),
+            sampler_gone(N - 1)
+    end.
 
 %% The pool's own intensity spent (3 in 10 s): the tree stops, drivers too.
 a_crash_looping_pool_stops_the_tree(Sup) ->

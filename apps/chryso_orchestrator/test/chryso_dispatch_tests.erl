@@ -63,6 +63,8 @@ pool(Started) ->
     Port.
 
 dispatcher(Overrides) ->
+    %% The dispatcher emits telemetry events (B6.11).
+    {ok, _} = application:ensure_all_started(telemetry),
     {ok, D} = chryso_dispatch:start_link(config(Overrides)),
     unlink(D),
     %% The first routes read is in before any submit.

@@ -104,6 +104,8 @@ fleet_test_() ->
 an_assigned_workload_becomes_ready_and_serves(_) ->
     Assigned = chryso_slots:assign(7, 0),
     Ready = until(fun() -> phase(0) =:= ready end),
+    %% The dispatcher emits telemetry events (B6.11).
+    {ok, _} = application:ensure_all_started(telemetry),
     {ok, D} = chryso_dispatch:start_link(#{
         slot_max => 13,
         keep => 8,
@@ -205,6 +207,8 @@ drain_setup(DrainMs) ->
     {ok, Root} = chryso_root_port:start_link(pool_root_bridge),
     Spec = chryso_slots:fleet_spec((config())#{drain_deadline_ms => DrainMs}),
     {ok, Fleet} = chryso_controller:start_link(chryso_pool_fleet, Spec),
+    %% The dispatcher emits telemetry events (B6.11).
+    {ok, _} = application:ensure_all_started(telemetry),
     {ok, D} = chryso_dispatch:start_link(#{
         slot_max => 13,
         keep => 8,

@@ -12,6 +12,16 @@ in
 let
   self = packages // (overrides self packages);
   packages = with self; {
+    telemetry = builder {
+      name = "telemetry";
+      version = "1.3.0";
+      src = fetchHex {
+        pkg = "telemetry";
+        version = "1.3.0";
+        sha256 = "sha256-cBX8iRnb5jdk9LS4epW3wJlr1Tng1Jm+bsnX84dbeeY=";
+      };
+      beamDeps = [ ];
+    };
     snabbkaffe = builder {
       name = "snabbkaffe";
       version = "1.0.10";

@@ -310,13 +310,10 @@ prop_report_is_a_frame_record() ->
              || {slot, Fields} <- Records,
                 F <- bad_fields(Fields)
             ],
-            Encodes =
-                try chryso_frame:encode_run(<<"POOL.LAW">>, Records, 0) of
-                    _ -> true
-                catch
-                    _:_ -> false
-                end,
-            aggregate([maps:size(BySlot) > 0], equal({[], true}, {Bad, Encodes}))
+            %% The records must frame: a raise here fails the property with
+            %% its own reason, which is the oracle.
+            _ = chryso_frame:encode_run(<<"POOL.LAW">>, Records, 0),
+            aggregate([maps:size(BySlot) > 0], equal([], Bad))
         end
     ).
 

@@ -324,6 +324,24 @@
           '';
         };
 
+        # telemetry, the orchestrator's one runtime dependency, as guest
+        # bytecode: the locked Hex release (apps/rebar-deps.nix) built by
+        # buildRebar3 with this Erlang, flattened to ebin/ as the disk and the
+        # release builder expect, like the chryso applications.
+        telemetry-modules =
+          let
+            locked =
+              (import ../apps/rebar-deps.nix {
+                inherit (pkgs.beamPackages) fetchHex;
+                inherit (pkgs) fetchgit fetchFromGitHub;
+                builder = pkgs.beamPackages.buildRebar3;
+              }).telemetry;
+          in
+          pkgs.runCommand "chryso-telemetry-modules" { } ''
+            mkdir -p $out
+            cp -r ${locked}/lib/erlang/lib/telemetry-${locked.version}/ebin $out/
+          '';
+
         # apps/chryso_orchestrator as guest bytecode plus its .app (the
         # .app.src lists its modules, so it is copied as is). Built against
         # the core and codec beams it calls; no rebar3.
@@ -341,6 +359,7 @@
             erlc -o ebin +deterministic +warnings_as_errors +warn_missing_spec +warn_missing_doc \
               -I ${config.packages.abi-modules}/include \
               -pa ebin -pa ${config.packages.core-modules}/ebin -pa ${config.packages.abi-modules}/ebin \
+              -pa ${config.packages.telemetry-modules}/ebin \
               src/*.erl
             cp src/chryso_orchestrator.app.src ebin/chryso_orchestrator.app
             # The release and chryso_orch:ensure/0 load only listed modules, and
@@ -440,6 +459,7 @@
               ../src/lib/abi/identity_writer.c
               ../src/lib/abi/identity_writer.h
               ../src/lib/journal
+              ../src/lib/measure
               abiGeneratorFiles
             ];
           };

@@ -30,19 +30,30 @@ from a malformed argument is refused here as `{refused, bad_request}` (or
 `{refused, bad_request, 0}`), never sent, so a caller's mistake cannot close
 the channel for everyone.
 
-The port never waits for credit and keeps no queue: a full journal is an
-answer, and callers bound their own concurrency.
+The port never waits for credit: a full journal is an answer, and callers
+bound their own concurrency.
 
-Reads take a fresh snapshot when served, so every answer was read after its
-request arrived. `read_request/1` answers one slot as `#{root, root_stamp,
-worker, seq, now}`; `completions_request/0` answers every slot's completion
-window with its worker's `request_ack` and generation from one snapshot.
+Reads are batched. A read served takes every read already waiting in the
+mailbox with it and answers them all from one observation of the pool and
+Root's page, taken after each of them arrived, so every answer is still
+read after its request, and a batch costs one device read however many
+readers there are. Commands are never taken out of order, so a command
+waits behind at most one batch of reads. Without this, every slot
+controller, the fleet, the dispatcher and the sampler each paid a whole
+pool read per request, reads arrived faster than they were served under
+TCG, and a command waited behind an unbounded queue of them (S39).
+`read_request/1` answers one slot as `#{root, root_stamp, worker, seq,
+now}`; `completions_request/0` answers every slot's completion window with
+its worker's `request_ack` and generation.
 
 The scan tick (`scan_ms`, 0 for none) recovers lost or coalesced
-notifications. It hints every slot this port committed (a HINT notifies only
-when a request waits), and forgets a slot whose hint is refused `stale`,
-`dormant` or `invalid_identity`, since another generation now owns it. The
-committed set does not survive a port restart.
+notifications. It hints every slot this port committed and every slot its
+last observation showed live, whoever started it (a HINT notifies only when
+a request waits), and forgets a slot whose hint is refused `stale`,
+`dormant` or `invalid_identity`, since another generation now owns it.
+Before W25 it hinted only its own commits, so a slot the pool fixture
+started, or one adopted after a BEAM reset or a port restart, had no
+recovery from a lost wake-up, and a request on it waited 20 s and more.
 """.
 -behaviour(gen_statem).
 
@@ -72,6 +83,8 @@ committed set does not survive a port restart.
 -define(U64, 16#FFFFFFFFFFFFFFFF).
 %% JournalEntry.payload, the most a request carries.
 -define(PAYLOAD, 192).
+%% Every integer a body carries is a 64-bit unsigned field.
+-define(IS_U64(X), (is_integer(X) andalso X >= 0 andalso X =< ?U64)).
 
 -doc "One slot read.".
 -type read() :: #{
@@ -131,6 +144,7 @@ command is never planned from it. `identity` is the slot's last commit, as
 -doc "The port's own counters, and the slots it would hint.".
 -type stats() :: #{
     committed := #{non_neg_integer() => pos_integer()},
+    seen := #{non_neg_integer() => pos_integer()},
     hints := non_neg_integer(),
     hinted := non_neg_integer(),
     idle := non_neg_integer()
@@ -148,6 +162,9 @@ command is never planned from it. `identity` is the slot's last commit, as
     backoff := pos_integer(),
     scan_ms := non_neg_integer(),
     committed := #{non_neg_integer() => pos_integer()},
+    %% The slots the last decoded observation showed live, with their
+    %% generation: the scan hints these too, whoever started them (W25).
+    seen := #{non_neg_integer() => pos_integer()},
     hints := non_neg_integer(),
     hinted := non_neg_integer(),
     idle := non_neg_integer()
@@ -239,6 +256,7 @@ init({Device, Layout, #{scan_ms := Scan}}) ->
         backoff => ?BACKOFF_FIRST,
         scan_ms => Scan,
         committed => #{},
+        seen => #{},
         hints => 0,
         hinted => 0,
         idle => 0
@@ -259,8 +277,8 @@ handle_event(state_timeout, reopen, closed, #{device := Device, backoff := Backo
     end;
 handle_event({timeout, scan}, scan, closed, #{scan_ms := Scan}) ->
     {keep_state_and_data, scan(Scan)};
-handle_event({timeout, scan}, scan, open, #{committed := Committed, scan_ms := Scan} = Data) ->
-    case tick(lists:sort(maps:to_list(Committed)), Data) of
+handle_event({timeout, scan}, scan, open, #{scan_ms := Scan} = Data) ->
+    case tick(targets(Data), Data) of
         {ok, Data1} ->
             {keep_state, Data1, scan(Scan)};
         {lost, K, Reason, Data1} ->
@@ -268,18 +286,26 @@ handle_event({timeout, scan}, scan, open, #{committed := Committed, scan_ms := S
                 {state_timeout, ?BACKOFF_FIRST, reopen} | scan(Scan)
             ]}
     end;
-handle_event({call, From}, {read_slot, K}, _State, Data) ->
-    {keep_state_and_data, [{reply, From, read_slot(K, Data)}]};
-handle_event({call, From}, snapshot, _State, Data) ->
-    {keep_state_and_data, [{reply, From, snapshot(Data)}]};
-handle_event({call, From}, completions, _State, Data) ->
-    {keep_state_and_data, [{reply, From, completions(Data)}]};
+handle_event({call, From}, Read, _State, Data) when
+    Read =:= snapshot; Read =:= completions; is_tuple(Read), element(1, Read) =:= read_slot
+->
+    %% Every read already waiting is answered from the same observation,
+    %% taken now, after each of them arrived: one device read per batch
+    %% however many readers there are, so reads cannot queue without bound
+    %% ahead of a command (S39).
+    Batch = [{From, Read} | waiting_reads()],
+    View = decode(Batch, observe(Data), Data),
+    Replies = [{reply, F, read_answer(R, View)} || {F, R} <- Batch],
+    case View of
+        #{slots := Slots} -> {keep_state, Data#{seen := live(Slots)}, Replies};
+        #{} -> {keep_state_and_data, Replies}
+    end;
 handle_event({call, From}, stats, _State, Data) ->
     {keep_state_and_data, [{reply, From, stats(Data)}]};
 handle_event({call, From}, scan, closed, _Data) ->
     {keep_state_and_data, [{reply, From, {not_sent, closed}}]};
-handle_event({call, From}, scan, open, #{committed := Committed} = Data) ->
-    case tick(lists:sort(maps:to_list(Committed)), Data) of
+handle_event({call, From}, scan, open, Data) ->
+    case tick(targets(Data), Data) of
         {ok, Data1} ->
             {keep_state, Data1, [{reply, From, stats(Data1)}]};
         {lost, K, Reason, Data1} ->
@@ -368,40 +394,51 @@ op_value(hint) -> ?CHRYSO_POOL_OP_HINT.
 
 %% The op's body, held to the same generated checker beam_server holds it
 %% to, so a malformed argument is refused here and never reaches the device.
+%% The encoders are total: each argument is checked for shape and range
+%% before it is encoded, so a refusal is an explicit `error`, and a bug in
+%% the codec is a crash, never mistaken for a malformed argument (W27).
 -spec body(op(), term()) -> {ok, binary()} | error.
 body(Op, Arg) ->
-    try encode_body(Op, Arg) of
-        Body ->
+    case encode_body(Op, Arg) of
+        {ok, Body} ->
             case check_body(Op, Body) of
                 ok -> {ok, Body};
                 {error, _} -> error
-            end
-    catch
-        error:_ -> error
+            end;
+        error ->
+            error
     end.
 
--spec encode_body(op(), term()) -> binary().
+-spec encode_body(op(), term()) -> {ok, binary()} | error.
 encode_body(Op, none) when Op =:= bump; Op =:= hint ->
-    chryso_abi_codec:pool_empty_body_to_binary(#{});
-encode_body(commit, Ref) when is_integer(Ref) ->
-    chryso_abi_codec:pool_commit_body_to_binary(#{workload_ref => Ref});
-encode_body(ack, Ack) when is_integer(Ack) ->
-    chryso_abi_codec:pool_ack_body_to_binary(#{ack => Ack});
+    {ok, chryso_abi_codec:pool_empty_body_to_binary(#{})};
+encode_body(commit, Ref) when ?IS_U64(Ref) ->
+    {ok, chryso_abi_codec:pool_commit_body_to_binary(#{workload_ref => Ref})};
+encode_body(ack, Ack) when ?IS_U64(Ack) ->
+    {ok, chryso_abi_codec:pool_ack_body_to_binary(#{ack => Ack})};
 encode_body(publish, #{id := Id, workload := W, deadline := D, kind := Kind, payload := P}) when
-    is_binary(P), byte_size(P) =< ?PAYLOAD
+    ?IS_U64(Id),
+    ?IS_U64(W),
+    ?IS_U64(D),
+    (Kind =:= work orelse Kind =:= drain orelse Kind =:= cancel),
+    is_binary(P),
+    byte_size(P) =< ?PAYLOAD
 ->
-    chryso_abi_codec:journal_entry_to_binary(#{
-        generation => 0,
-        sequence => 0,
-        request_id => Id,
-        workload_id => W,
-        deadline_ticks => D,
-        kind => chryso_abi_codec:request_kind_value(Kind),
-        status => 0,
-        payload_length => byte_size(P),
-        flags => 0,
-        payload => <<P/binary, 0:((?PAYLOAD - byte_size(P)) * 8)>>
-    }).
+    {ok,
+        chryso_abi_codec:journal_entry_to_binary(#{
+            generation => 0,
+            sequence => 0,
+            request_id => Id,
+            workload_id => W,
+            deadline_ticks => D,
+            kind => chryso_abi_codec:request_kind_value(Kind),
+            status => 0,
+            payload_length => byte_size(P),
+            flags => 0,
+            payload => <<P/binary, 0:((?PAYLOAD - byte_size(P)) * 8)>>
+        })};
+encode_body(_Op, _Arg) ->
+    error.
 
 -spec check_body(op(), binary()) -> ok | {error, chryso_abi_codec:reject()}.
 check_body(Op, Body) when Op =:= bump; Op =:= hint -> chryso_abi_codec:check_pool_empty_body(Body);
@@ -444,58 +481,130 @@ hinted(_K, {ok, _}, #{hinted := N} = Data) ->
     Data#{hinted := N + 1};
 hinted(_K, {idle, _}, #{idle := N} = Data) ->
     Data#{idle := N + 1};
-hinted(K, {refused, Why}, #{committed := C} = Data) when
+hinted(K, {refused, Why}, #{committed := C, seen := Seen} = Data) when
     Why =:= stale; Why =:= dormant; Why =:= invalid_identity
 ->
-    Data#{committed := maps:remove(K, C)};
+    Data#{committed := maps:remove(K, C), seen := maps:remove(K, Seen)};
 hinted(_K, _Answer, Data) ->
     Data.
 
 -spec stats(data()) -> stats().
-stats(#{committed := C, hints := H, hinted := Hd, idle := I}) ->
-    #{committed => C, hints => H, hinted => Hd, idle => I}.
+stats(#{committed := C, seen := Seen, hints := H, hinted := Hd, idle := I}) ->
+    #{committed => C, seen => Seen, hints => H, hinted => Hd, idle => I}.
+
+%% The slots a scan hints: every slot this port committed, and every slot
+%% its last observation showed live, whoever started it (the pool fixture,
+%% a BEAM before a reset, a port before a restart), so a lost wake-up has a
+%% recovery on every running slot (W25). A slot's own commit wins.
+-spec targets(data()) -> [{non_neg_integer(), pos_integer()}].
+targets(#{committed := Committed, seen := Seen}) ->
+    lists:sort(maps:to_list(maps:merge(Seen, Committed))).
+
+-spec live(tuple()) -> #{non_neg_integer() => pos_integer()}.
+live(Slots) ->
+    #{
+        K => G
+     || #{slot := K, root := #{state := live, slot_generation := G}} <- tuple_to_list(Slots), G > 0
+    }.
 
 %% --- reads ------------------------------------------------------------------------
 
--spec read_slot(non_neg_integer(), data()) -> read().
-read_slot(K, #{device := Device, layout := Layout}) ->
-    Pool = bytes(Device:read_pool()),
-    Root = bytes(Device:read_root()),
+%% The reads already in the mailbox, taken in arrival order, never a
+%% command: a command keeps its place and waits for this batch at most.
+-spec waiting_reads() -> [{gen_statem:from(), term()}].
+waiting_reads() ->
+    receive
+        {'$gen_call', From, Read} when
+            Read =:= snapshot; Read =:= completions; is_tuple(Read), element(1, Read) =:= read_slot
+        ->
+            [{From, Read} | waiting_reads()]
+    after 0 ->
+        []
+    end.
+
+%% One observation of the pool and Root's page: every read kind is a
+%% function of it, so a batch costs one device read of each.
+-spec observe(data()) -> #{pool := binary(), root := binary()}.
+observe(#{device := Device}) ->
+    #{pool => bytes(Device:read_pool()), root => bytes(Device:read_root())}.
+
+%% The batch's observation decoded once, only as far as its kinds need: the
+%% decoding, not the device read, was what a reply cost once reads were
+%% batched (S39). Every answer is a projection of this one view.
+-spec decode([{gen_statem:from(), term()}], #{pool := binary(), root := binary()}, data()) ->
+    map().
+decode(Batch, #{pool := Pool, root := Root}, #{layout := #{classes := Classes} = Layout}) ->
+    Kinds = lists:usort([read_kind(R) || {_, R} <- Batch]),
+    Rooted =
+        case lists:member(read_slot, Kinds) orelse lists:member(snapshot, Kinds) of
+            true ->
+                #{
+                    knowledge => chryso_observe:view(chryso_root_page:knowledge(Root, [])),
+                    slots => list_to_tuple(chryso_pool_page:slots(Pool, Root, Layout))
+                };
+            false ->
+                #{}
+        end,
+    Snapshot =
+        case lists:member(snapshot, Kinds) of
+            true -> #{snapshot => snapshot(Rooted, chryso_pool_page:identities(Pool, Layout))};
+            false -> #{}
+        end,
+    Completions =
+        case lists:member(completions, Kinds) of
+            true ->
+                #{
+                    completions => completions(
+                        chryso_pool_page:completions(Pool, length(Classes)),
+                        chryso_pool_page:slots(Pool, <<>>, Layout)
+                    )
+                };
+            false ->
+                #{}
+        end,
+    maps:merge(maps:merge(Rooted, Snapshot), Completions).
+
+-spec read_kind(term()) -> read_slot | snapshot | completions.
+read_kind({read_slot, _}) -> read_slot;
+read_kind(snapshot) -> snapshot;
+read_kind(completions) -> completions.
+
+-spec read_answer(term(), map()) -> term().
+read_answer({read_slot, K}, View) -> read_slot(K, View);
+read_answer(snapshot, #{snapshot := Answer}) -> Answer;
+read_answer(completions, #{completions := Answer}) -> Answer.
+
+-spec read_slot(non_neg_integer(), map()) -> read().
+read_slot(K, #{knowledge := Knowledge, slots := Slots}) ->
     {Stamp, Now} =
-        case chryso_observe:view(chryso_root_page:knowledge(Root, [])) of
+        case Knowledge of
             unknown -> {{0, 0, 0}, 0};
             #{root_generation := G, beam_incarnation := I, seq := S, now := N} -> {{G, I, S}, N}
         end,
-    #{root := Row, worker := Worker, stats := #{status_seq := Seq}} =
-        lists:nth(K + 1, chryso_pool_page:slots(Pool, Root, Layout)),
+    #{root := Row, worker := Worker, stats := #{status_seq := Seq}} = element(K + 1, Slots),
     #{root => Row, root_stamp => Stamp, worker => Worker, seq => Seq, now => Now}.
 
 %% Every slot's Root row and page facts from one pool snapshot, and Root's
 %% fence from the same read of its page.
--spec snapshot(data()) -> snapshot().
-snapshot(#{device := Device, layout := Layout}) ->
-    Pool = bytes(Device:read_pool()),
-    Root = bytes(Device:read_root()),
+-spec snapshot(map(), [term()]) -> snapshot().
+snapshot(#{knowledge := Knowledge, slots := Slots}, Identities) ->
     Fence =
-        case chryso_observe:view(chryso_root_page:knowledge(Root, [])) of
+        case Knowledge of
             unknown -> none;
             #{root_generation := G, seq := S} -> #{root_generation => G, seq => S}
         end,
-    Slots = [
+    Rows = [
         #{slot => K, root => Row, worker => Worker, identity => Identity}
      || {#{slot := K, root := Row, worker := Worker}, Identity} <- lists:zip(
-            chryso_pool_page:slots(Pool, Root, Layout), chryso_pool_page:identities(Pool, Layout)
+            tuple_to_list(Slots), Identities
         )
     ],
-    #{slots => Slots, fence => Fence}.
+    #{slots => Rows, fence => Fence}.
 
 %% Every slot's window and its worker's ack, from one pool snapshot. Root's
 %% page is not needed: the ack and generation are the worker's own.
--spec completions(data()) -> #{non_neg_integer() => window()}.
-completions(#{device := Device, layout := #{classes := Classes} = Layout}) ->
-    Pool = bytes(Device:read_pool()),
-    Windows = chryso_pool_page:completions(Pool, length(Classes)),
-    Slots = chryso_pool_page:slots(Pool, <<>>, Layout),
+-spec completions([window()], [map()]) -> #{non_neg_integer() => window()}.
+completions(Windows, Slots) ->
     maps:from_list([
         {K, #{window => W, request_ack => Ack, worker_generation => generation(Worker)}}
      || {#{slot := K, worker := Worker, stats := #{request_ack := Ack}}, W} <- lists:zip(

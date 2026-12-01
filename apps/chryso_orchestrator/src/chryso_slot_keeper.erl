@@ -148,10 +148,9 @@ read(#{running := Running, crashes := Crashes}) ->
 %% dying or restarting answers nothing, and reads as unknown.
 -spec verdict(non_neg_integer()) -> chryso_heartbeat:verdict().
 verdict(K) ->
-    try chryso_controller:model(chryso_slots:name(K), ?VERDICT_MS) of
-        Model -> chryso_slot_live:verdict(Model)
-    catch
-        exit:_ -> unknown
+    case chryso_controller:ask(chryso_slots:name(K), model, ?VERDICT_MS) of
+        {reply, Model} -> chryso_slot_live:verdict(Model);
+        unknown -> unknown
     end.
 
 -spec now_ms() -> integer().

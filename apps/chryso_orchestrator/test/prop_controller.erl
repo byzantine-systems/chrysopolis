@@ -18,6 +18,9 @@ killed engine. After every command:
 - accounting: the server handled exactly the commands the engine decided
 - intents: the kept intents change only on an intent call, and an engine
   restart feeds them back with no read out
+- present time: the input the log holds just before an intent's event is a
+  tick not before the call, so the intent is admitted, and what it starts
+  is timed, at the time it was asked for
 
 and `prop_wake_drives_reads`: with the resync an hour away, the model's
 requeue wake alone keeps reads coming.
@@ -37,6 +40,8 @@ Planted defects, each killed by the law named:
 | the wake ignored | `prop_wake_drives_reads` |
 | intents kept on every feed | intents |
 | every command sent twice | accounting |
+| an intent fed with no tick before it | present time |
+| the tick fed after the intent's events | present time |
 """.
 -include_lib("proper/include/proper.hrl").
 
@@ -69,12 +74,31 @@ prop_wake_drives_reads() ->
             ok = start(64, 30, Period),
             ok = chryso_controller:intent(?ENGINE, {desire, a, 2}, 1000),
             #{asked := Before} = data(),
-            timer:sleep(Period * 6),
-            #{asked := After} = data(),
+            %% Wait for the reads, not for a fixed time: three reads are due
+            %% within a few periods, and the bound is far above that, so a
+            %% loaded host cannot fail the law (W19). With the wake ignored no
+            %% read ever comes, which the bound still catches.
+            After = await_asked(Before + 3, 60, Period),
             ok = stop(),
-            After - Before >= 3
+            ?WHENFAIL(
+                io:format("period ~p: asked ~p before, ~p after 60 periods~n", [
+                    Period, Before, After
+                ]),
+                After - Before >= 3
+            )
         end
     ).
+
+%% `asked` once it reaches Want, or as it stands after Polls periods.
+await_asked(Want, Polls, Period) ->
+    #{asked := Asked} = data(),
+    case Asked >= Want orelse Polls =:= 0 of
+        true ->
+            Asked;
+        false ->
+            timer:sleep(Period),
+            await_asked(Want, Polls - 1, Period)
+    end.
 
 %% --- commands ---------------------------------------------------------------------
 
@@ -112,9 +136,10 @@ run(Ring, ReadDeadline, Cmds) ->
                             {kill_engine} -> true;
                             _ -> Paired
                         end,
+                    Asked = engine_clock(),
                     case step(Cmd, Ring, ReadDeadline) of
                         none ->
-                            {R, P} = check(Cmd, Kept, Ring, Paired1),
+                            {R, P} = check(Cmd, Kept, Ring, Paired1, Asked),
                             {R, P, Paired1};
                         Problem0 ->
                             {false, Problem0, Paired1}
@@ -179,7 +204,12 @@ step({kill_engine}, Ring, RD) ->
 
 %% --- laws after a command ---------------------------------------------------------
 
-check(Cmd, KeptBefore, Ring, Paired) ->
+%% The engine's clock now, in its own milliseconds since it started.
+engine_clock() ->
+    {_State, #{origin := Origin}} = sys:get_state(?ENGINE),
+    erlang:monotonic_time(millisecond) - Origin.
+
+check(Cmd, KeptBefore, Ring, Paired, Asked) ->
     _ = controller_fake_server:sync(),
     timer:sleep(2),
     {State, Data} = sys:get_state(?ENGINE),
@@ -197,11 +227,29 @@ check(Cmd, KeptBefore, Ring, Paired) ->
             {kept_changed, Cmd}
          || not lists:member(element(1, Cmd), [intent, intent_held]), kept() =/= KeptBefore
         ],
-        [{accounting, D, S} || Paired, #{decided := D, sent := S} <- [accounting()], D =/= S]
+        [{accounting, D, S} || Paired, #{decided := D, sent := S} <- [accounting()], D =/= S],
+        [{intent_before_its_time, Before, Asked} || Before <- untimely(Cmd, Entries, Asked)]
     ]),
     case Problems of
         [] -> {true, none};
         _ -> {false, Problems}
+    end.
+
+%% The input logged just before the newest event of this intent, unless it
+%% is a tick at or after the call. A log too short to hold it says nothing.
+untimely({Kind, K, N}, Entries, Asked) when Kind =:= intent ->
+    before_desire({desire, K, N}, Entries, Asked);
+untimely({intent_held, K, N, _Ms}, Entries, Asked) ->
+    before_desire({desire, K, N}, Entries, Asked);
+untimely(_Cmd, _Entries, _Asked) ->
+    [].
+
+before_desire(Desire, Entries, Asked) ->
+    Inputs = [In || {In, _} <- Entries],
+    case lists:splitwith(fun(In) -> In =/= Desire end, lists:reverse(Inputs)) of
+        {_After, [Desire, {tick, T} | _]} when T >= Asked -> [];
+        {_After, [Desire, Before | _]} -> [Before];
+        _ -> []
     end.
 
 %% Commands still out are counted once the server answers them, so the

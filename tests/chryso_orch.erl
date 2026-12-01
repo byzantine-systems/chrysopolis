@@ -10,10 +10,20 @@ completion notification.
 """.
 
 -export([
-    want/3, rewant/2, absorb/3, held_want/2, look/2, replay/1, ensure/0, ensure/1, load_modules/0
+    want/3,
+    rewant/2,
+    absorb/3,
+    held_want/2,
+    look/2,
+    replay/1,
+    ensure/0,
+    ensure/1,
+    load_modules/0,
+    preload/1
 ]).
 
 -define(APPS, [
+    {telemetry, "/lib/telemetry/ebin"},
     {chryso_core, "/lib/chryso_core/ebin"},
     {chryso_abi, "/lib/chryso_abi/ebin"},
     {chryso_orchestrator, "/lib/chryso_orchestrator/ebin"}
@@ -250,6 +260,17 @@ mode loads nothing on demand. Idempotent.
 load_modules() ->
     lists:foreach(fun load_app/1, ?APPS).
 
+-doc """
+Print `<TAG>_ORCH_LOADED|ok` once every orchestrator module is loaded,
+starting nothing. The fuzz calls it right after each boot, while the disk is
+certainly there: a later step may come after Root has given up on the block
+driver, and code cannot be read from a disk that is gone.
+""".
+-spec preload(atom()) -> ok.
+preload(Tag) ->
+    ok = load_modules(),
+    chryso_test:emit(chryso_test:tag(Tag) ++ "_ORCH_LOADED", ok).
+
 %% --- internals ------------------------------------------------------------------
 
 %% code:ensure_loaded/1 refuses in embedded mode. Only load_file/1 loads.
@@ -263,15 +284,30 @@ load(M) ->
             ok
     end.
 
+%% An application whose listed modules are all loaded is left alone: the code
+%% server checks a path's directory on disk, which is `eio` once Root has
+%% given up on the block driver, and a probe must still run then.
 -spec load_app({atom(), file:filename()}) -> ok.
 load_app({App, Ebin}) ->
-    true = code:add_patha(Ebin),
-    case application:load(App) of
-        ok -> ok;
-        {error, {already_loaded, App}} -> ok
-    end,
-    {ok, Modules} = application:get_key(App, modules),
-    lists:foreach(fun load/1, Modules).
+    case loaded(App) of
+        true ->
+            ok;
+        false ->
+            true = code:add_patha(Ebin),
+            case application:load(App) of
+                ok -> ok;
+                {error, {already_loaded, App}} -> ok
+            end,
+            {ok, Modules} = application:get_key(App, modules),
+            lists:foreach(fun load/1, Modules)
+    end.
+
+-spec loaded(atom()) -> boolean().
+loaded(App) ->
+    case application:get_key(App, modules) of
+        {ok, Modules} -> lists:all(fun(M) -> code:is_loaded(M) =/= false end, Modules);
+        undefined -> false
+    end.
 
 %% A filter on the console handler only, so another handler would still get
 %% the orchestrator's events.

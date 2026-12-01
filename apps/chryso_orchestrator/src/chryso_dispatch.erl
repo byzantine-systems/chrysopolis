@@ -42,8 +42,15 @@ lifecycle asks again, and its own deadline bounds the wait.
 
 Counters (`stats/0`): `offered` (every call), `pending_refused` (refused
 by the bound), `down` (the dispatcher was not running), and the core's
-tallies. Law: once quiet, `offered = pending_refused + down + core
-offered + stale`.
+tallies, every reply counted by kind (`answers`), and the oldest waiting
+request's age (`oldest_pending_ms`, `none` with none waiting). Law: once
+quiet, `offered = pending_refused + down + core offered + stale`.
+
+**Telemetry (B6.11).** Every reply emits `[chryso, dispatch, reply]` with
+`#{latency_ms}` from its submit, and `#{answer, class}` as metadata: the
+answer's kind and the request's class, never its workload, so whoever
+counts the event keeps bounded labels. A handler runs in this process, so
+`chryso_metrics` attaches one that only bumps preallocated counters.
 """.
 -behaviour(gen_server).
 
@@ -84,6 +91,8 @@ how often completions and routes are read, and where routes come from.
     callers := #{pos_integer() => gen_server:from()},
     requests := gen_server:request_id_collection(),
     timers := #{pos_integer() => reference()},
+    %% Each caller's class and submit time, for the reply's telemetry event.
+    submitted := #{pos_integer() => {non_neg_integer(), non_neg_integer()}},
     %% The lifecycle's one waiting settle per slot: its generation and caller.
     settles := #{non_neg_integer() => {pos_integer(), gen_server:from()}},
     reading := boolean(),
@@ -137,21 +146,22 @@ submit(Class, #{workload := W, payload := P} = Request, DeadlineMs) when
 
 call(Counters, Class, Request, DeadlineMs) ->
     Deadline = clock() + DeadlineMs,
-    try gen_server:send_request(?NAME, {submit, Class, Request, Deadline}) of
-        ReqId ->
+    case whereis(?NAME) of
+        undefined ->
+            %% Not registered: nothing is sent, so the place goes back.
+            atomics:sub(Counters, ?PENDING, 1),
+            atomics:add(Counters, ?DOWN, 1),
+            {error, down};
+        Pid ->
+            ReqId = gen_server:send_request(Pid, {submit, Class, Request, Deadline}),
             case gen_server:receive_response(ReqId, DeadlineMs + ?GRACE_MS) of
                 {reply, Answer} -> Answer;
                 timeout -> {error, timeout};
-                %% The dispatcher died with the request: its place died
-                %% with the counter it was taken from or is given back below.
+                %% The dispatcher died with the request (or between the
+                %% lookup and the send, as a noproc): its place died with the
+                %% counter it was taken from.
                 {error, _} -> {error, down}
             end
-    catch
-        error:badarg ->
-            %% Not registered: nothing was sent, so the place goes back.
-            atomics:sub(Counters, ?PENDING, 1),
-            atomics:add(Counters, ?DOWN, 1),
-            {error, down}
     end.
 
 -doc "The caller-side counters and the core's tallies.".
@@ -212,6 +222,7 @@ init(#{max_pending := Max, drain_ms := Drain, routes_ms := RoutesMs, routes := S
         callers => #{},
         requests => gen_server:reqids_new(),
         timers => #{},
+        submitted => #{},
         settles => #{},
         reading => false,
         router => none,
@@ -229,7 +240,10 @@ init(#{max_pending := Max, drain_ms := Drain, routes_ms := RoutesMs, routes := S
 -spec handle_call(term(), gen_server:from(), data()) ->
     {reply, term(), data()} | {noreply, data()}.
 handle_call({submit, Class, Request, Deadline}, From, #{next_id := Id, callers := C} = D) ->
-    D1 = D#{next_id := Id + 1, callers := C#{Id => From}},
+    #{submitted := Sub} = D,
+    D1 = D#{
+        next_id := Id + 1, callers := C#{Id => From}, submitted := Sub#{Id => {Class, clock()}}
+    },
     {noreply, feed({submit, Id, Class, Request, Deadline, clock()}, D1)};
 handle_call({Kind, K, G}, _From, D) when
     (Kind =:= drain orelse Kind =:= abandon), is_integer(K), K >= 0, is_integer(G), G > 0
@@ -246,15 +260,11 @@ handle_call({settle, K, G}, From, #{settles := Settles} = D) when
     %% so a settle that never completes holds nothing for long.
     {noreply, feed({settle, K, G}, D#{settles := Settles#{K => {G, From}}})};
 handle_call(stats, _From, #{counters := Counters, core := Core} = D) ->
-    #{tallies := T} = chryso_dispatch_core:view(Core),
-    Stats = #{
+    Stats = (chryso_dispatch_core:stats(Core, clock()))#{
         offered => atomics:get(Counters, ?OFFERED),
         pending => atomics:get(Counters, ?PENDING),
         pending_refused => atomics:get(Counters, ?REFUSED),
-        down => atomics:get(Counters, ?DOWN),
-        core => T,
-        per_slot => chryso_dispatch_core:pending(Core),
-        in_flight => chryso_dispatch_core:in_flight(Core)
+        down => atomics:get(Counters, ?DOWN)
     },
     {reply, Stats, D};
 handle_call(decisions, _From, #{log := Log} = D) ->
@@ -354,7 +364,8 @@ perform({reply, Id, Answer}, #{callers := C, counters := Counters, timers := T} 
             gen_server:reply(From, Answer),
             atomics:sub(Counters, ?PENDING, 1),
             cancel_timer(maps:get(Id, T, none)),
-            D#{callers := C1, timers := maps:remove(Id, T)};
+            D1 = replied(Id, Answer, D),
+            D1#{callers := C1, timers := maps:remove(Id, T)};
         error ->
             D
     end;
@@ -381,6 +392,24 @@ perform({deadline, Id, At}, #{timers := T} = D) ->
     Epoch = persistent_term:get({?MODULE, epoch}),
     Ref = erlang:start_timer(At + Epoch, self(), {deadline, Id}, [{abs, true}]),
     D#{timers := T#{Id => Ref}}.
+
+%% One telemetry event per reply: its latency from the submit, with the
+%% answer's kind and the class as metadata, never the workload (law M7).
+replied(Id, Answer, #{submitted := Sub} = D) ->
+    case maps:take(Id, Sub) of
+        {{Class, At}, Sub1} ->
+            telemetry:execute(
+                [chryso, dispatch, reply],
+                #{latency_ms => max(clock() - At, 0)},
+                #{answer => answer_kind(Answer), class => Class}
+            ),
+            D#{submitted := Sub1};
+        error ->
+            D
+    end.
+
+answer_kind(A) when is_atom(A) -> A;
+answer_kind(A) when is_tuple(A) -> element(1, A).
 
 send({Server, Request}, Label, #{requests := Rs} = D) ->
     D#{requests := gen_server:send_request(Server, Request, Label, Rs)}.

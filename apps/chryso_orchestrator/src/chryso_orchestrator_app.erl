@@ -47,6 +47,9 @@ class period fails naming `round_ms`.
     pool_poison_budget => 2,
     %% How often the dispatcher reads completion windows (chryso_dispatch).
     pool_completions_ms => 20,
+    %% The metrics sampler's period (0 for off) and ring (chryso_metrics).
+    pool_metrics_ms => 1000,
+    pool_metrics_ring => 256,
     slot_backoff_ms => {100, 5000},
     slot_budget => 5,
     slot_window_ms => 60000,
@@ -138,6 +141,10 @@ pool(#{pool := on} = C) ->
                 settle_deadline_ms => maps:get(pool_settle_deadline_ms, C),
                 poison_budget => maps:get(pool_poison_budget, C),
                 dispatch => #{drain_ms => maps:get(pool_completions_ms, C)},
+                metrics => #{
+                    period_ms => maps:get(pool_metrics_ms, C),
+                    ring => maps:get(pool_metrics_ring, C)
+                },
                 backoff => #{
                     first_ms => First,
                     cap_ms => Cap,
@@ -185,6 +192,12 @@ valid(grace_rounds, V) when ?IS_NON_NEG(V) ->
 %% The port's scan tick: 0 for none, else no faster than 10 ms.
 valid(pool_scan_ms, V) when is_integer(V) ->
     V =:= 0 orelse (V >= 10 andalso V =< 60000);
+%% The sampler's period: 0 for off, else no faster than 10 ms. The ring
+%% holds at most 65536 reads.
+valid(pool_metrics_ms, V) when is_integer(V) ->
+    V =:= 0 orelse (V >= 10 andalso V =< 60000);
+valid(pool_metrics_ring, V) when is_integer(V) ->
+    V >= 1 andalso V =< 65536;
 valid(degraded_percent, V) when is_integer(V) ->
     V >= 0 andalso V =< 100;
 valid(K, V) when

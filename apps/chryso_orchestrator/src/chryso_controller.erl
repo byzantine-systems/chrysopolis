@@ -17,7 +17,7 @@ recorded in a `chryso_decisions` log before their effects are performed:
 | named timeout `read_deadline` | `{tick, Now}`, `{observed, Lost}`; the request is abandoned |
 | a command's answer that is an outcome | the adapter's inputs for it (`{reply, Ref, Result, Mark}` for most) |
 | named timeout `{deadline, Ref}` | the adapter's inputs for it (`{deadline, Ref, Mark}` for most) |
-| call `{intent, I}` | the events `Mod:admit/2` returns |
+| call `{intent, I}` | `{tick, Now}`, then the events `Mod:admit/2` returns for the model after that tick |
 
 Reads are numbered in the order the engine requests them, and each command
 carries its mark, the number of reads requested when it was sent, back with
@@ -35,7 +35,7 @@ milliseconds since the engine started.
 
 -include_lib("kernel/include/logger.hrl").
 
--export([start_link/2, report/2, model/2, decisions/2, replay/2, audit/2, snapshot/2]).
+-export([start_link/2, report/2, model/2, ask/3, decisions/2, replay/2, audit/2, snapshot/2]).
 -export([scan/2, intent/3]).
 -export([callback_mode/0, init/1, handle_event/4]).
 -export_type([spec/0, snapshot/0]).
@@ -104,6 +104,28 @@ report(Name, Timeout) ->
 -spec model(Name :: gen_statem:server_ref(), Timeout :: timeout()) -> chryso_reconciler:model().
 model(Name, Timeout) ->
     gen_statem:call(Name, model, Timeout).
+
+-doc """
+Ask the controller registered as `Name` for its `report` or its `model`
+within `Timeout`, for an observer that must not fail when the controller is
+down or restarting: `{reply, Answer}`, or `unknown` when it is not
+registered, died with the request, or did not answer in time. The request
+API's documented results are matched, never an exit caught, and a timed-out
+request is abandoned, so a late reply is dropped.
+""".
+-spec ask(Name :: atom(), Request :: report | model, Timeout :: timeout()) ->
+    {reply, term()} | unknown.
+ask(Name, Request, Timeout) when Request =:= report; Request =:= model ->
+    case whereis(Name) of
+        undefined ->
+            unknown;
+        Pid ->
+            case gen_statem:receive_response(gen_statem:send_request(Pid, Request), Timeout) of
+                {reply, Answer} -> {reply, Answer};
+                timeout -> unknown;
+                {error, {_Reason, _ServerRef}} -> unknown
+            end
+    end.
 
 -doc "The decision log, oldest first, and how many entries it dropped.".
 -spec decisions(Name :: gen_statem:server_ref(), Timeout :: timeout()) ->
@@ -314,15 +336,19 @@ call(scan, From, #{scans := Scans, asked := Asked, reading := Reading} = Data) -
         none -> settle(Data1#{next_read := now(Data)}, []);
         _ -> {keep_state, Data1}
     end;
-call({intent, Intent}, From, #{spec := Spec, model := M} = Data) ->
+call({intent, Intent}, From, #{spec := Spec} = Data0) ->
     #{mod := Mod, adapter := Adapter, intent_key := Key} = Spec,
+    %% The time first, as for every other input: the intent is admitted
+    %% against the model as it is now, and what it starts is timed from this
+    %% call, not from the last tick.
+    {#{model := M} = Data, Ticked} = feed([{tick, now(Data0)}], Data0),
     case Mod:admit(Intent, M) of
         {error, _} = Error ->
-            {keep_state_and_data, [{reply, From, Error}]};
+            settle(Data, [{reply, From, Error} | Ticked]);
         {ok, Reply, Events} ->
             keep(Key, Adapter:remember(Intent, Reply, kept(Key))),
             {Data1, Actions} = feed(Events, Data),
-            settle(Data1, [{reply, From, Reply} | Actions])
+            settle(Data1, [{reply, From, Reply} | Ticked ++ Actions])
     end;
 call(_Other, From, _Data) ->
     {keep_state_and_data, [{reply, From, {error, unknown_call}}]}.

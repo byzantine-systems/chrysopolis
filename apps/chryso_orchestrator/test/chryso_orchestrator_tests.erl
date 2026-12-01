@@ -39,6 +39,8 @@ orchestrator_test_() ->
 setup() ->
     _ = persistent_term:erase({chryso_orchestrator, wants}),
     {ok, _} = chryso_fake_root:start(),
+    %% The dispatcher emits telemetry events (B6.11).
+    {ok, _} = application:ensure_all_started(telemetry),
     {ok, Sup} = chryso_orchestrator_sup:start_link(chryso_fake_root, ?CONFIG),
     unlink(Sup),
     Sup.
@@ -192,7 +194,7 @@ crash_looping_port_stops_the_tree(Sup) ->
         fun(_) ->
             Port = whereis(chryso_root_port),
             exit(Port, kill),
-            _ = (catch until(fun() -> fresh(chryso_root_port, Port) end, 20))
+            _ = until(fun() -> fresh(chryso_root_port, Port) end, 20)
         end,
         lists:seq(1, 4)
     ),
@@ -241,11 +243,28 @@ rounds(N) ->
 until(Pred) ->
     until(Pred, 100).
 
+%% One `Request` to the process registered as `Name` (the root port's `sync`
+%% or the controller's `scan`), through the request API: `{reply, _}`,
+%% `timeout`, or `down` when it is not registered or died with the request.
+nudge(Name, Request) ->
+    case whereis(Name) of
+        undefined ->
+            down;
+        Pid ->
+            case gen_server:receive_response(gen_server:send_request(Pid, Request), 1000) of
+                {reply, Reply} -> {reply, Reply};
+                timeout -> timeout;
+                {error, {_Reason, _ServerRef}} -> down
+            end
+    end.
+
 until(_Pred, 0) ->
-    error(timeout);
+    timeout;
 until(Pred, N) ->
-    _ = catch chryso_root_port:sync(1000),
-    _ = catch chryso_orchestrator:scan(),
+    %% Nudge the port and the controller; either may be down mid-restart,
+    %% which the request answers instead of an exit.
+    _ = nudge(chryso_root_port, sync),
+    _ = nudge(chryso_lifecycle_ctl, scan),
     case Pred() of
         true ->
             ok;

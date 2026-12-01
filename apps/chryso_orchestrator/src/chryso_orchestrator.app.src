@@ -17,9 +17,11 @@
         chryso_slot_keeper,
         chryso_pool_operator,
         chryso_pool_fleet,
-        chryso_dispatch
+        chryso_dispatch,
+        chryso_metrics_sup,
+        chryso_metrics
     ]},
-    {applications, [kernel, stdlib, chryso_core, chryso_abi]},
+    {applications, [kernel, stdlib, telemetry, chryso_core, chryso_abi]},
     {mod, {chryso_orchestrator_app, []}},
     {modules, [
         chryso_controller,
@@ -30,6 +32,8 @@
         chryso_driver_adapter,
         chryso_driver_sup,
         chryso_lifecycle_ctl,
+        chryso_metrics,
+        chryso_metrics_sup,
         chryso_operator_adapter,
         chryso_orchestrator,
         chryso_orchestrator_app,

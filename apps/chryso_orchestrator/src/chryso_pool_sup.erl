@@ -10,6 +10,9 @@ The pool, `rest_for_one`, in dependency order:
    workload runs where, committed and started through the ports.
 6. `chryso_dispatch`, which routes work to the slots the lifecycle has
    ready.
+7. `chryso_metrics_sup`, which keeps `chryso_metrics`, the sampler that
+   reads all three without blocking on any (B6.11), and keeps its crashes
+   out of this supervisor's intensity.
 
 A port crash restarts everything after it, each controller starting again
 from what it reads. A keeper crash restarts the keeper and the operator, and
@@ -17,7 +20,11 @@ leaves the slot controllers running: the new keeper adopts them. An operator
 crash restarts the operator and the dispatcher; the operator reads back the
 keeper's crash times. A dispatcher crash restarts only the dispatcher: its
 callers get `{error, down}`, and work it had published runs to completion
-unanswered, since a ledger lives in exactly one incarnation.
+unanswered, since a ledger lives in exactly one incarnation. The sampler
+is last: nothing depends on it, and a crash anywhere before it restarts it
+with an empty ring, so no read in its history mixes two incarnations. Its
+own crashes restart only it, a few times, and then leave it gone: an
+observer never stops the pool it observes.
 """.
 -behaviour(supervisor).
 
@@ -72,6 +79,12 @@ init(#{device := Device, layout := Layout} = Config) ->
             id => chryso_dispatch,
             start => {chryso_dispatch, start_link, [dispatch(Config)]},
             shutdown => 2000
+        },
+        #{
+            id => chryso_metrics_sup,
+            start => {chryso_metrics_sup, start_link, [metrics(Config)]},
+            type => supervisor,
+            shutdown => infinity
         }
     ],
     {ok, {Flags, Children}}.
@@ -92,3 +105,9 @@ dispatch(#{layout := #{classes := Classes}} = Config) ->
         routes => fun() -> chryso_slots:ready_routes(Classes) end
     },
     maps:merge(Defaults, maps:get(dispatch, Config, #{})).
+
+-spec metrics(chryso_slots:config()) -> chryso_metrics:config().
+metrics(#{layout := #{classes := Classes}} = Config) ->
+    maps:merge(
+        #{period_ms => 1000, ring => 256, classes => Classes}, maps:get(metrics, Config, #{})
+    ).

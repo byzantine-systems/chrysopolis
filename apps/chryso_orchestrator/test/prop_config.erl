@@ -93,6 +93,8 @@ keys() ->
         pool_settle_deadline_ms,
         pool_poison_budget,
         pool_completions_ms,
+        pool_metrics_ms,
+        pool_metrics_ring,
         slot_backoff_ms,
         slot_budget,
         slot_window_ms,
@@ -132,6 +134,11 @@ bad(grace_rounds) ->
 %% 0 is the tick off; anything else below 10 ms or past a minute is out.
 bad(pool_scan_ms) ->
     elements([-1, 1, 9, 60001, quick]);
+%% The sampler: 0 is off, else 10 ms to a minute; the ring 1 to 65536.
+bad(pool_metrics_ms) ->
+    elements([-1, 1, 9, 60001, often]);
+bad(pool_metrics_ring) ->
+    elements([0, -1, 65537, big]);
 bad(degraded_percent) ->
     elements([-1, 101, half]);
 bad(K) when

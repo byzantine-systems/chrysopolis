@@ -45,12 +45,10 @@ cli() ->
         end
     }.
 
+%% A crash in the build is left to crash: escript prints it and exits
+%% nonzero, which fails the derivation as surely as a reported error.
 run(Out, Rebar, Release, AppDirs) ->
-    try
-        build(Out, Rebar, list_to_atom(Release), AppDirs)
-    catch
-        Class:Reason:Stack -> {error, {crashed, {Class, Reason, Stack}}}
-    end.
+    build(Out, Rebar, list_to_atom(Release), AppDirs).
 
 finish(ok) ->
     ok;

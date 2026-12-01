@@ -214,6 +214,8 @@ halt() ->
     stop_tree(Sup),
     _ = persistent_term:erase({chryso_orchestrator, wants}),
     resume = chryso_fake_root:halt(),
+    %% The dispatcher emits telemetry events (B6.11).
+    {ok, _} = application:ensure_all_started(telemetry),
     {ok, New} = chryso_orchestrator_sup:start_link(chryso_fake_root, ?CONFIG),
     unlink(New),
     ok.
@@ -231,6 +233,8 @@ expire() ->
 start() ->
     _ = persistent_term:erase({chryso_orchestrator, wants}),
     {ok, _} = chryso_fake_root:start(),
+    %% The dispatcher emits telemetry events (B6.11).
+    {ok, _} = application:ensure_all_started(telemetry),
     {ok, Sup} = chryso_orchestrator_sup:start_link(chryso_fake_root, ?CONFIG),
     unlink(Sup),
     Sup.
