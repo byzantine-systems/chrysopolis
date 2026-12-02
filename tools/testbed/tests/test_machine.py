@@ -86,6 +86,26 @@ def test_cancellation_kills_the_guest(
     assert not alive(pids[0])
 
 
+def test_a_failed_dial_is_snapshotted_before_the_guest_dies(
+    tools: Tools, profile: Profile, tmp_path: Path, script: Callable[..., None]
+) -> None:
+    """A scenario fails at the `NET_ERR` line itself, so the machine closes at
+    once. Its snapshot must still be written (W30: power-off killed QEMU first,
+    so a failing dial never left one)."""
+    script(["out", "NET_ERR|S0 {error,timeout}\r\n"], ["hang"])
+
+    async def scenario() -> None:
+        async with Machine("m", profile, tmp_path / "m", tools, ()) as machine:
+            await machine.console.wait(r"NET_ERR\|S0")
+            raise AssertionError("the dial failed")
+
+    with pytest.raises(AssertionError, match="the dial failed"):
+        asyncio.run(asyncio.wait_for(scenario(), 15))
+    state = json.loads((tmp_path / "m" / "net-state-1.json").read_text())
+    assert state["line"].startswith("NET_ERR|S0")
+    assert "error" not in state
+
+
 def test_a_dead_qemu_fails_at_once(profile: Profile, tmp_path: Path) -> None:
     """QEMU exiting before QMP connects is reported with its status, not a timeout."""
     dead = tmp_path / "dead-qemu"

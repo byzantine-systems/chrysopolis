@@ -42,6 +42,7 @@ from typing import Final, Self
 import structlog
 from qemu.qmp import EventListener, QMPClient
 
+from chryso_testbed import netqueues
 from chryso_testbed.blkdebug import PLAN, RUNTIME, Plan, SectorError
 from chryso_testbed.console import Console
 
@@ -114,6 +115,11 @@ def drive(profile: Profile, overlay: Path, log: Path | None = None) -> list[str]
     return [arg for n in nodes for arg in ("-blockdev", json.dumps(n))]
 
 
+#: How long power-off waits for a failed dial's network snapshot, in seconds.
+NET_SETTLE: Final = 5.0
+#: Between a snapshot's two readings of the net queues, in seconds.
+NET_REREAD: Final = 0.25
+
 #: The board and CPU every machine boots (argv); measurements record them.
 MACHINE: Final = "virt,virtualization=on"
 CPU: Final = "cortex-a53"
@@ -173,6 +179,10 @@ class Machine:
         self._armed: str | None = None
         self._arms = itertools.count(1)
         self._nbd: str | None = None
+        # How far the network watch has got, and the watch (`_watch_net`).
+        self._net_done = self.console.mark()
+        self._net_step = asyncio.Event()
+        self._net_watch: asyncio.Task[None] | None = None
         # Disk images and logs go under workdir, never /tmp, which may be RAM.
         # Only the sockets get a short private directory there, since a unix
         # socket path must fit in 108 bytes and a Nix output path can exceed it.
@@ -242,7 +252,9 @@ class Machine:
         self._tasks.append(asyncio.create_task(self.console.pump(stdout)))
         await self._connected(self._proc)
         self._tasks.append(asyncio.create_task(self._watch()))
-        self._tasks.append(asyncio.create_task(self._watch_net()))
+        self._net_watch = asyncio.create_task(self._watch_net())
+        self._net_watch.add_done_callback(lambda _: self._net_step.set())
+        self._tasks.append(self._net_watch)
 
     async def _connected(self, proc: asyncio.subprocess.Process) -> None:
         """Wait for QEMU's QMP connection, failing at once if QEMU exits first."""
@@ -284,21 +296,22 @@ class Machine:
         Each `NET_ERR|` line, and the first `NET_OK|` as the control, gets a
         `net-state-<n>.json` in the work directory: the virtio-net device's
         virtqueues (what the driver made available against what the device
-        used) and slirp's connection table. QMP reads change no
+        used), slirp's connection table, and every sDDF net queue's header
+        at every hop (`sddf_queues`). QMP reads change no
         packet's timing, which a capture does. Diagnostic only: it never
         fails a run, and ends with the console. A snapshot whose QMP reads
         fail is written with the error instead, and the watch goes on, so a
         missing file never stands for a missing failure.
         """
-        since = self.console.mark()
         seen_ok = False
         taken = itertools.count(1)
         with contextlib.suppress(Exception):
             while True:
-                hit = await self.console.wait(r"NET_(?:OK|ERR)\|[^\r\n]*", since=since)
-                since = self.console.at(hit.end)
+                hit = await self.console.wait(r"NET_(?:OK|ERR)\|[^\r\n]*", since=self._net_done)
                 ok = hit.text.startswith("NET_OK")
                 if ok and seen_ok:
+                    self._net_done = self.console.at(hit.end)
+                    self._net_step.set()
                     continue
                 seen_ok = seen_ok or ok
                 try:
@@ -307,6 +320,23 @@ class Machine:
                     state = {"error": repr(err)}
                 path = self.workdir / f"net-state-{next(taken)}.json"
                 path.write_text(json.dumps({"line": hit.text, **state}, indent=1, default=str))
+                self._net_done = self.console.at(hit.end)
+                self._net_step.set()
+
+    async def _net_settled(self) -> None:
+        """Wait, bounded, until every `NET_ERR` line printed has its snapshot.
+        A scenario fails at that line, so without this the guest is killed
+        before the watch can read anything."""
+        watch = self._net_watch
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(NET_SETTLE):
+                while (
+                    watch is not None
+                    and not watch.done()
+                    and self.console.search(r"NET_ERR\|", self._net_done) is not None
+                ):
+                    self._net_step.clear()
+                    await self._net_step.wait()
 
     async def net_state(self) -> dict[str, object]:
         """QEMU's virtio-net virtqueues and slirp's sockets, from QMP."""
@@ -326,7 +356,42 @@ class Machine:
             for q in (0, 1)
         ]
         usernet = await self.qmp.execute("human-monitor-command", {"command-line": "info usernet"})
-        return {"path": path, "queues": queues, "usernet": usernet}
+        # Two readings tell a stuck queue from a slow one.
+        first = await self.sddf_queues()
+        await asyncio.sleep(NET_REREAD)
+        return {
+            "path": path,
+            "queues": queues,
+            "usernet": usernet,
+            "sddf": first,
+            "sddf_later": await self.sddf_queues(),
+            "host_load": os.getloadavg(),
+        }
+
+    async def sddf_queues(self) -> dict[str, dict[str, int]]:
+        """Every pinned sDDF net queue's header, read from guest physical
+        memory at the address the image's `system.sdf` gives (`netqueues`),
+        one `pmemsave` each. A memory read changes no packet's timing. An
+        image with unpinned queues has none to read."""
+        sdf = self.profile.image / "system.sdf"
+        if not sdf.is_file():
+            return {}
+        placed = netqueues.queues(await asyncio.to_thread(sdf.read_text))
+        out = self.workdir / "netq.bin"
+        headers: dict[str, dict[str, int]] = {}
+        for queue, addr in sorted(placed.items()):
+            await self.qmp.execute(
+                "pmemsave", {"val": addr, "size": netqueues.HEADER.size, "filename": str(out)}
+            )
+            header = netqueues.Header.decode(await asyncio.to_thread(out.read_bytes))
+            headers[queue.name] = {
+                "tail": header.tail,
+                "head": header.head,
+                "waiting": header.waiting,
+                "consumer_signalled": header.consumer_signalled,
+            }
+        out.unlink(missing_ok=True)
+        return headers
 
     async def arm(self, rules: tuple[SectorError, ...]) -> None:
         """Put `rules` between the device and the disk, replacing any armed."""
@@ -404,8 +469,11 @@ class Machine:
     async def power_off(self) -> None:
         """SIGKILL the guest and reap it. Safe to call more than once."""
         if self._proc is not None and self._proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(self._proc.pid, signal.SIGKILL)
+            try:
+                await self._net_settled()
+            finally:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(self._proc.pid, signal.SIGKILL)
             await self._proc.wait()
         for task in self._tasks:
             task.cancel()
