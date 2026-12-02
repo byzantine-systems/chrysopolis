@@ -44,7 +44,7 @@ completion notification.
 
 -doc """
 Ask for one restart of `Child` after the page read now. With `Flood`, a
-`chryso_orch_flood` is rate limited by Root first, runs while the want is
+`chryso_flood` is rate limited by Root first, runs while the want is
 made, and is stopped before the want settles. `outcome` is `held`, `failed`,
 `gone`, `timeout`, or the orchestrator's error. `flood_limited` counts the
 flood's rate-limited rounds. `asked` is how many commands Root counted
@@ -320,39 +320,40 @@ quiet_domain() ->
     end.
 
 %% A flood that Root has already rate limited, or none.
--spec flood(boolean()) -> none | chryso_orch_flood:flood().
+-spec flood(boolean()) -> none | chryso_flood:flood().
 flood(false) ->
     none;
 flood(true) ->
-    Flood = chryso_orch_flood:start(?FLOOD_MS),
+    Flood = chryso_flood:start(?FLOOD_MS, per_call),
     _ = poll(fun() -> limited(Flood) end, ?ROUNDS, false),
     Flood.
 
--spec limited(chryso_orch_flood:flood()) -> true | continue.
+-spec limited(chryso_flood:flood()) -> true | continue.
 limited(Flood) ->
-    case chryso_orch_flood:tally(Flood) of
+    case chryso_flood:tally(Flood) of
         #{limited := 0} -> continue;
         #{} -> true
     end.
 
--spec unflood(none | chryso_orch_flood:flood()) -> chryso_orch_flood:tally().
+-spec unflood(none | chryso_flood:flood()) -> chryso_flood:tally().
 unflood(none) ->
-    #{sent => 0, limited => 0, busy => 0, other => 0};
+    #{accepted => 0, limited => 0, rejected => 0, busy => 0, failed => 0};
 unflood(Flood) ->
-    chryso_orch_flood:stop(Flood).
+    chryso_flood:stop(Flood).
 
 %% Open the command device and keep it, retrying while the orchestrator's
 %% port holds it for one command.
 -spec hold(non_neg_integer()) -> file:io_device().
-hold(0) ->
-    error(device_held);
 hold(Tries) ->
-    case file:open("/dev/chrysoctl", [read, write, raw, binary]) of
-        {ok, F} ->
-            F;
-        {error, ebusy} ->
-            timer:sleep(?PAUSE),
-            hold(Tries - 1)
+    Probe = fun() ->
+        case file:open("/dev/chrysoctl", [read, write, raw, binary]) of
+            {ok, F} -> {done, F};
+            {error, ebusy} -> wait
+        end
+    end,
+    case chryso_test:await(Probe, ?PAUSE, Tries) of
+        {done, F, _} -> F;
+        {timeout, _} -> error(device_held)
     end.
 
 -spec release(file:io_device()) -> ok.
@@ -360,9 +361,9 @@ release(F) ->
     file:close(F).
 
 %% Flood rounds Root answered, so counted.
--spec reached(chryso_orch_flood:tally()) -> non_neg_integer().
-reached(#{sent := Sent, limited := Limited}) ->
-    Sent + Limited.
+-spec reached(chryso_flood:tally()) -> non_neg_integer().
+reached(#{accepted := Accepted, limited := Limited, rejected := Rejected}) ->
+    Accepted + Limited + Rejected.
 
 %% Every command Root has counted, through one SYNC, and how many of the
 %% probe's tries Root rate limited first. A held device is retried.
@@ -371,20 +372,18 @@ tallies() ->
     tallies(?ROUNDS, 0).
 
 -spec tallies(non_neg_integer(), non_neg_integer()) -> {non_neg_integer(), non_neg_integer()}.
-tallies(0, _Retries) ->
-    error(tallies_unavailable);
 tallies(Tries, Retries) ->
-    case chryso_orch_flood:sync() of
-        {ok, ok, #{accepted := A, limited := L, rejected := R}} ->
-            {A + L + R, Retries};
-        {ok, rate_limited, _} ->
-            timer:sleep(?PAUSE),
-            tallies(Tries - 1, Retries + 1);
-        busy ->
-            timer:sleep(?PAUSE),
-            tallies(Tries - 1, Retries);
-        failed ->
-            error(tallies_failed)
+    Step = fun(Limited) ->
+        case chryso_flood:sync() of
+            {ok, ok, #{accepted := A, limited := L, rejected := R}} -> {done, A + L + R, Limited};
+            {ok, rate_limited, _} -> {wait, Limited + 1};
+            busy -> {wait, Limited};
+            failed -> error(tallies_failed)
+        end
+    end,
+    case chryso_test:await_fold(Step, Retries, ?PAUSE, Tries) of
+        {done, Counted, Limited, _} -> {Counted, Limited};
+        {timeout, _, _} -> error(tallies_unavailable)
     end.
 
 %% The want's status, as the orchestrator reports it. Gone ends the wait too:
@@ -403,21 +402,24 @@ settled(Child) ->
 %% `continue` or the result to stop with, and `Exhausted` is the result when
 %% the rounds run out.
 -spec poll(fun(() -> continue | Result), non_neg_integer(), Result) -> Result.
-poll(_Done, 0, Exhausted) ->
-    Exhausted;
 poll(Done, Rounds, Exhausted) ->
-    ok = chryso_orchestrator:scan(),
-    case Done() of
-        continue ->
-            timer:sleep(?PAUSE),
-            poll(Done, Rounds - 1, Exhausted);
-        Result ->
-            Result
+    Probe = fun() ->
+        ok = chryso_orchestrator:scan(),
+        case Done() of
+            continue -> wait;
+            Result -> {done, Result}
+        end
+    end,
+    case chryso_test:await(Probe, ?PAUSE, Rounds) of
+        {done, Result, _} -> Result;
+        {timeout, _} -> Exhausted
     end.
 
 -spec read_for(non_neg_integer()) -> ok.
 read_for(Rounds) ->
-    poll(fun() -> continue end, Rounds, ok).
+    %% A pause follows every read, the last one included.
+    ok = poll(fun() -> continue end, Rounds, ok),
+    timer:sleep(?PAUSE).
 
 -spec emit(string(), atom(), [chryso_frame:record()]) -> ok.
 emit(Prefix, Tag, Records) ->

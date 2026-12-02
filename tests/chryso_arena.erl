@@ -71,17 +71,15 @@ read yields a record with the arena magic and version.
 device(Tag) ->
     Name = chryso_test:tag(Tag),
     {ok, Short} = file:open(?DEV, [read, raw, binary]),
-    U1 = step(short_read, {error, emsgsize}, file:read(Short, ?SIZE - 1)),
+    U1 = chryso_test:step(short_read, {error, emsgsize}, file:read(Short, ?SIZE - 1)),
     ok = file:close(Short),
     {ok, Once} = file:open(?DEV, [read, raw, binary]),
     First = file:read(Once, ?SIZE),
-    U2 = step(record, ok, magic_ok(First)),
-    U3 = step(second_read, eof, file:read(Once, ?SIZE)),
+    U2 = chryso_test:step(record, ok, magic_ok(First)),
+    U3 = chryso_test:step(second_read, eof, file:read(Once, ?SIZE)),
     ok = file:close(Once),
-    U4 = step(open_write, {error, eacces}, file:open(?DEV, [write, raw])),
-    Steps = [U1, U2, U3, U4],
-    Unexpected = lists:sum([U || {U, _} <:- Steps]),
-    chryso_test:emit_run("ARENA_DEV." ++ Name, [R || {_, R} <:- Steps], Unexpected).
+    U4 = chryso_test:step(open_write, {error, eacces}, file:open(?DEV, [write, raw])),
+    chryso_test:steps("ARENA_DEV." ++ Name, [U1, U2, U3, U4], []).
 
 -doc """
 Run `Cycles` cycles of `Workload` in chunks of `Every`, one framed run per
@@ -255,22 +253,21 @@ literal_source(_) ->
 %% bounded.
 -spec settle(workload()) -> {boolean(), non_neg_integer()} | none.
 settle(literal) ->
-    settle_loop(literal_blocks(), ?SETTLE_TRIES, 0);
+    First = literal_blocks(),
+    %% Every read follows a pause, the first one included.
+    timer:sleep(?SETTLE_MS),
+    Step = fun(Last) ->
+        case literal_blocks() of
+            Now when Now >= Last -> {done, true, Now};
+            Now -> {wait, Now}
+        end
+    end,
+    case chryso_test:await_fold(Step, First, ?SETTLE_MS, ?SETTLE_TRIES) of
+        {done, true, _, Waited} -> {true, Waited + 1};
+        {timeout, _, Tries} -> {false, Tries}
+    end;
 settle(_) ->
     none.
-
--spec settle_loop(non_neg_integer(), non_neg_integer(), non_neg_integer()) ->
-    {boolean(), non_neg_integer()}.
-settle_loop(_Last, 0, Tries) ->
-    {false, Tries};
-settle_loop(Last, Left, Tries) ->
-    receive
-    after ?SETTLE_MS -> ok
-    end,
-    case literal_blocks() of
-        Now when Now >= Last -> {true, Tries + 1};
-        Now -> settle_loop(Now, Left - 1, Tries + 1)
-    end.
 
 -spec settled_field({boolean(), non_neg_integer()} | none) -> [{atom(), term()}].
 settled_field(none) -> [];
@@ -469,12 +466,3 @@ type_size({_Type, Props}) when is_list(Props) ->
     end;
 type_size(_) ->
     0.
-
--spec step(atom(), term(), term()) -> {0 | 1, chryso_frame:record()}.
-step(Name, Expected, Got) ->
-    {Verdict, Unexpected} =
-        case Got of
-            Expected -> {ok, 0};
-            _ -> {unexpected, 1}
-        end,
-    {Unexpected, {step, [{name, Name}, {got, Got}, {verdict, Verdict}]}}.

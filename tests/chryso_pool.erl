@@ -361,16 +361,16 @@ echo(_) -> differ.
 %% Repeats Probe until it answers something other than false: the answer
 %% and the polls it took, or false after Max polls (?POLLS by default).
 await(Probe) -> await(Probe, ?POLLS).
-await(Probe, Max) -> await(Probe, 0, Max).
-await(_Probe, N, Max) when N >= Max ->
-    {false, N};
-await(Probe, N, Max) ->
-    case Probe() of
-        false ->
-            timer:sleep(?POLL_MS),
-            await(Probe, N + 1, Max);
-        Got ->
-            {Got, N}
+await(Probe, Max) ->
+    Asked = fun() ->
+        case Probe() of
+            false -> wait;
+            Got -> {done, Got}
+        end
+    end,
+    case chryso_test:await(Asked, ?POLL_MS, Max) of
+        {done, Got, N} -> {Got, N};
+        {timeout, N} -> {false, N}
     end.
 
 %% A spin runs under the worker's MCS budget (a few percent of the CPU),
@@ -471,18 +471,18 @@ lifecycle(Tag, {Small, Large}, ChildBase, Ref) ->
         {start_deadline_ms, 60000},
         {pool_resync_ms, 200}
     ]),
-    Records = lifecycle_script(Ref, Small + Large),
+    Records = lifecycle_script(Ref),
     chryso_test:emit_run("POOL." ++ Name, Records, 0).
 
-lifecycle_script(Ref, Slots) ->
+lifecycle_script(Ref) ->
     Assigned = chryso_slots:assign(Ref, 0),
     K =
         case Assigned of
             {assigned, Slot} -> Slot;
             _ -> none
         end,
-    {Phases, Waited, Page} = await_ready(K, Slots, [], 0),
-    ok = await_routed(K, 0),
+    {Phases, Waited, Page} = await_ready(K),
+    ok = await_routed(K),
     Echo = chryso_dispatch:submit(
         0, #{workload => ?CHRYSO_NATIVE_WORKLOAD_ECHO, payload => ?ECHO}, 20000
     ),
@@ -506,24 +506,23 @@ lifecycle_script(Ref, Slots) ->
 
 %% Polls the fleet until slot K is ready, recording each phase it passes,
 %% and reads the worker's page in the same poll that first sees `ready`.
-await_ready(none, _Slots, Seen, N) ->
-    {lists:reverse(Seen), N, #{}};
-await_ready(_K, _Slots, Seen, N) when N >= 600 ->
-    {lists:reverse(Seen), N, #{}};
-await_ready(K, Slots, Seen, N) ->
-    Phase = slot_phase(K),
-    Seen1 =
-        case Seen of
-            [Phase | _] -> Seen;
-            _ -> [Phase | Seen]
-        end,
-    case Phase of
-        ready ->
-            {lists:reverse(Seen1), N, worker_page(K)};
-        _ ->
-            timer:sleep(200),
-            await_ready(K, Slots, Seen1, N + 1)
+await_ready(none) ->
+    {[], 0, #{}};
+await_ready(K) ->
+    Step = fun(Seen) ->
+        case slot_phase(K) of
+            ready -> {done, worker_page(K), passed(ready, Seen)};
+            Phase -> {wait, passed(Phase, Seen)}
+        end
+    end,
+    case chryso_test:await_fold(Step, [], 200, 600) of
+        {done, Page, Seen, N} -> {lists:reverse(Seen), N, Page};
+        {timeout, Seen, N} -> {lists:reverse(Seen), N, #{}}
     end.
+
+%% Phases passed, newest first, each once per run of it.
+passed(Phase, [Phase | _] = Seen) -> Seen;
+passed(Phase, Seen) -> [Phase | Seen].
 
 worker_page(K) ->
     case gen_statem:call(chryso_pool_port, snapshot, 5000) of
@@ -595,23 +594,22 @@ drain(Tag, {Small, Large}, ChildBase, Mode) ->
     Records = drain_script(7171, {Small, Large}, Chunks),
     chryso_test:emit_run("POOL." ++ Name, Records, 0).
 
-drain_script(Ref, {Small, Large}, Chunks) ->
-    Slots = Small + Large,
+drain_script(Ref, {Small, _Large}, Chunks) ->
     Assigned = chryso_slots:assign(Ref, 0),
     K =
         case Assigned of
             {assigned, Slot} -> Slot;
             _ -> none
         end,
-    {ReadyPhases, _Waited, _Page} = await_ready(K, Slots, [], 0),
+    {ReadyPhases, _Waited, _Page} = await_ready(K),
     %% The spin must land on K: no other small slot may take it.
     ok = sole_route(K, Small),
     Self = self(),
     Spin = #{workload => ?CHRYSO_NATIVE_WORKLOAD_SPIN, payload => <<Chunks:32/little>>},
     _ = spawn(fun() -> Self ! {spin, chryso_dispatch:submit(0, Spin, 180000)} end),
-    InFlight = await_pending(K, 0),
+    InFlight = await_pending(K),
     Released = chryso_slots:release(Ref),
-    {Phases, _} = await_phase(K, unassigned, [], 0),
+    {Phases, _} = await_phase(K, unassigned),
     Answer =
         receive
             {spin, A} -> A
@@ -657,61 +655,58 @@ release_why(_Other) ->
 
 %% Waits until slot K has one request in flight (published or taken by the
 %% worker), so the spin runs when the slot is released, never still queued.
-await_pending(none, _N) ->
+await_pending(none) ->
     false;
-await_pending(_K, N) when N >= 200 ->
-    false;
-await_pending(K, N) ->
-    case maps:get(K, maps:get(in_flight, chryso_dispatch:stats()), 0) of
-        1 ->
-            true;
-        _ ->
-            timer:sleep(50),
-            await_pending(K, N + 1)
-    end.
+await_pending(K) ->
+    Probe = fun() ->
+        case maps:get(K, maps:get(in_flight, chryso_dispatch:stats()), 0) of
+            1 -> {done, true};
+            _ -> wait
+        end
+    end,
+    element(1, chryso_test:await(Probe, 50, 200)) =:= done.
 
 %% Polls the fleet until slot K reaches Want, recording each phase passed.
-await_phase(none, _Want, Seen, N) ->
-    {lists:reverse(Seen), N};
-await_phase(_K, _Want, Seen, N) when N >= 900 ->
-    {lists:reverse(Seen), N};
-await_phase(K, Want, Seen, N) ->
-    Phase = slot_phase(K),
-    Seen1 =
-        case Seen of
-            [Phase | _] -> Seen;
-            _ -> [Phase | Seen]
-        end,
-    case Phase of
-        Want ->
-            {lists:reverse(Seen1), N};
-        _ ->
-            timer:sleep(200),
-            await_phase(K, Want, Seen1, N + 1)
+await_phase(none, _Want) ->
+    {[], 0};
+await_phase(K, Want) ->
+    Step = fun(Seen) ->
+        case slot_phase(K) of
+            Want -> {done, Want, passed(Want, Seen)};
+            Phase -> {wait, passed(Phase, Seen)}
+        end
+    end,
+    case chryso_test:await_fold(Step, [], 200, 900) of
+        {done, Want, Seen, N} -> {lists:reverse(Seen), N};
+        {timeout, Seen, N} -> {lists:reverse(Seen), N}
     end.
 
 %% Waits until the dispatcher has taken a routes input naming slot K: it
 %% reads routes on its own tick, so a submit sent before would be refused
 %% for want of a route. Gives up after 10 s (the submit then shows why).
-await_routed(none, _N) ->
+await_routed(none) ->
     ok;
-await_routed(_K, N) when N >= 200 ->
-    ok;
-await_routed(K, N) ->
-    Routed = lists:any(
-        fun
-            ({{routes, Routes}, _}) -> lists:any(fun(#{slot := S}) -> S =:= K end, Routes);
-            (_) -> false
-        end,
-        chryso_dispatch:decisions()
-    ),
-    case Routed of
-        true ->
-            ok;
-        false ->
-            timer:sleep(50),
-            await_routed(K, N + 1)
-    end.
+await_routed(K) ->
+    routed(fun(#{slot := S}) -> S =:= K end).
+
+%% Waits until the dispatcher has taken a routes input with a route Wanted
+%% accepts. Gives up after 10 s (the submit then shows why).
+routed(Wanted) ->
+    Probe = fun() ->
+        Routed = lists:any(
+            fun
+                ({{routes, Routes}, _}) -> lists:any(Wanted, Routes);
+                (_) -> false
+            end,
+            chryso_dispatch:decisions()
+        ),
+        case Routed of
+            true -> {done, ok};
+            false -> wait
+        end
+    end,
+    _ = chryso_test:await(Probe, 50, 200),
+    ok.
 
 %% --- fault recovery (B6.10) -------------------------------------------------------
 
@@ -751,43 +746,42 @@ fault_matrix(Tag, {Small, Large}, ChildBase, Ref) ->
     Records = matrix_script(Ref, {Small, Large}, ChildBase),
     chryso_test:emit_run("POOL." ++ Name, Records, 0).
 
-matrix_script(Ref, {Small, Large}, ChildBase) ->
-    Slots = Small + Large,
+matrix_script(Ref, {Small, _Large}, ChildBase) ->
     Assigned = chryso_slots:assign(Ref, 0),
     K =
         case Assigned of
             {assigned, Slot} -> Slot;
             _ -> none
         end,
-    {_, _, _} = await_ready(K, Slots, [], 0),
+    {_, _, _} = await_ready(K),
     G1 = slot_gen(K),
     ok = sole_route(K, Small),
     %% 1. After completion publication: the echo's completion is on the page,
     %% unread, when the crash comes.
     Head0 = completion_head(K),
     EchoA = async(echo()),
-    Published = await_head(K, Head0 + 1, 0),
+    Published = await_head(K, Head0 + 1),
     CrashC = async(#{workload => ?CRASH_RUN, payload => <<>>}),
     {A, C} = {collect(EchoA), collect(CrashC)},
-    G2 = await_back(K, G1, 0),
-    ok = await_routed_at(K, G2, 0),
+    G2 = await_back(K, G1),
+    ok = await_routed_at(K, G2),
     ok = sole_route(K, Small),
     %% 2. Before acceptance: the crash traps when offered; the echo behind it
     %% is never taken.
     CrashD = async(#{workload => ?CRASH_OFFER, payload => <<>>}),
     EchoE = async(echo()),
     {D, E} = {collect(CrashD), collect(EchoE)},
-    G3 = await_back(K, G2, 0),
-    ok = await_routed_at(K, G3, 0),
+    G3 = await_back(K, G2),
+    ok = await_routed_at(K, G3),
     ok = sole_route(K, Small),
     %% 3. A third fault: Root's window fills and the slot is quarantined.
     CrashX = async(#{workload => ?CRASH_RUN, payload => <<>>}),
     X = collect(CrashX),
-    {Phases, _} = await_phase(K, quarantined, [], 0),
+    {Phases, _} = await_phase(K, quarantined),
     Row = slot_row(K),
     Start = start_result(chryso_ctl:start_slot(ChildBase + slot_or0(K), slot_gen(K) + 100)),
     Reclaimed = chryso_slots:reclaim(slot_or0(K)),
-    {After, _} = await_phase(K, unassigned, [], 0),
+    {After, _} = await_phase(K, unassigned),
     Poisoned = chryso_slots:assign(Ref, 0),
     Pardoned = chryso_slots:pardon(Ref),
     Again = chryso_slots:assign(Ref, 0),
@@ -796,7 +790,7 @@ matrix_script(Ref, {Small, Large}, ChildBase) ->
             {assigned, S2} -> S2;
             _ -> none
         end,
-    {ReadyAgain, _, _} = await_ready(K2, Slots, [], 0),
+    {ReadyAgain, _, _} = await_ready(K2),
     [
         {assign, [{result, element(1, Assigned)}, {slot, slot_or(K)}, {generation, G1}]},
         {published, [{seen, Published}]},
@@ -829,32 +823,31 @@ echo() -> #{workload => ?CHRYSO_NATIVE_WORKLOAD_ECHO, payload => ?ECHO}.
 sole_route(none, _Small) ->
     ok;
 sole_route(K, Small) ->
-    sole_route(K, Small, 0).
-
-sole_route(_K, _Small, N) when N >= 900 ->
-    ok;
-sole_route(K, Small, N) ->
-    Fleet =
-        case chryso_slots:fleet() of
-            #{} = F -> F;
-            unknown -> #{}
-        end,
-    Others = [
-        {S, P, O}
-     || S := #{phase := P, owner := O} <- Fleet, S =/= K, S < Small, P =:= ready
-    ],
-    [_ = chryso_slots:release(O) || {_, ready, O} <- Others, O =/= none],
-    %% Quiet only once every release this made has finished: a slot still
-    %% draining or stopping holds the fleet's disruption budget (one at a
-    %% time), so the caller's own release would be refused `budget` (W24).
-    Disrupting = [S || S := #{phase := P} <- Fleet, S =/= K, P =:= draining orelse P =:= stopping],
-    case Others =:= [] andalso Disrupting =:= [] andalso only_route(K, Small) of
-        true ->
-            ok;
-        false ->
-            timer:sleep(200),
-            sole_route(K, Small, N + 1)
-    end.
+    Probe = fun() ->
+        Fleet =
+            case chryso_slots:fleet() of
+                #{} = F -> F;
+                unknown -> #{}
+            end,
+        Others = [
+            {S, P, O}
+         || S := #{phase := P, owner := O} <- Fleet, S =/= K, S < Small, P =:= ready
+        ],
+        [_ = chryso_slots:release(O) || {_, ready, O} <- Others, O =/= none],
+        %% Quiet only once every release this made has finished: a slot still
+        %% draining or stopping holds the fleet's disruption budget (one at a
+        %% time), so the caller's own release would be refused `budget` (W24).
+        Disrupting = [
+            S
+         || S := #{phase := P} <- Fleet, S =/= K, P =:= draining orelse P =:= stopping
+        ],
+        case Others =:= [] andalso Disrupting =:= [] andalso only_route(K, Small) of
+            true -> {done, ok};
+            false -> wait
+        end
+    end,
+    _ = chryso_test:await(Probe, 200, 900),
+    ok.
 
 %% The dispatcher's newest routes input names K and no other small slot.
 only_route(K, Small) ->
@@ -895,53 +888,35 @@ completion_head(K) ->
         timeout -> 0
     end.
 
-await_head(_K, _Want, N) when N >= 600 ->
-    false;
-await_head(K, Want, N) ->
-    case completion_head(K) >= Want of
-        true ->
-            true;
-        false ->
-            timer:sleep(50),
-            await_head(K, Want, N + 1)
-    end.
+await_head(K, Want) ->
+    Probe = fun() ->
+        case completion_head(K) >= Want of
+            true -> {done, true};
+            false -> wait
+        end
+    end,
+    element(1, chryso_test:await(Probe, 50, 600)) =:= done.
 
 %% Waits until slot K is ready again at a generation above G.
-await_back(none, G, _N) ->
+await_back(none, G) ->
     G;
-await_back(_K, G, N) when N >= 900 ->
-    G;
-await_back(K, G, N) ->
-    case {slot_phase(K), slot_gen(K)} of
-        {ready, G1} when G1 > G ->
-            G1;
-        _ ->
-            timer:sleep(200),
-            await_back(K, G, N + 1)
+await_back(K, G) ->
+    Probe = fun() ->
+        case {slot_phase(K), slot_gen(K)} of
+            {ready, G1} when G1 > G -> {done, G1};
+            _ -> wait
+        end
+    end,
+    case chryso_test:await(Probe, 200, 900) of
+        {done, G1, _} -> G1;
+        {timeout, _} -> G
     end.
 
 %% Waits until the dispatcher has taken a route naming slot K at G.
-await_routed_at(none, _G, _N) ->
+await_routed_at(none, _G) ->
     ok;
-await_routed_at(_K, _G, N) when N >= 200 ->
-    ok;
-await_routed_at(K, G, N) ->
-    Routed = lists:any(
-        fun
-            ({{routes, Routes}, _}) ->
-                lists:any(fun(#{slot := S, generation := RG}) -> {S, RG} =:= {K, G} end, Routes);
-            (_) ->
-                false
-        end,
-        chryso_dispatch:decisions()
-    ),
-    case Routed of
-        true ->
-            ok;
-        false ->
-            timer:sleep(50),
-            await_routed_at(K, G, N + 1)
-    end.
+await_routed_at(K, G) ->
+    routed(fun(#{slot := S, generation := RG}) -> {S, RG} =:= {K, G} end).
 
 slot_row(none) ->
     #{};
@@ -988,14 +963,14 @@ before_reset(Tag, {Small, Large}, ChildBase, Ref) ->
             {assigned, Slot} -> Slot;
             _ -> none
         end,
-    {_, _, _} = await_ready(K, Small + Large, [], 0),
+    {_, _, _} = await_ready(K),
     G = slot_gen(K),
     ok = sole_route(K, Small),
     Head0 = completion_head(K),
     _ = async(echo()),
-    Published = await_head(K, Head0 + 1, 0),
+    Published = await_head(K, Head0 + 1),
     _ = async(#{workload => ?CHRYSO_NATIVE_WORKLOAD_SPIN, payload => <<8192:32/little>>}),
-    Running = await_pending(K, 0),
+    Running = await_pending(K),
     Records = [
         {assign, [{result, element(1, Assigned)}, {slot, slot_or(K)}, {generation, G}]},
         {pending, [{published, Published}, {running, Running}]}
@@ -1021,14 +996,14 @@ after_reset(Tag, {Small, Large}, ChildBase, {Ref, Slot, OldGen}) ->
         {start_deadline_ms, 60000},
         {pool_resync_ms, 200}
     ]),
-    {Phases, _, _} = await_ready(Slot, Small + Large, [], 0),
+    {Phases, _, _} = await_ready(Slot),
     G = slot_gen(Slot),
     Owner =
         case chryso_slots:fleet() of
             #{Slot := #{owner := O}} -> O;
             _ -> unknown
         end,
-    ok = await_routed_at(Slot, G, 0),
+    ok = await_routed_at(Slot, G),
     Echo = collect(async(echo())),
     Records = [
         {adopt, [

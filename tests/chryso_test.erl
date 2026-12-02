@@ -33,11 +33,17 @@ with the probes, and chryso_orch:ensure/0 loads the orchestrator's.
 -export([emit/2, tag/1, emit_run/3, isolated/1]).
 %% Console framing self-check.
 -export([frame_check/1]).
+%% Shared probe mechanisms (W29): bounded waits, step verdicts, ranks.
+-export([await/3, await_fold/4, step/3, steps/3, summary/1]).
+-export_type([outcome/0]).
 %% Assertions.
 -export([eval_check/0, alive/1, restart_pd/1, fault_pd/1, settle_driver/0]).
 -export([serial_before/0, serial_after/0, serial_rx/0]).
 
 -define(EBIN, "/lib/chryso_test/ebin").
+
+-doc "One step's verdict: 1 when it was unexpected, and its record.".
+-type outcome() :: {0 | 1, chryso_frame:record()}.
 %% apps/chryso_core, the model chryso_ctl's audit folds Root's inputs through.
 -define(CORE_EBIN, "/lib/chryso_core/ebin").
 
@@ -179,6 +185,53 @@ frame_check(Tag) ->
             _ -> $0
         end,
     ?LOG_NOTICE("~ts", [<<Pre/binary, Changed, Post/binary>>]).
+
+-doc """
+Ask `Probe` every `PeriodMs` until it answers `{done, V}`, at most `Max`
+times: `{done, V, Waited}` or `{timeout, Waited}`, `Waited` the asks that
+answered `wait`. The loop is `chryso_poll:until/3` (laws P1 to P4 in
+`prop_poll`); this only supplies the sleep. Every probe waits through here
+or `await_fold/4`, so each bound is one number at its call (W29).
+""".
+-spec await(fun(() -> {done, V} | wait), non_neg_integer(), non_neg_integer()) ->
+    {done, V, non_neg_integer()} | {timeout, non_neg_integer()}.
+await(Probe, PeriodMs, Max) ->
+    chryso_poll:until(Probe, fun() -> timer:sleep(PeriodMs) end, Max).
+
+-doc "`await/3` threading an accumulator, as `chryso_poll:fold/4`.".
+-spec await_fold(
+    fun((Acc) -> {done, V, Acc} | {wait, Acc}), Acc, non_neg_integer(), non_neg_integer()
+) -> {done, V, Acc, non_neg_integer()} | {timeout, Acc, non_neg_integer()}.
+await_fold(Step, Acc, PeriodMs, Max) ->
+    chryso_poll:fold(Step, Acc, fun() -> timer:sleep(PeriodMs) end, Max).
+
+-doc """
+One step's verdict, `Got` against `Expected`: a `step` record naming it,
+with 1 when it was unexpected.
+""".
+-spec step(atom(), term(), term()) -> outcome().
+step(Name, Expected, Got) ->
+    {Verdict, Unexpected} =
+        case Got of
+            Expected -> {ok, 0};
+            _ -> {unexpected, 1}
+        end,
+    {Unexpected, {step, [{name, Name}, {got, Got}, {verdict, Verdict}]}}.
+
+-doc "Emit `Run`: the steps' records, then `Extra`, the unexpected steps counted.".
+-spec steps(string(), [outcome()], [chryso_frame:record()]) -> ok.
+steps(Run, Steps, Extra) ->
+    Unexpected = lists:sum([U || {U, _} <:- Steps]),
+    emit_run(Run, [R || {_, R} <:- Steps] ++ Extra, Unexpected).
+
+-doc """
+The count and nearest ranks (min, p50, p90, p99, max) of `Samples`, as
+`measure.h` reads them (`chryso_rank`, laws K1 to K4 in `prop_rank`), or
+`empty`.
+""".
+-spec summary([integer()]) -> chryso_rank:summary() | empty.
+summary(Samples) ->
+    chryso_rank:summary(Samples).
 
 -doc """
 Upper-case a lower-case tag atom. This is what keeps the typed line free of

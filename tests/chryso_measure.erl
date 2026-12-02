@@ -76,10 +76,11 @@ now_us() -> erlang:monotonic_time(microsecond).
 now_ms() -> erlang:monotonic_time(millisecond).
 
 %% A summary record over Values (valid samples), with Invalid counted and
-%% Warmup discarded ones noted.
+%% Warmup discarded ones noted. Ranks are measure.h's nearest rank
+%% (chryso_test:summary/1).
 summary(Metric, Workload, Offered, Source, Unit, Values, Invalid, Warmup, Extra) ->
-    case lists:sort(Values) of
-        [] ->
+    case chryso_test:summary(Values) of
+        empty ->
             {summary,
                 base(Metric, Workload, Offered, Source, 0, false, empty, Unit) ++
                     [
@@ -92,56 +93,48 @@ summary(Metric, Workload, Offered, Source, Unit, Values, Invalid, Warmup, Extra)
                         {invalid, Invalid},
                         {warmup, Warmup}
                     ] ++ Extra};
-        Sorted ->
-            N = length(Sorted),
+        #{count := N, min := Min, p50 := P50, p90 := P90, p99 := P99, max := Max} ->
             {summary,
                 base(Metric, Workload, Offered, Source, 0, true, none, Unit) ++
                     [
                         {count, N},
-                        {min, rank(Sorted, N, 1)},
-                        {p50, rank(Sorted, N, 500)},
-                        {p90, rank(Sorted, N, 900)},
-                        {p99, rank(Sorted, N, 990)},
-                        {max, rank(Sorted, N, 1000)},
+                        {min, Min},
+                        {p50, P50},
+                        {p90, P90},
+                        {p99, P99},
+                        {max, Max},
                         {invalid, Invalid},
                         {warmup, Warmup}
                     ] ++ Extra}
     end.
 
-%% Nearest rank in per mille, as measure.h: the sample at index
-%% ceil(R * N / 1000) - 1 of the sorted series.
-rank(Sorted, N, R) ->
-    lists:nth((R * N + 999) div 1000, Sorted).
-
 run(Tag, Records) ->
     chryso_test:emit_run("MEASURE." ++ string:uppercase(atom_to_list(Tag)), Records, 0).
 
 %% Waits until slot K's lifecycle phase is Want, or the bound passes.
-await_phase(K, Want) -> await_phase(K, Want, ?READY_POLLS).
-
-await_phase(_K, _Want, 0) ->
-    timeout;
-await_phase(K, Want, Left) ->
-    case chryso_slots:fleet() of
-        #{K := #{phase := Want}} ->
-            ok;
-        _ ->
-            timer:sleep(?POLL_MS),
-            await_phase(K, Want, Left - 1)
+await_phase(K, Want) ->
+    Probe = fun() ->
+        case chryso_slots:fleet() of
+            #{K := #{phase := Want}} -> {done, ok};
+            _ -> wait
+        end
+    end,
+    case chryso_test:await(Probe, ?POLL_MS, ?READY_POLLS) of
+        {done, ok, _} -> ok;
+        {timeout, _} -> timeout
     end.
 
 %% Waits until the dispatcher routes class 0 to slot K (an echo answers).
-await_served(Class) -> await_served(Class, 100).
-
-await_served(_Class, 0) ->
-    timeout;
-await_served(Class, Left) ->
-    case chryso_dispatch:submit(Class, echo(), 2000) of
-        {ok, ?ECHO} ->
-            ok;
-        _ ->
-            timer:sleep(100),
-            await_served(Class, Left - 1)
+await_served(Class) ->
+    Probe = fun() ->
+        case chryso_dispatch:submit(Class, echo(), 2000) of
+            {ok, ?ECHO} -> {done, ok};
+            _ -> wait
+        end
+    end,
+    case chryso_test:await(Probe, 100, 100) of
+        {done, ok, _} -> ok;
+        {timeout, _} -> timeout
     end.
 
 echo() -> #{workload => ?CHRYSO_NATIVE_WORKLOAD_ECHO, payload => ?ECHO}.
@@ -266,27 +259,26 @@ slow_start(_K, _Ms) ->
 %% since Since when it was first seen, so a slow drain shows where it waited:
 %% a long `draining` then `stopping` is the drain deadline's fence, a long
 %% `stopping` a slow stop.
-phase_trail(K, Want, Since) -> phase_trail(K, Want, Since, ?READY_POLLS, []).
-
-phase_trail(_K, _Want, _Since, 0, Trail) ->
-    {timeout, lists:reverse(Trail)};
-phase_trail(K, Want, Since, Left, Trail) ->
-    Phase =
-        case chryso_slots:fleet() of
-            #{K := #{phase := P}} -> P;
-            _ -> unknown
-        end,
-    Trail1 =
-        case Trail of
-            [{Phase, _} | _] -> Trail;
-            _ -> [{Phase, now_ms() - Since} | Trail]
-        end,
-    case Phase of
-        Want ->
-            {ok, lists:reverse(Trail1)};
-        _ ->
-            timer:sleep(?POLL_MS),
-            phase_trail(K, Want, Since, Left - 1, Trail1)
+phase_trail(K, Want, Since) ->
+    Step = fun(Trail) ->
+        Phase =
+            case chryso_slots:fleet() of
+                #{K := #{phase := P}} -> P;
+                _ -> unknown
+            end,
+        Trail1 =
+            case Trail of
+                [{Phase, _} | _] -> Trail;
+                _ -> [{Phase, now_ms() - Since} | Trail]
+            end,
+        case Phase of
+            Want -> {done, ok, Trail1};
+            _ -> {wait, Trail1}
+        end
+    end,
+    case chryso_test:await_fold(Step, [], ?POLL_MS, ?READY_POLLS) of
+        {done, ok, Trail, _} -> {ok, lists:reverse(Trail)};
+        {timeout, Trail, _} -> {timeout, lists:reverse(Trail)}
     end.
 
 slow_drain(K, Ms, Trail) when Ms >= ?SLOW_MS ->

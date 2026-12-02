@@ -32,13 +32,17 @@ which uses only the probe's own inputs.
     latency/3,
     bench/2,
     read_page/0,
-    start_slot/2
+    start_slot/2,
+    sync_call/1
 ]).
 
 -define(STAT, "/dev/chrysostat").
 -define(CTL, "/dev/chrysoctl").
 -define(PAGE, ?CHRYSO_ROOT_STATUS_PAGE_SIZE).
 -define(RECORD, ?CHRYSO_CTL_COMMAND_SIZE).
+%% A latency run's flood ends when stopped; this only bounds a run that
+%% never stops it.
+-define(FLOOD_MS, 600000).
 %% Retries for a torn copy (eagain) before a status read gives up.
 -define(STAT_TRIES, 5).
 
@@ -56,7 +60,7 @@ which uses only the probe's own inputs.
     rejected := non_neg_integer()
 }.
 -type window() :: #{page := page(), tallies := tally()}.
--type outcome() :: {0 | 1, chryso_frame:record()}.
+-type outcome() :: chryso_test:outcome().
 
 -doc """
 Print `CTL_STAT|<TAG>|incarnation=I|seq=S|count=C` from one status snapshot,
@@ -300,14 +304,16 @@ bench(Tag, N) when is_integer(N), N > 0 ->
 -spec time_op(atom(), pos_integer(), fun(() -> term())) -> chryso_frame:record().
 time_op(Op, N, Fun) ->
     Start = erlang:monotonic_time(microsecond),
-    Samples = lists:sort([time_once(Fun) || _ <- lists:seq(1, N)]),
+    #{min := Min, p50 := Median, max := Max} =
+        chryso_test:summary([time_once(Fun) || _ <- lists:seq(1, N)]),
     Elapsed = max(1, erlang:monotonic_time(microsecond) - Start),
+    %% The median is nearest rank 500, ceil(N / 2), as measure.h reads it.
     Fields = [
         {op, Op},
         {runs, N},
-        {min_us, hd(Samples)},
-        {median_us, lists:nth((N + 1) div 2, Samples)},
-        {max_us, lists:last(Samples)},
+        {min_us, Min},
+        {median_us, Median},
+        {max_us, Max},
         {per_s, N * 1000000 div Elapsed}
     ],
     {op, Fields}.
@@ -348,21 +354,19 @@ sample(N, Class, Child) ->
 %% Polls the page until Root's restart of Child after event Head appears.
 -spec await_restart(non_neg_integer(), non_neg_integer(), non_neg_integer()) ->
     {ok, page(), #{atom() => non_neg_integer()}} | {error, term()}.
-await_restart(_Child, _Head, 0) ->
-    {error, timeout};
 await_restart(Child, Head, Tries) ->
-    case read_page() of
-        {ok, Page} ->
-            case stamps(Page, Child, Head) of
-                {ok, Stamps} ->
-                    {ok, Page, Stamps};
-                none ->
-                    timer:sleep(10),
-                    await_restart(Child, Head, Tries - 1)
-            end;
-        {error, _} ->
-            timer:sleep(10),
-            await_restart(Child, Head, Tries - 1)
+    Probe = fun() ->
+        maybe
+            {ok, Page} ?= read_page(),
+            {ok, Stamps} ?= stamps(Page, Child, Head),
+            {done, {ok, Page, Stamps}}
+        else
+            _ -> wait
+        end
+    end,
+    case chryso_test:await(Probe, 10, Tries) of
+        {done, Found, _} -> Found;
+        {timeout, _} -> {error, timeout}
     end.
 
 %% The injection, fault and restart events for Child since Head, in order.
@@ -401,47 +405,23 @@ event(Page, Index) ->
         b => field(Page, Base + ?CHRYSO_ROOT_EVENT_B_OFFSET, 64)
     }.
 
-%% The flooding process for Mode = flood, or none.
--spec start_flood(baseline | flood) -> none | {pid(), reference()}.
+%% The flood for Mode = flood, holding the device so every round reaches
+%% Root, or none.
+-spec start_flood(baseline | flood) -> none | chryso_flood:flood().
 start_flood(baseline) ->
     none;
 start_flood(flood) ->
-    Parent = self(),
-    Ref = make_ref(),
-    Pid = spawn_link(fun() ->
-        {ok, F} = file:open(?CTL, [read, write, raw, binary]),
-        Parent ! {flooding, Ref},
-        flood(F, Ref, Parent, zero())
-    end),
-    receive
-        {flooding, Ref} -> {Pid, Ref}
-    after 5000 -> error(flood_did_not_start)
-    end.
-
--spec flood(file:io_device(), reference(), pid(), tally()) -> ok.
-flood(F, Ref, Parent, Calls) ->
-    receive
-        {stop, Ref} ->
-            ok = file:close(F),
-            Parent ! {flooded, Ref, Calls},
-            ok
-    after 0 ->
-        Got = call(F, command(?CHRYSO_PP_OPCODE_SYNC, [0, 0, 0, 0])),
-        flood(F, Ref, Parent, count_call(Got, Calls))
-    end.
+    chryso_flood:start(?FLOOD_MS, held).
 
 %% The flood's calls by Root's tally classes and its record. A baseline run
 %% has neither.
--spec stop_flood(none | {pid(), reference()}) -> {tally(), [chryso_frame:record()]}.
+-spec stop_flood(none | chryso_flood:flood()) -> {tally(), [chryso_frame:record()]}.
 stop_flood(none) ->
     {zero(), []};
-stop_flood({Pid, Ref}) ->
-    Pid ! {stop, Ref},
-    receive
-        {flooded, Ref, #{limited := Limited} = Calls} ->
-            {Calls, [{flood, [{calls, total(Calls)}, {rate_limited, Limited}]}]}
-    after 5000 -> error(flood_did_not_stop)
-    end.
+stop_flood(Flood) ->
+    Calls = maps:with([accepted, limited, rejected], chryso_flood:stop(Flood)),
+    #{limited := Limited} = Calls,
+    {Calls, [{flood, [{calls, total(Calls)}, {rate_limited, Limited}]}]}.
 
 %% --- in-situ audit ---------------------------------------------------------
 
@@ -500,17 +480,22 @@ sync_tallies() ->
 
 -spec sync_tallies(file:io_device(), non_neg_integer(), tally()) ->
     {ok, tally(), tally()} | {error, term()}.
-sync_tallies(_F, 0, _Own) ->
-    {error, rate_limited};
 sync_tallies(F, Tries, Own) ->
-    case call(F, command(?CHRYSO_PP_OPCODE_SYNC, [0, 0, 0, 0])) of
-        {ok, ?CHRYSO_CTL_RESULT_OK, [_Seq, A, L, R]} = Got ->
-            {ok, #{accepted => A, limited => L, rejected => R}, count_call(Got, Own)};
-        {ok, ?CHRYSO_CTL_RESULT_RATE_LIMITED, _} = Got ->
-            timer:sleep(100),
-            sync_tallies(F, Tries - 1, count_call(Got, Own));
-        Other ->
-            {error, {sync, Other}}
+    Step = fun(Counted) ->
+        case call(F, command(?CHRYSO_PP_OPCODE_SYNC, [0, 0, 0, 0])) of
+            {ok, ?CHRYSO_CTL_RESULT_OK, [_Seq, A, L, R]} = Got ->
+                {done,
+                    {ok, #{accepted => A, limited => L, rejected => R}, count_call(Got, Counted)},
+                    Counted};
+            {ok, ?CHRYSO_CTL_RESULT_RATE_LIMITED, _} = Got ->
+                {wait, count_call(Got, Counted)};
+            Other ->
+                {done, {error, {sync, Other}}, Counted}
+        end
+    end,
+    case chryso_test:await_fold(Step, Own, 100, Tries) of
+        {done, Result, _, _} -> Result;
+        {timeout, _, _} -> {error, rate_limited}
     end.
 
 %% Root's tally rule (command.c): ok and already_done are accepted,
@@ -612,22 +597,15 @@ gap(P0, P1) ->
 verdict(true) -> "match";
 verdict(false) -> "mismatch".
 
-%% Print one step's verdict and return it as a record, with 1 when it was
-%% unexpected.
+%% One step's verdict, and a framed run of steps (chryso_test, shared with
+%% chryso_arena).
 -spec step(atom(), term(), term()) -> outcome().
 step(Name, Expected, Got) ->
-    {Verdict, Unexpected} =
-        case Got of
-            Expected -> {ok, 0};
-            _ -> {unexpected, 1}
-        end,
-    {Unexpected, {step, [{name, Name}, {got, Got}, {verdict, Verdict}]}}.
+    chryso_test:step(Name, Expected, Got).
 
-%% The probe's framed run, with its unexpected steps counted in the verdict.
 -spec done(string(), [outcome()], [chryso_frame:record()]) -> ok.
 done(Run, Steps, Extra) ->
-    Unexpected = lists:sum([U || {U, _} <:- Steps]),
-    chryso_test:emit_run(Run, [R || {_, R} <:- Steps] ++ Extra, Unexpected).
+    chryso_test:steps(Run, Steps, Extra).
 
 -doc """
 One validated status page, retrying a torn copy (`eagain`) a bounded number
@@ -717,6 +695,11 @@ command(Opcode, [A, B, C, D]) ->
             {Args + 24, 64, D}
         ]
     ).
+
+-doc "One SYNC on an open `/dev/chrysoctl` and its reply, as `call/2` gives it.".
+-spec sync_call(file:io_device()) -> {ok, non_neg_integer(), [non_neg_integer()]} | term().
+sync_call(F) ->
+    call(F, command(?CHRYSO_PP_OPCODE_SYNC, [0, 0, 0, 0])).
 
 %% One command and its reply: {ok, Result, Values} or the failing return.
 -spec call(file:io_device(), binary()) ->
