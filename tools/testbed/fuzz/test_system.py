@@ -6,6 +6,12 @@ SYSTEM_FUZZ_SCENARIOS (a comma list of steering scenarios, default all) and
 SYSTEM_FUZZ_DISK (a disk from the manifest's `disks`, such as a negative
 control, default the shipped disk).
 
+FUZZ_REACH_OUT (a file path, default unset) appends one JSON line per boot,
+from this test and from test_system_stateful.py: the (state, step) pairs it
+took and the fault-reaction rows it met. `python -m chryso_testbed.reach FILE`
+folds such a file into reach per boot for each fuzz, the measure the nightly
+job's split between the two is set from.
+
 After an example that used an orchestrator step, its decision log must
 replay and Root's ring must agree with the console since the last reset.
 """
@@ -157,6 +163,35 @@ def abstract(model: Model) -> tuple[object, ...]:
         model.storage.damaged,
         tuple(sorted(model.orch.wanted)),
     )
+
+
+REACH_OUT = os.environ.get("FUZZ_REACH_OUT")
+
+
+def canon(value: object) -> object:
+    """A state as JSON with one spelling: sets sorted, tuples as lists, so
+    equal states compare equal across processes and hash seeds."""
+    if isinstance(value, frozenset | set):
+        return sorted((canon(v) for v in value), key=repr)
+    if isinstance(value, tuple | list):
+        return [canon(v) for v in value]
+    return value
+
+
+def record_reach(fuzz: str, pairs: set[tuple[object, str]], rows: set[str]) -> None:
+    """Append one boot's (state, step) pairs and reaction rows to
+    FUZZ_REACH_OUT, when it is set."""
+    if REACH_OUT is None:
+        return
+    line = {
+        "fuzz": fuzz,
+        "pairs": sorted({json.dumps([canon(state), kind]) for state, kind in pairs}),
+        "rows": sorted(rows),
+    }
+    path = Path(REACH_OUT)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as out:
+        out.write(json.dumps(line) + "\n")
 
 
 def reaction(step: Step, seen: Outcome, model: Model) -> str | None:
@@ -356,6 +391,7 @@ async def test_the_system_does_what_its_model_allows(testbed: Settings, run: Run
     model = Model.start(testbed.abi.driver_budget, Expected.of(plan))
     event(f"scenario {run.scenario}")
     covered: set[tuple[object, str]] = set()
+    rows: set[str] = set()
     spans: list[Span] = []
     workdir = testbed.out / f"example-{next(EXAMPLES)}"
     note(f"plan={PLAN.dump_python(plan)} console={workdir}")
@@ -375,6 +411,7 @@ async def test_the_system_does_what_its_model_allows(testbed: Settings, run: Run
             decisions.append((step, seen))
             if (row := reaction(step, seen, before)) is not None:
                 event(row)
+                rows.add(row)
             if isinstance(step, Arm | Corrupt):
                 event(f"aim {step.kind} -> {render(seen)}")
 
@@ -392,6 +429,7 @@ async def test_the_system_does_what_its_model_allows(testbed: Settings, run: Run
             observe=observe,
             ready=probes.preload_orchestrator,
         )
+        record_reach("steer", covered, rows)
         for driver in model.root.gone:
             event(f"gave up {driver}")
         if any(isinstance(step, Want | Rewant | Look | Absorb) for step in program):

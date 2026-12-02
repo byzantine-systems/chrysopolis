@@ -10,6 +10,9 @@ on:
       examples:
         description: "Examples per fuzz test"
         default: "40"
+      stateful_examples:
+        description: "Boots for the state machine (-k stateful)"
+        default: "15"
   schedule:
     - cron: "17 3 * * *"
 
@@ -24,6 +27,11 @@ jobs:
     timeout-minutes: 300
     env:
       EXAMPLES: ${{ inputs.examples || '40' }}
+      # Measured with FUZZ_REACH_OUT over equal boots: the state machine's
+      # (state, step) reach levels off by about 14 boots and meets no
+      # fault-reaction row, while steering still finds new rows past 30,
+      # so steering keeps the larger share.
+      STATEFUL_EXAMPLES: ${{ inputs.stateful_examples || '15' }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-nix
@@ -36,6 +44,7 @@ jobs:
       - name: Run the fuzz
         run: >-
           BLK_FUZZ_EXAMPLES="$EXAMPLES" SYSTEM_FUZZ_EXAMPLES="$EXAMPLES"
+          STATEFUL_FUZZ_EXAMPLES="$STATEFUL_EXAMPLES" FUZZ_REACH_OUT="$PWD/fuzz-out/reach.jsonl"
           nix run .#testbed-fuzz --
           --hypothesis-profile=nightly --hypothesis-show-statistics --basetemp=fuzz-out
       - name: Lineage-driven fault injection

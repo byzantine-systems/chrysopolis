@@ -7,7 +7,7 @@ https://hypothesis.readthedocs.io/en/latest/stateful.html
 (default 3), STATEFUL_FUZZ_STEPS (default steer.MAX_STEPS) and
 STATEFUL_FUZZ_SHRINK (default 0: a failure is reported as found, since
 every shrink attempt is a boot and a rerun may meet another outcome), plus
-SYSTEM_FUZZ_DISK as in test_system.py. A run ends with the same checks as a
+SYSTEM_FUZZ_DISK and FUZZ_REACH_OUT as in test_system.py. A run ends with the same checks as a
 steered example: the orchestrator's audits, a live shell and the crash
 states of its write log.
 """
@@ -24,7 +24,16 @@ from hypothesis import HealthCheck, Phase, event, note, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import initialize, invariant, run_state_machine_as_test
 from pydantic import BaseModel, ConfigDict, Field
-from test_system import IMAGE, KNOBS, PLANS, abstract, crash_checks, orchestrator_audits, reaction
+from test_system import (
+    IMAGE,
+    KNOBS,
+    PLANS,
+    abstract,
+    crash_checks,
+    orchestrator_audits,
+    reaction,
+    record_reach,
+)
 
 from chryso_testbed import inject, probes
 from chryso_testbed.blkdebug import PLAN, Expected, Plan
@@ -80,6 +89,8 @@ class System(FaultMachine):
         self.workdir = self.testbed.out / f"stateful-{next(EXAMPLES)}"
         self.crash_seed = 0
         self.spans: list[Span] = []
+        self.covered: set[tuple[object, str]] = set()
+        self.rows: set[str] = set()
 
     async def _boot(self, profile: Profile) -> Machine:
         testbed = self.testbed
@@ -118,8 +129,10 @@ class System(FaultMachine):
         self.spans.append(Span(step, seen, start, self.m.logged()))
         note(f"{step!r}: {render(seen)}")
         event(f"step {step.kind}")
+        self.covered.add((abstract(before), step.kind))
         if (row := reaction(step, seen, before)) is not None:
             event(row)
+            self.rows.add(row)
         if isinstance(step, Arm | Corrupt):
             event(f"aim {step.kind} -> {render(seen)}")
 
@@ -146,6 +159,8 @@ class System(FaultMachine):
 
     def teardown(self) -> None:
         raw: bytes | None = None
+        if self.m is not None:
+            record_reach("machine", self.covered, self.rows)
         try:
             if self.m is not None and not self.broken:
                 event(f"states visited: {len({abstract(model) for model, _ in self.trail})}")
