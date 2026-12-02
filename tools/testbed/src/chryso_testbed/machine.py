@@ -242,6 +242,7 @@ class Machine:
         self._tasks.append(asyncio.create_task(self.console.pump(stdout)))
         await self._connected(self._proc)
         self._tasks.append(asyncio.create_task(self._watch()))
+        self._tasks.append(asyncio.create_task(self._watch_net()))
 
     async def _connected(self, proc: asyncio.subprocess.Process) -> None:
         """Wait for QEMU's QMP connection, failing at once if QEMU exits first."""
@@ -276,6 +277,51 @@ class Machine:
                     log.warning("qmp.fatal", machine=self.name, qmp_event=event["event"])
                     await self.console.report(f"QEMU {event['event']} {event.get('data', {})}")
                     return
+
+    async def _watch_net(self) -> None:
+        """Keep QEMU's view of the network when a guest dial ends (W30).
+
+        Each `NET_ERR|` line, and the first `NET_OK|` as the control, gets a
+        `net-state-<n>.json` in the work directory: the virtio-net device's
+        virtqueues (what the driver made available against what the device
+        used) and slirp's connection table. QMP reads change no
+        packet's timing, which a capture does. Diagnostic only: it never
+        fails a run, and ends with the console.
+        """
+        since = self.console.mark()
+        seen_ok = False
+        taken = itertools.count(1)
+        with contextlib.suppress(Exception):
+            while True:
+                hit = await self.console.wait(r"NET_(?:OK|ERR)\|[^\r\n]*", since=since)
+                since = self.console.at(hit.end)
+                ok = hit.text.startswith("NET_OK")
+                if ok and seen_ok:
+                    continue
+                seen_ok = seen_ok or ok
+                state = await self.net_state()
+                path = self.workdir / f"net-state-{next(taken)}.json"
+                path.write_text(json.dumps({"line": hit.text, **state}, indent=1, default=str))
+
+    async def net_state(self) -> dict[str, object]:
+        """QEMU's virtio-net virtqueues and slirp's sockets, from QMP."""
+        devices = await self.qmp.execute("x-query-virtio")
+        if not isinstance(devices, list):
+            return {"devices": devices}
+        paths = [
+            d["path"] for d in devices if isinstance(d, dict) and d.get("name") == "virtio-net"
+        ]
+        if not paths:
+            return {"devices": devices}
+        path = paths[0]
+        # Not x-query-virtio-status: on this virtio-mmio net device QEMU 11.1.2
+        # aborts in its QAPI output visitor (visit_start_struct assertion).
+        queues = [
+            await self.qmp.execute("x-query-virtio-queue-status", {"path": path, "queue": q})
+            for q in (0, 1)
+        ]
+        usernet = await self.qmp.execute("human-monitor-command", {"command-line": "info usernet"})
+        return {"path": path, "queues": queues, "usernet": usernet}
 
     async def arm(self, rules: tuple[SectorError, ...]) -> None:
         """Put `rules` between the device and the disk, replacing any armed."""
