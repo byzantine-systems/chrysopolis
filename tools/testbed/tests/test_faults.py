@@ -49,6 +49,8 @@ state they need instead of waiting for it. Each caught a planted defect:
 | a want without a status page commands | test_without_a_status_page_nothing_is_known_or_commanded |
 | a want of blk dirties FatFs's window | test_a_want_commutes_with_what_a_restart_commutes_with |
 | a reset keeps the wants | test_a_reset_forgets_every_want |
+| blk check ignores the window (W32) | test_blk_check_takes_errors_only_on_a_suspect_window |
+| blk check takes any error | test_blk_check_takes_errors_only_on_a_suspect_window |
 
 The pre-split model ran in lockstep with this one before it was deleted.
 """
@@ -110,6 +112,7 @@ from chryso_testbed.faults import (
 )
 from chryso_testbed.inject import (
     absorb_outcome,
+    answered,
     boot_outcome,
     condition_outcome,
     decision,
@@ -1341,6 +1344,29 @@ def test_service_is_confirmed_where_the_model_says_running(model: Model, step: S
             )
         else:
             assert confirmed is None
+
+
+@given(model=states())
+def test_blk_check_takes_errors_only_on_a_suspect_window(model: Model) -> None:
+    """The interpreter's blk service check takes a read's `error` as an
+    answer exactly when the model holds FatFs's window suspect, and in every
+    such state the model itself allows a get to fail with `eio`, which is why
+    an error there says nothing against the driver (W32). `ok` always shows
+    service and a dead probe never does."""
+    suspect = model.storage.suspect
+    event(f"suspect {suspect}")
+    assert answered("ok", suspect=suspect)
+    assert not answered("EXIT", suspect=suspect)
+    assert answered("error", suspect=suspect) == suspect
+    if suspect:
+        for f in range(FILES):
+            allowed = model.expect(Get(kind="get", file=f))
+            assert allowed.anything or Status.EIO in allowed.values
+
+
+def test_a_suspect_window_is_reachable() -> None:
+    """The law above is not vacuous: a simulated run reaches a dirty window."""
+    assert find(states(), lambda model: model.storage.suspect).storage.suspect
 
 
 HALT: Final = Halt(kind="halt")

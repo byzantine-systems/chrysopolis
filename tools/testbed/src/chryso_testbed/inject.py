@@ -221,10 +221,27 @@ def settled_restart(step: Step, seen: Outcome) -> Driver | None:
             return None
 
 
-async def serving(m: Machine, driver: Driver, tag: str, ports: Ports) -> bool:
-    """Whether `driver` serves again, shown by a request that succeeds: a
-    module read for blk, a ping for eth. Its own console lines cannot be
-    waited for here, since the next command's echo splices into them."""
+def answered(reply: str, *, suspect: bool) -> bool:
+    """Whether a module read's reply shows the block driver serving.
+
+    `ok` always does. `error` does only while the model holds FatFs's window
+    `suspect` (dirty after a failed write): FatFs then retries that write
+    before every other load, so under a write fault every read fails in
+    FatFs while the restarted driver answers every request it gets (W32, seen
+    at the device: after the first failed write only writes reach it). The
+    reply still came back, which a dead driver cannot do. `EXIT`, the probe
+    process dying, never does.
+    """
+    return reply == "ok" or (suspect and reply == "error")
+
+
+async def serving(
+    m: Machine, driver: Driver, tag: str, ports: Ports, *, suspect: bool = False
+) -> bool:
+    """Whether `driver` serves again, shown by a request that is answered: a
+    module read for blk (`answered`), a ping for eth. Its own console lines
+    cannot be waited for here, since the next command's echo splices into
+    them. `suspect` is the model's FatFs window before the step."""
     for attempt in range(SERVING_TRIES):
         probe = f"{tag}r{attempt}"
         match driver:
@@ -233,7 +250,7 @@ async def serving(m: Machine, driver: Driver, tag: str, ports: Ports) -> bool:
                     m, f"chryso_fs:read_status({probe}, lists).",
                     rf"BLKGONE_{probe.upper()}\|(ok|error|EXIT)",
                 )  # fmt: skip
-                if hit.groups[0] == "ok":
+                if answered(hit.groups[0] or "", suspect=suspect):
                     return True
             case "eth":
                 if await ping(m, probe, ports.take()) == Status.OK:
@@ -482,8 +499,9 @@ class Interpreter:
                 modules=self._modules,
                 ready=self._ready,
             )
+            suspect = model.storage.suspect
             if (driver := settled_restart(step, seen)) is not None and not await serving(
-                m, driver, f"s{n}{driver}", ports
+                m, driver, f"s{n}{driver}", ports, suspect=suspect
             ):
                 raise m.console.fail(f"step {n} {step!r}: {driver} did not serve after its restart")
             if isinstance(step, Reset | CrashPut):
@@ -492,7 +510,7 @@ class Interpreter:
             if isinstance(step, Fault | Restart) and not step.settle:
                 unsettled = step.driver
             for driver in sorted(pending - {unsettled}):
-                if not await serving(m, driver, f"s{n}{driver}", ports):
+                if not await serving(m, driver, f"s{n}{driver}", ports, suspect=suspect):
                     log.warning("driver.unconfirmed", driver=driver, n=n)
                 pending.discard(driver)
             if unsettled is not None and isinstance(seen, Restarted):
