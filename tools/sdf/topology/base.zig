@@ -279,6 +279,8 @@ pub fn build(allocator: std.mem.Allocator, sdf: *SystemDescription, blob: *mod.d
     try fs.serialiseConfig(out_dir);
     try net_system.connect();
     try net_system.serialiseConfig(out_dir);
+    // After the blobs, so pinning the queues cannot change a byte of them.
+    if (spec.fixed_net_queues) _ = try affordances.fixNetQueues(sdf);
     try lwip.connect();
     try lwip.serialiseConfig(out_dir);
 

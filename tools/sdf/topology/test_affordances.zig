@@ -90,3 +90,26 @@ pub fn fallbackPeer(allocator: std.mem.Allocator, sdf: *SystemDescription, root:
         .pd_a_notify = false,
     }));
 }
+
+/// Pin every sDDF net queue at a fixed physical address (W30), allocated
+/// below `paddr_top` exactly as sdfgen's own `MemoryRegion.physical` does.
+/// The capDL loader places an unpinned MR at boot, and the addresses the
+/// Microkit tool prints for such frames in report.txt are not where they
+/// land on QEMU, so only a pinned queue can be read from outside the guest.
+/// The queues are shared memory between PDs and never handed to a device, so
+/// no config blob carries their physical address. Returns how many it pinned;
+/// a topology with none is an error, since the affordance would then be a
+/// silent no-op.
+pub fn fixNetQueues(sdf: *SystemDescription) !usize {
+    var pinned: usize = 0;
+    for (sdf.mrs.items) |*mr| {
+        if (mr.paddr != null or std.mem.indexOf(u8, mr.name, "/net/queue/") == null) continue;
+        const paddr = sdf.paddr_top - mr.size;
+        if (paddr % 0x1000 != 0) return error.UnalignedNetQueue;
+        mr.paddr = paddr;
+        sdf.paddr_top = paddr;
+        pinned += 1;
+    }
+    if (pinned == 0) return error.NoNetQueues;
+    return pinned;
+}

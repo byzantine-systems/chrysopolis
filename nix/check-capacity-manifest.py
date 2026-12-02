@@ -134,6 +134,12 @@ def elements(sdf_dir: Path) -> dict[str, set[str]]:
     return {
         "pds": pds,
         "mrs": {region["name"] for region in system["memory_regions"]},
+        # Placement only: the regions that carry a fixed physical address.
+        "fixed": {
+            region["name"]
+            for region in system["memory_regions"]
+            if "phys_addr" in region
+        },
         "maps": maps,
         "channels": {
             key(sorted([end["pd"], str(end["id"])] for end in channel["ends"]))
@@ -152,6 +158,7 @@ def delta(base_dir: Path, sdf_dir: Path, profile: str) -> None:
     removed = {kind: base[kind] - other[kind] for kind in base}
     expected: dict[str, tuple[int, int, int, int, int, int]] = {
         # added pds, mrs, maps, root-beam channels, root-peer channels, removed mrs
+        # (pinned addresses are checked below, not counted here)
         "restart": (1, 0, 0, 8, 0, 0),
         "fallback": (1, 0, 1, 7, 2, 0),
         "nomap": (0, 0, 0, 8, 0, 2),
@@ -182,6 +189,19 @@ def delta(base_dir: Path, sdf_dir: Path, profile: str) -> None:
         fail(f"{profile}: unexpected channels {sorted(added['channels'])}")
     if removed["pds"] or removed["channels"]:
         fail(f"{profile}: removed {removed['pds'] | removed['channels']}")
+    # restart pins exactly the net queues (fixed_net_queues); no profile
+    # pins anything else or unpins anything production fixes.
+    pinned = {name for name in added["fixed"] if "/net/queue/" in name}
+    if profile == "restart":
+        queues = {name for name in other["mrs"] if "/net/queue/" in name}
+        if not queues or added["fixed"] != queues or pinned != queues:
+            fail(
+                f"restart: pinned {sorted(added['fixed'])}, net queues {sorted(queues)}"
+            )
+    elif added["fixed"]:
+        fail(f"{profile}: pinned {sorted(added['fixed'])}")
+    if removed["fixed"] - removed["mrs"]:
+        fail(f"{profile}: unpinned {sorted(removed['fixed'] - removed['mrs'])}")
     if profile == "nomap":
         if removed["mrs"] != {"root_status", "orchestrator_spec"}:
             fail(f"nomap: removed MRs {sorted(removed['mrs'])}")
@@ -201,6 +221,8 @@ def delta(base_dir: Path, sdf_dir: Path, profile: str) -> None:
     # The manifest names what the SDF delta shows: the crasher or the peer as a
     # PD, the debug channels, and nomap's missing control pages.
     affordances = {"restart_debug"} | affordance_pds
+    if profile == "restart":
+        affordances.add("fixed_net_queues")
     expect(f"{profile} affordances", sorted(affordances), sorted(mo["affordances"]))
     expect("production affordances", [], mb["affordances"])
     expect(f"{profile} control pages", profile != "nomap", mo["control_pages"])

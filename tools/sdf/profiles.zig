@@ -2,8 +2,8 @@
 //!
 //! Pure: no sdfgen, no files. A profile names one fixed topology. production
 //! is the shipped one and carries no test affordance. Each test profile is
-//! production plus named affordances (restart adds the crasher and the debug
-//! channels, fallback the debug channels and the fallback peer, nomap the
+//! production plus named affordances (restart adds the crasher, the debug
+//! channels and fixed addresses for the net queues, fallback the debug channels and the fallback peer, nomap the
 //! debug channels without the control pages). pool is production plus the 16
 //! worker slots, which is not a test affordance: production adopts it once
 //! the pool is qualified. Until then the slots are a reserved tier in every
@@ -51,17 +51,21 @@ pub const Spec = struct {
     crasher: bool,
     restart_debug: bool,
     fallback_peer: bool,
+    /// The sDDF net queues at fixed physical addresses, so the testbed can
+    /// read every hop's head and tail from outside the guest (W30). Placement
+    /// only: no PD, map or channel changes.
+    fixed_net_queues: bool,
     control_pages: bool,
     pool: bool,
 };
 
 pub fn spec(p: Profile) Spec {
     return switch (p) {
-        .production => .{ .cpus = 1, .crasher = false, .restart_debug = false, .fallback_peer = false, .control_pages = true, .pool = false },
-        .restart => .{ .cpus = 1, .crasher = true, .restart_debug = true, .fallback_peer = false, .control_pages = true, .pool = false },
-        .fallback => .{ .cpus = 1, .crasher = false, .restart_debug = true, .fallback_peer = true, .control_pages = true, .pool = false },
-        .nomap => .{ .cpus = 1, .crasher = false, .restart_debug = true, .fallback_peer = false, .control_pages = false, .pool = false },
-        .pool => .{ .cpus = 1, .crasher = false, .restart_debug = false, .fallback_peer = false, .control_pages = true, .pool = true },
+        .production => .{ .cpus = 1, .crasher = false, .restart_debug = false, .fallback_peer = false, .fixed_net_queues = false, .control_pages = true, .pool = false },
+        .restart => .{ .cpus = 1, .crasher = true, .restart_debug = true, .fallback_peer = false, .fixed_net_queues = true, .control_pages = true, .pool = false },
+        .fallback => .{ .cpus = 1, .crasher = false, .restart_debug = true, .fallback_peer = true, .fixed_net_queues = false, .control_pages = true, .pool = false },
+        .nomap => .{ .cpus = 1, .crasher = false, .restart_debug = true, .fallback_peer = false, .fixed_net_queues = false, .control_pages = false, .pool = false },
+        .pool => .{ .cpus = 1, .crasher = false, .restart_debug = false, .fallback_peer = false, .fixed_net_queues = false, .control_pages = true, .pool = true },
     };
 }
 
@@ -69,7 +73,7 @@ pub const SpecError = error{ UnsupportedCpuCount, InvalidCombination };
 
 /// The test affordances a profile adds to production, named as Spec's fields.
 /// control_pages is not one: production has them, and nomap removes them.
-pub const affordance_names = [_][]const u8{ "crasher", "restart_debug", "fallback_peer" };
+pub const affordance_names = [_][]const u8{ "crasher", "restart_debug", "fallback_peer", "fixed_net_queues" };
 
 /// The names of p's affordances, from its spec.
 pub fn affordances(comptime p: Profile) []const []const u8 {
@@ -275,7 +279,7 @@ test "only one CPU is supported" {
 
 test "production is the base every other profile adds to" {
     const base = spec(.production);
-    try std.testing.expect(!base.crasher and !base.restart_debug and !base.fallback_peer and base.control_pages and !base.pool);
+    try std.testing.expect(!base.crasher and !base.restart_debug and !base.fallback_peer and !base.fixed_net_queues and base.control_pages and !base.pool);
     inline for (@typeInfo(Profile).@"enum".fields) |field| {
         const p: Profile = @enumFromInt(field.value);
         if (p != .production) {
