@@ -820,10 +820,13 @@ echo() -> #{workload => ?CHRYSO_NATIVE_WORKLOAD_ECHO, payload => ?ECHO}.
 %% that aims at slot K first makes it the class's only ready slot: every
 %% other owned small slot (the fixture's, adopted by the fleet) is released
 %% and left to drain, then the dispatcher's own routes must name K alone.
+%% A bound that passes first is an error naming what was still in the way,
+%% so the probe stops there instead of faulting whichever slot the
+%% dispatcher routes to (W31).
 sole_route(none, _Small) ->
     ok;
 sole_route(K, Small) ->
-    Probe = fun() ->
+    Step = fun(_Last) ->
         Fleet =
             case chryso_slots:fleet() of
                 #{} = F -> F;
@@ -841,13 +844,17 @@ sole_route(K, Small) ->
             S
          || S := #{phase := P} <- Fleet, S =/= K, P =:= draining orelse P =:= stopping
         ],
-        case Others =:= [] andalso Disrupting =:= [] andalso only_route(K, Small) of
-            true -> {done, ok};
-            false -> wait
+        Routed = only_route(K, Small),
+        Seen = #{others => Others, disrupting => Disrupting, only_route => Routed},
+        case Others =:= [] andalso Disrupting =:= [] andalso Routed of
+            true -> {done, ok, Seen};
+            false -> {wait, Seen}
         end
     end,
-    _ = chryso_test:await(Probe, 200, 900),
-    ok.
+    case chryso_test:await_fold(Step, #{}, 200, 900) of
+        {done, ok, _, _} -> ok;
+        {timeout, Seen, Polls} -> error({sole_route_timeout, K, Polls, Seen})
+    end.
 
 %% The dispatcher's newest routes input names K and no other small slot.
 only_route(K, Small) ->
