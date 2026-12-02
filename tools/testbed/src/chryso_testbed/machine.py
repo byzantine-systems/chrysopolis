@@ -286,7 +286,9 @@ class Machine:
         virtqueues (what the driver made available against what the device
         used) and slirp's connection table. QMP reads change no
         packet's timing, which a capture does. Diagnostic only: it never
-        fails a run, and ends with the console.
+        fails a run, and ends with the console. A snapshot whose QMP reads
+        fail is written with the error instead, and the watch goes on, so a
+        missing file never stands for a missing failure.
         """
         since = self.console.mark()
         seen_ok = False
@@ -299,7 +301,10 @@ class Machine:
                 if ok and seen_ok:
                     continue
                 seen_ok = seen_ok or ok
-                state = await self.net_state()
+                try:
+                    state = await self.net_state()
+                except Exception as err:  # recorded, not raised: see the docstring
+                    state = {"error": repr(err)}
                 path = self.workdir / f"net-state-{next(taken)}.json"
                 path.write_text(json.dumps({"line": hit.text, **state}, indent=1, default=str))
 
