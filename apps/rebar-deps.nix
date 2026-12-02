@@ -14,11 +14,11 @@ let
   packages = with self; {
     telemetry = builder {
       name = "telemetry";
-      version = "1.3.0";
+      version = "1.4.3";
       src = fetchHex {
         pkg = "telemetry";
-        version = "1.3.0";
-        sha256 = "sha256-cBX8iRnb5jdk9LS4epW3wJlr1Tng1Jm+bsnX84dbeeY=";
+        version = "1.4.3";
+        sha256 = "sha256-F6Y1gc8ugyojgof1/mgR6MofMzJJ8Tdq1lMWSjxHcNQ=";
       };
       beamDeps = [ ];
     };
