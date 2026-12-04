@@ -37,7 +37,9 @@ by `chryso_orch_config` and checked here at build time (`orch-release.escript`).
     pool => none,
     pool_device => chryso_pool_files,
     pool_layout => {12, 4, 6},
-    round_ms => 1000,
+    %% A worker is hung after three silent rounds, about 30 s: a busy one on a
+    %% throttled host was seen silent for 22 s (FINDINGS W26).
+    round_ms => 10000,
     round_deadline_ms => 500,
     hang_rounds => 3,
     grace_rounds => 1,

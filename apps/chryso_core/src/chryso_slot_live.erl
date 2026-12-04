@@ -16,7 +16,10 @@ slot's conditions. No clock and no I/O: time arrives as `{tick, Now}`.
 A read is `#{read, root, root_stamp, worker, seq, now}`: the engine's read
 number, Root's row and its page stamp `{root_generation, beam_incarnation,
 seq}`, the worker page as `chryso_slot_observe` reads it, the page's
-`status_seq`, and Root's counter. Reads merge into newest-wins registers, so
+`status_seq`, and Root's counter. It may carry `want`, the identity last
+committed to the slot, which is wanted as if an intent had said so: the
+controller watches whatever the slot lifecycle started, with no message
+between them. Reads merge into newest-wins registers, so
 any order of a set of reads gives one model.
 
 **Serving at G**: the wanted generation `G` is initialized
@@ -50,7 +53,7 @@ restart nothing announced.
 -behaviour(chryso_reconciler).
 
 -export([init/1, observe/2, event/2, plan/1, report/1, phase/1, kind/1, transitions/0, admit/2]).
--export([window/1, want/1, verdict/1]).
+-export([window/1, want/1, verdict/1, hung/1]).
 -export_type([model/0, read/0, want/0, input/0, effect/0]).
 
 -doc "One read of the slot, numbered by the engine.".
@@ -60,7 +63,8 @@ restart nothing announced.
     root_stamp := {non_neg_integer(), non_neg_integer(), non_neg_integer()},
     worker := chryso_slot_observe:worker(),
     seq := non_neg_integer(),
-    now := non_neg_integer()
+    now := non_neg_integer(),
+    want => want()
 }.
 
 -doc "The generation and identity the BEAM wants the slot to run.".
@@ -156,9 +160,12 @@ valid(_K, _Params) ->
 
 -doc """
 Absorb a read: Root's row and the worker's page merge newest-wins, and a
-read numbered after the open round's bump answers it.
+read numbered after the open round's bump answers it. A want it carries is
+taken first.
 """.
 -spec observe(Read :: read(), Model :: model()) -> model().
+observe(#{want := Want} = Read, M) ->
+    observe(maps:remove(want, Read), event({want, Want}, M));
 observe(#{read := N, root := Row, root_stamp := RootStamp, worker := Worker, seq := Seq} = Read, M) ->
     #{root := Root, page := Page, latest := Latest, last_read := Last} = M,
     RootNow = maps:get(now, Read),
@@ -454,10 +461,32 @@ admit(_Intent, _Model) ->
 window(#{window := W}) ->
     W.
 
--doc "The slot's liveness verdict: what the operator reads.".
+-doc """
+The slot's liveness verdict: what the operator reads. `hung` is said only of
+a generation that is running: a slot since stopped reads `unknown`.
+""".
 -spec verdict(Model :: model()) -> chryso_heartbeat:verdict().
-verdict(#{window := W}) ->
-    maps:get(verdict, chryso_heartbeat:report(W)).
+verdict(#{window := W} = M) ->
+    case maps:get(verdict, chryso_heartbeat:report(W)) of
+        hung ->
+            case hung(M) of
+                none -> unknown;
+                _ -> hung
+            end;
+        Verdict ->
+            Verdict
+    end.
+
+-doc "The running generation whose worker reads hung, or `none`.".
+-spec hung(Model :: model()) -> none | pos_integer().
+hung(#{want := #{generation := G}, window := W} = M) ->
+    #{verdict := Verdict} = chryso_heartbeat:report(W),
+    case Verdict =:= hung andalso chryso_heartbeat:generation(W) =:= G andalso serving(M) of
+        true -> G;
+        false -> none
+    end;
+hung(_M) ->
+    none.
 
 -doc "The current want.".
 -spec want(Model :: model()) -> want().

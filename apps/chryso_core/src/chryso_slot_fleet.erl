@@ -22,6 +22,7 @@ states, so the fleet keeps no second copy that could disagree with them:
   Two releases can therefore depend on their order, which is the one way
   slots are coupled (law L2's witness pair).
 - `{reclaim, K}` reaches only a quarantined slot.
+- `{hung, K, G}` (from the pool operator) reaches only a slot ready at `G`.
 - the poison budget (law P1): a workload whose slots were quarantined
   `poison_budget` times is refused `poisoned` by `assign` until
   `{pardon, Workload}`, so one bad assignment cannot quarantine every slot
@@ -262,6 +263,7 @@ kind({to, _, release}) -> intent;
 kind({to, _, reclaim}) -> intent;
 kind({pardon, _}) -> intent;
 kind({to, _, {drain_complete, _}}) -> intent;
+kind({to, _, {hung, _}}) -> intent;
 kind({to, _, {deadline, _}}) -> deadline;
 kind({to, _, _}) -> reply.
 
@@ -323,6 +325,17 @@ admit({drain_complete, K, G}, #{slots := Slots}) ->
             case {chryso_slot_life:phase(L), chryso_slot_life:generation(L)} of
                 {draining, G} -> {ok, ok, [{to, K, {drain_complete, G}}]};
                 _ -> {error, not_draining}
+            end;
+        #{} ->
+            {error, unknown_slot}
+    end;
+admit({hung, K, G}, #{slots := Slots}) ->
+    %% The operator's word that slot K's worker hangs at G.
+    case Slots of
+        #{K := L} ->
+            case {chryso_slot_life:phase(L), chryso_slot_life:generation(L)} of
+                {ready, G} -> {ok, ok, [{to, K, {hung, G}}]};
+                _ -> {error, not_ready}
             end;
         #{} ->
             {error, unknown_slot}

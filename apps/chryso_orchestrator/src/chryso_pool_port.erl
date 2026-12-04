@@ -92,7 +92,8 @@ recovery from a lost wake-up, and a request on it waited 20 s and more.
     root_stamp := {non_neg_integer(), non_neg_integer(), non_neg_integer()},
     worker := chryso_slot_observe:worker(),
     seq := non_neg_integer(),
-    now := non_neg_integer()
+    now := non_neg_integer(),
+    want := none | #{generation := pos_integer(), identity_crc := non_neg_integer()}
 }.
 
 -doc """
@@ -539,6 +540,7 @@ decode(Batch, #{pool := Pool, root := Root}, #{layout := #{classes := Classes} =
         case lists:member(read_slot, Kinds) orelse lists:member(snapshot, Kinds) of
             true ->
                 #{
+                    pool => Pool,
                     knowledge => chryso_observe:view(chryso_root_page:knowledge(Root, [])),
                     slots => list_to_tuple(chryso_pool_page:slots(Pool, Root, Layout))
                 };
@@ -575,14 +577,21 @@ read_answer(snapshot, #{snapshot := Answer}) -> Answer;
 read_answer(completions, #{completions := Answer}) -> Answer.
 
 -spec read_slot(non_neg_integer(), map()) -> read().
-read_slot(K, #{knowledge := Knowledge, slots := Slots}) ->
+read_slot(K, #{pool := Pool, knowledge := Knowledge, slots := Slots}) ->
     {Stamp, Now} =
         case Knowledge of
             unknown -> {{0, 0, 0}, 0};
             #{root_generation := G, beam_incarnation := I, seq := S, now := N} -> {{G, I, S}, N}
         end,
     #{root := Row, worker := Worker, stats := #{status_seq := Seq}} = element(K + 1, Slots),
-    #{root => Row, root_stamp => Stamp, worker => Worker, seq => Seq, now => Now}.
+    #{
+        root => Row,
+        root_stamp => Stamp,
+        worker => Worker,
+        seq => Seq,
+        now => Now,
+        want => chryso_pool_page:committed(Pool, K, tuple_size(Slots))
+    }.
 
 %% Every slot's Root row and page facts from one pool snapshot, and Root's
 %% fence from the same read of its page.

@@ -25,6 +25,11 @@ and the engine's numbered reads, tears and late replies.
   true until a round of that generation closed answered or moved
 - **refusals and losses never hang a slot**: a run whose bumps are all
   refused or lost never reads hung
+- **hung means running**: a slot is named hung exactly when its wanted
+  generation is initialized and its own window reads hung, so a slot since
+  stopped never is
+- **a committed identity is watched**: a read that carries the slot's newest
+  commit is wanted with no intent, and an older commit changes no want
 - **every outcome is reached**: each verdict, each reason that matters, a
   refusal, a loss, a late reply, a generation change mid-round, a
   regression and a future tick, across the drawn runs
@@ -42,6 +47,8 @@ and the engine's numbered reads, tears and late replies.
 | unreadable mapped to `live=false` | prop_live_is_the_verdict |
 | a new generation's `live` starting true | prop_never_live_before_an_answer |
 | a refusal fed as a silent round | prop_refusals_and_losses_never_hang |
+| a stopped slot still named hung | prop_hung_means_running |
+| the want a read carries ignored | prop_a_committed_identity_is_watched |
 | `hang_rounds` of 1 accepted | prop_init_accepts_exactly_the_valid |
 """.
 -include_lib("proper/include/proper.hrl").
@@ -57,6 +64,8 @@ and the engine's numbered reads, tears and late replies.
     prop_live_is_the_verdict/0,
     prop_never_live_before_an_answer/0,
     prop_refusals_and_losses_never_hang/0,
+    prop_hung_means_running/0,
+    prop_a_committed_identity_is_watched/0,
     prop_every_outcome_is_reached/0,
     prop_init_accepts_exactly_the_valid/0
 ]).
@@ -446,6 +455,56 @@ prop_refusals_and_losses_never_hang() ->
         end
     ).
 
+prop_hung_means_running() ->
+    ?FORALL(
+        {P, Actions},
+        case_(),
+        begin
+            Wrong = [
+                {Got, Want}
+             || #{after_model := M} <- run(P, Actions),
+                Want <- [running_hung(M)],
+                Got <- [{chryso_slot_live:hung(M), chryso_slot_live:verdict(M) =:= hung}],
+                Got =/= {Want, Want =/= none}
+            ],
+            ?WHENFAIL(io:format("~p~n", [Wrong]), Wrong =:= [])
+        end
+    ).
+
+%% Restated over the published conditions and the window's own report.
+running_hung(M) ->
+    W = chryso_slot_live:window(M),
+    G = want_gen(M),
+    case {verdict(M), chryso_heartbeat:generation(W), cond_status(initialized, M)} of
+        {hung, G, true} -> G;
+        _ -> none
+    end.
+
+prop_a_committed_identity_is_watched() ->
+    ?FORALL(
+        {P, [First | _] = Gs},
+        {params(), non_empty(list(integer(1, 5)))},
+        begin
+            {ok, M0} = chryso_slot_live:init(P),
+            {_, Steps} = lists:foldl(
+                fun({N, G}, {M, Acc}) ->
+                    Env = (env0())#{root := {live, G}, root_seq := N, gen := G, phase := ready},
+                    Read = read_of(Env, #{
+                        read => N, want => #{generation => G, identity_crc => 0}
+                    }),
+                    {_, E, M1} = chryso_reconciler:step(chryso_slot_live, {observed, Read}, M),
+                    {M1, Acc ++ [{E, want_gen(M1)}]}
+                end,
+                {M0, []},
+                lists:enumerate(Gs)
+            ),
+            [{FirstEffects, _} | _] = Steps,
+            Highest = [lists:max(lists:sublist(Gs, N)) || N <- lists:seq(1, length(Gs))],
+            [G || {bump, _, _, G} <- FirstEffects] =:= [First] andalso
+                [W || {_, W} <- Steps] =:= Highest
+        end
+    ).
+
 %% Params are valid exactly when each key is: slot and grace non-negative,
 %% periods positive, hang_rounds at least 2.
 prop_init_accepts_exactly_the_valid() ->
@@ -507,6 +566,7 @@ prop_every_outcome_is_reached() ->
                     lost,
                     late,
                     regressed,
+                    hung_then_stopped,
                     new_generation_in_round
                 ],
                 ?WHENFAIL(io:format("never reached: ~p~n", [Want -- Seen]), Want -- Seen =:= [])
@@ -528,6 +588,7 @@ outcome(#{input := In, after_model := M}, Before) ->
         [lost || {deadline, _, _} <- [In]] ++
         [late || {reply, Ref, _, _} <- [In], Ref >= 1000000] ++
         [regressed || synced_reason(M) =:= regressed] ++
+        [hung_then_stopped || V =:= hung, cond_status(initialized, M) =/= true] ++
         [
             new_generation_in_round
          || chryso_heartbeat:phase(Before) =:= in_round,
@@ -546,6 +607,11 @@ fixed() ->
         {P,
             Serve(1) ++ [{mode, stall}] ++
                 lists:append(lists:duplicate(5, Round({answer, ok}) ++ [read]))},
+        %% Hung, then another incarnation in Root's row.
+        {P,
+            Serve(1) ++ [{mode, stall}] ++
+                lists:append(lists:duplicate(5, Round({answer, ok}) ++ [read])) ++
+                [{serve_other, 9}, read]},
         %% A regression.
         {P, Serve(1) ++ [read, read, regress, read]},
         %% A refusal.

@@ -57,7 +57,7 @@ NON_NEG = st.integers(0, 2**40)
 TICK = st.just(0) | st.integers(10, 60_000)
 BUDGET = st.just("infinity") | POS
 # The defaults the cross-key rule reads when a document leaves a key out.
-DEFAULT_ROUND_MS, DEFAULT_HANG_ROUNDS, DEFAULT_CLASS_PERIOD_US = 1000, 3, 4000
+DEFAULT_ROUND_MS, DEFAULT_HANG_ROUNDS, DEFAULT_CLASS_PERIOD_US = 10000, 3, 4000
 
 
 def ordered_pair() -> st.SearchStrategy[list[int]]:

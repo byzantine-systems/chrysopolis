@@ -14,6 +14,7 @@ other help, then serves an echo through `chryso_dispatch`, and a fault
 | a fault not backed off (the slot left ready) | a_fault_comes_back_at_a_newer_generation |
 | the adapter dropping the drain notice (the slot never stops) | a_drain_waits_for_work_in_flight |
 | an abandon leaving work in flight unanswered | a_drain_past_its_deadline_is_fenced |
+| a hang report never sent to the fleet | a_hung_worker_is_replaced |
 | a restarted fleet not adopting from the identity | a_restarted_fleet_adopts_and_fences |
 | an adopted slot declared ready at its old generation | a_restarted_fleet_adopts_and_fences |
 """.
@@ -59,7 +60,7 @@ setup() ->
 
 cleanup(Pids) ->
     [kill(P) || P <- Pids],
-    catch kill(whereis(chryso_dispatch)),
+    kill(whereis(chryso_dispatch)),
     ok = chryso_fake_pool:stop().
 
 kill(undefined) ->
@@ -194,6 +195,57 @@ a_restarted_fleet_adopts_and_fences([Fleet | _]) ->
         ?_assertEqual(9, Owner),
         ?_assertEqual({assigned, 0}, Again)
     ].
+
+%% --- hangs ------------------------------------------------------------------------
+
+%% The whole pool tree, so a hang travels from the worker's page through its
+%% controller, the keeper and the operator to the fleet, with no want given.
+hang_setup() ->
+    persistent_term:put({pool_root_bridge, child_base}, 6),
+    {ok, _} = chryso_fake_pool:start(?LAYOUT),
+    {ok, _} = application:ensure_all_started(telemetry),
+    {ok, Root} = chryso_root_port:start_link(pool_root_bridge),
+    {ok, Pool} = chryso_pool_sup:start_link((config())#{
+        round_ms => 40,
+        round_deadline_ms => 30,
+        hang_rounds => 3,
+        grace_rounds => 0,
+        degraded_percent => 50
+    }),
+    [unlink(P) || P <- [Root, Pool]],
+    ok = until(fun chryso_fake_pool:held/0),
+    [ok = chryso_fake_pool:stop_row(K) || K <- [0, 1, 2]],
+    {assigned, 0} = chryso_slots:assign(9, 0),
+    ok = until(fun() -> phase(0) =:= ready end),
+    [Root, Pool].
+
+hang_cleanup([Root, Pool]) ->
+    Ref = monitor(process, Pool),
+    exit(Pool, shutdown),
+    receive
+        {'DOWN', Ref, process, Pool, _} -> ok
+    end,
+    kill(Root),
+    chryso_fake_pool:stop().
+
+hang_test_() ->
+    {foreach, fun hang_setup/0, fun hang_cleanup/1, [
+        fun a_hung_worker_is_replaced/1,
+        fun a_busy_worker_is_left_alone/1
+    ]}.
+
+a_hung_worker_is_replaced(_) ->
+    G0 = gen(0),
+    ok = chryso_fake_pool:mode(0, stall),
+    Back = until(fun() -> phase(0) =:= ready andalso gen(0) > G0 end),
+    ?_assertEqual(ok, Back).
+
+%% Spinning moves progress and answers rounds: 15 rounds change nothing.
+a_busy_worker_is_left_alone(_) ->
+    G0 = gen(0),
+    ok = chryso_fake_pool:mode(0, spin),
+    timer:sleep(600),
+    ?_assertEqual({ready, G0}, {phase(0), gen(0)}).
 
 %% --- drains ------------------------------------------------------------------------
 

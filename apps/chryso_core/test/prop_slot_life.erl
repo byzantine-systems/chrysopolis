@@ -29,6 +29,8 @@ too. Every law is checked after every step.
 | F1 settle | a fault of a ready slot not asking the dispatcher to settle | prop_life_laws (f1) |
 | R1 fence | the stop of an incarnation nobody owns skipped | prop_life_laws (r1) |
 | R3 Root decides | the backoff's own quarantine kept (budget not forced to infinity) | prop_life_laws (r3, l3) |
+| H1 hang | a hang report taken as a fault at once, before the worker stops | prop_life_laws (h1) |
+| H1 hang | a report for another generation accepted | prop_life_laws (h1) |
 | R3 Root decides | leaving quarantine on the intent, before Root's row moves | prop_life_laws (r3) |
 
 `prop_every_move_is_reached` guards against vacuity: each row of
@@ -81,6 +83,7 @@ action() ->
         {1, oneof([gone, observe, observe, observe])},
         {2, {intent, oneof([assign, release, release, reclaim, reclaim, adopt])}},
         {2, drain_complete},
+        {2, {hung, oneof([0, 0, 0, 1])}},
         {1, {stray, range(1, 5)}},
         {4, {tick, oneof([1, 20, 60, 500, 2000])}}
     ]).
@@ -92,7 +95,8 @@ plan() ->
         S,
         frequency([
             {2, resize(S * 3, list(action()))},
-            {1, ?LET(Tail, resize(S * 3, list(action())), to_ready() ++ Tail)}
+            {1, ?LET(Tail, resize(S * 3, list(action())), to_ready() ++ Tail)},
+            {1, ?LET(Tail, resize(S * 3, list(action())), to_ready() ++ [{hung, 0}] ++ Tail)}
         ])
     ).
 
@@ -191,6 +195,8 @@ resolve(drain_complete, #{life := L} = W) ->
     %% The dispatcher's word that the drain's gate opened, for the slot's
     %% generation (or a stale one, now and then, which changes nothing).
     {{drain_complete, chryso_slot_life:generation(L)}, W};
+resolve({hung, Back}, #{life := L} = W) ->
+    {{hung, chryso_slot_life:generation(L) - Back}, W};
 resolve({stray, N}, W) ->
     {{root_reply, {?K, -N}, acted}, W};
 resolve({tick, D}, #{now := Now} = W) ->
@@ -307,7 +313,8 @@ step(Input, #{life := L0, effects := All, moves := Ms, steps := N} = W) ->
     W1 = W#{
         life := L1,
         out := Out,
-        effects := All ++ [kind(E) || E <- Effects],
+        effects := All ++ [kind(E) || E <- Effects] ++
+            [stop_hung || {stop, _, _, _, _} <- Effects, chryso_slot_life:phase(L1) =:= ready],
         moves := Ms ++ chryso_slot_life:moves(L1),
         steps := N + 1,
         seen_gens := Seen
@@ -375,6 +382,7 @@ check(Input, Effects, L0, L1, W0, W1) ->
         {l9, fun() -> l9(Input, Effects, L0) end},
         {g5, fun() -> g5(Effects, L0, L1) end},
         {f1, fun() -> f1(Effects, L0, L1) end},
+        {h1, fun() -> h1(Input, Effects, L0, L1) end},
         {r1, fun() -> r1(Input, Effects, L0, L1, W0) end},
         {r3, fun() -> r3(L0, L1) end}
     ],
@@ -514,6 +522,35 @@ f1(Effects, L0, L1) ->
             [x || {K, _, _, _, _} <- Effects, K =:= commit orelse K =:= start] =:= [],
     Asked andalso Quiet.
 
+%% H1: a hang report at a ready slot's generation may only send its STOP, and
+%% any other report does exactly what an answer to nothing does. A slot that
+%% served is faulted while its row is still live only when its page failed.
+h1(Input, Effects, L0, L1) ->
+    Report =
+        case Input of
+            {hung, G} ->
+                {E2, L2} = chryso_slot_life:step({answered, stray}, L0),
+                case {chryso_slot_life:phase(L0), chryso_slot_life:generation(L0)} of
+                    {ready, G} ->
+                        chryso_slot_life:moves(L1) =:= chryso_slot_life:moves(L2) andalso
+                            [E || E <- Effects -- E2, element(1, E) =/= arm, not stops(E, G)] =:=
+                                [];
+                    _ ->
+                        {Effects, chryso_slot_life:view(L1)} =:= {E2, chryso_slot_life:view(L2)}
+                end;
+            _ ->
+                true
+        end,
+    #{root := Root, worker := Worker, gen := Gen} = chryso_slot_life:view(L1),
+    Served = [x || {From, fault, backoff} <- chryso_slot_life:moves(L1), From =:= ready],
+    Stopped =
+        Served =:= [] orelse Root =/= #{state => live, slot_generation => Gen} orelse
+            maps:get(phase, Worker, none) =:= failed,
+    Report andalso Stopped.
+
+stops({stop, _, _, G, _}, G) -> true;
+stops(_, _) -> false.
+
 %% R1: nothing is committed or started while the row the life last read
 %% shows another incarnation live, and an unassigned slot that sees one live
 %% stops it. Judged on the life's own read: a commit planned from an older
@@ -604,7 +641,7 @@ prop_every_move_is_reached() ->
                 ),
                 Missing =
                     (chryso_slot_life:transitions() -- Moves) ++
-                        ([commit, start, stop, reclaim, settle, arm] -- Kinds),
+                        ([commit, start, stop, stop_hung, reclaim, settle, arm] -- Kinds),
                 ?WHENFAIL(io:format("never reached: ~p~n", [lists:usort(Missing)]), Missing =:= [])
             end
         )

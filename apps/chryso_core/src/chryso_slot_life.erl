@@ -15,6 +15,7 @@ slot, so a slot never reads a sibling.
 | `{committed, Ref, Crc}`, `{commit_refused, Ref, Why}` | the port's answer to a commit, with the identity's CRC |
 | `{root_reply, Ref, acted \\| retry \\| {refused, Why}}` | Root's answer to a START or STOP |
 | `{deadline, Ref}` | a command's deadline passed with no answer |
+| `{hung, G}` | the pool operator's word that the worker at generation `G` hangs |
 
 Effects: `{commit, K, Ref, G, Workload}`, `{start, K, Ref, G, Fence}`,
 `{stop, K, Ref, G, Fence}`, `{reclaim, K, Ref, G, Fence}`, `{drain | abandon
@@ -53,7 +54,10 @@ page) when Root's row shows that commit live or quarantined. It then starts
 as an assignment does: the live old incarnation is STOPped before anything
 is committed, and the new generation is above every one seen (law R1). An
 unassigned slot whose row is live runs an incarnation nobody owns, and is
-STOPped too. A release moves a ready slot to
+STOPped too. A ready slot whose worker hangs is STOPped at its generation, and
+nothing else changes until Root's row shows it stopped: that is the fault, so
+its requests are settled only once its worker can act on none of them (law
+H1). A draining slot that hangs has its drain deadline. A release moves a ready slot to
 `draining` and tells the dispatcher to drain it (B6.9). The dispatcher
 answers `{drain_complete, G}` only once its gate opens (`chryso_drain`),
 and the slot moves to `stopping`. A drain past its deadline moves to
@@ -88,6 +92,10 @@ Laws (`prop_slot_life`), each with the planted defect that breaks it:
 - R1: no commit or START goes to a slot while Root's row shows an
   incarnation other than the committed one live (the stop of an unowned
   incarnation skipped)
+- H1: a hang report stops a ready slot at the reported generation and does
+  nothing else: no phase moves and nothing is settled while the worker may
+  still run, and a report for another generation or phase changes nothing
+  (the report taken as a fault at once)
 - R3: the slot moves to `quarantined` only when Root's row is quarantined,
   and leaves only once it is not (the backoff's own quarantine kept)
 """.
@@ -128,6 +136,7 @@ Laws (`prop_slot_life`), each with the planted defect that breaks it:
     | {root_reply, term(), acted | retry | {refused, atom()}}
     | {answered, term()}
     | {drain_complete, pos_integer()}
+    | {hung, pos_integer()}
     | {deadline, term()}.
 
 -doc "One effect.".
@@ -163,6 +172,8 @@ Laws (`prop_slot_life`), each with the planted defect that breaks it:
     notify := none | drain | abandon | settle,
     settle_at := none | integer(),
     reclaim := boolean(),
+    %% The worker at `gen` hangs, so the slot is to be stopped.
+    hung := boolean(),
     %% When the slot last became ready; `started_at` is when that start began.
     ready_at := none | non_neg_integer(),
     retry_at := none | integer(),
@@ -196,6 +207,7 @@ new(K, #{start_deadline_ms := D, command_ms := C, backoff := BC} = Config, Now) 
         notify => none,
         settle_at => none,
         reclaim => false,
+        hung => false,
         ready_at => none,
         retry_at => none,
         backoff => B,
@@ -273,6 +285,7 @@ view(L) ->
             notify,
             settle_at,
             reclaim,
+            hung,
             ready_at,
             now
         ],
@@ -320,6 +333,8 @@ take(release, #{phase := ready, now := Now, config := C} = L) ->
     move(scale_down, draining, L#{drain_at := Now + D, notify := drain});
 take({drain_complete, G}, #{phase := draining, gen := G} = L) ->
     move(drain_complete, stopping, L#{drain_at := none});
+take({hung, G}, #{phase := ready, gen := G} = L) ->
+    L#{hung := true};
 take(reclaim, #{phase := quarantined} = L) ->
     %% RECLAIM_SLOT goes to Root; the slot leaves quarantine when Root's
     %% row does (law R3).
@@ -372,12 +387,13 @@ move(Event, unassigned, #{phase := From, moves := Ms} = L) ->
     L#{
         phase := unassigned,
         moves := [{From, Event, unassigned} | Ms],
+        hung := false,
         notify := none,
         settle_at := none,
         drain_at := none
     };
 move(Event, To, #{phase := From, moves := Ms} = L) ->
-    L#{phase := To, moves := [{From, Event, To} | Ms]}.
+    L#{phase := To, moves := [{From, Event, To} | Ms], hung := false}.
 
 %% --- judging the latest snapshot and the clock -----------------------------------
 
@@ -566,6 +582,8 @@ want(#{root := #{state := live, slot_generation := Old}, gen := G} = L) when Old
 want(#{phase := P, root := #{state := live, slot_generation := G}, gen := G}) when
     P =:= backoff; P =:= stopping
 ->
+    {stop, G};
+want(#{phase := ready, hung := true, root := #{state := live, slot_generation := G}, gen := G}) ->
     {stop, G};
 want(#{phase := quarantined, root := #{state := live, slot_generation := G}, gen := G}) ->
     {stop, G};

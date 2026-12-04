@@ -4,11 +4,12 @@ The pool operator's model, a `chryso_reconciler` callback module: keep one
 slot controller running for each slot of the layout, restart a crashed one
 after a per-slot exponential backoff (`chryso_backoff`), and quarantine a
 slot that crashes past its budget until someone revives it. It only ever
-starts controllers; stopping belongs to Root and the supervisor.
+starts controllers; stopping belongs to Root and the supervisor. A worker that
+hangs is reported to the slot lifecycle, which stops it.
 
 | Input | Meaning |
 |---|---|
-| `{observed, #{read, children := Children \| unreadable, live := Verdicts}}` | a reading numbered by the engine: the slot supervisor's children as `[{Slot, Incarnation}]`, and each slot's liveness verdict |
+| `{observed, #{read, children := Children \| unreadable, live := Verdicts}}` | a reading numbered by the engine: the slot supervisor's children as `[{Slot, Incarnation}]`, each slot's liveness verdict, and the generation each hung slot runs |
 | `{started, Slot, Ref, Incarnation}` | a start this model asked for came up |
 | `{start_failed, Slot, Ref, Why}` | it was refused: one failure for the slot's backoff |
 | `{deadline, Slot, Ref}` | no answer in time: the outcome is unknown until the next readable observation |
@@ -31,8 +32,10 @@ Conditions: per slot, `controller` (true while running, unknown while a
 start is out or the children are unreadable, false with reason `absent`,
 `backing_off`, `quarantined`); for the pool, `degraded`, true when more
 than `degraded_percent` of the slots read hung. `repair_allowed/1` is its
-negation, for the stop decisions that come later: when many slots hang at
-once the cause is likely shared, and restarting them would not help.
+negation: when many slots hang at once the cause is likely shared, and
+restarting them would not help, so a hung slot is reported only while it holds.
+Each readable reading reports each hung slot it shows once, so a lost report is
+made again from the next.
 `ready/1` holds when every slot runs.
 
 | Phase | observed, tick, crashed, revive, recovered | started, start_failed, deadline |
@@ -55,7 +58,8 @@ once the cause is likely shared, and restarting them would not help.
     {observed, #{
         read := pos_integer(),
         children := [{non_neg_integer(), non_neg_integer()}] | unreadable,
-        live := #{non_neg_integer() => atom()}
+        live := #{non_neg_integer() => atom()},
+        hung => #{non_neg_integer() => pos_integer()}
     }}
     | {started, non_neg_integer(), pos_integer(), non_neg_integer()}
     | {start_failed, non_neg_integer(), pos_integer(), atom()}
@@ -65,9 +69,14 @@ once the cause is likely shared, and restarting them would not help.
     | {revive, non_neg_integer()}
     | {recovered, #{non_neg_integer() => [non_neg_integer()]} | unreadable}.
 
--doc "A start for the engine to perform, and its deadline.".
+-doc """
+A start or a hang report (slot, reference, generation) for the engine to
+perform, and its deadline.
+""".
 -type effect() ::
-    {start_child, non_neg_integer(), pos_integer()} | {arm, pos_integer(), non_neg_integer()}.
+    {start_child, non_neg_integer(), pos_integer()}
+    | {report_hung, non_neg_integer(), term(), pos_integer()}
+    | {arm, term(), non_neg_integer()}.
 
 -doc "The operator's state.".
 -opaque model() :: #{
@@ -88,6 +97,8 @@ once the cause is likely shared, and restarting them would not help.
     %% The newest reading's number: an older reading moves no slot.
     last_read := non_neg_integer(),
     live := #{non_neg_integer() => atom()},
+    %% The hung slots of the last readable reading, until they are reported.
+    hung := #{non_neg_integer() => pos_integer()},
     next_ref := pos_integer(),
     conds := #{non_neg_integer() | pool => chryso_cond:conds()}
 }.
@@ -114,6 +125,7 @@ init(#{slots := Slots, backoff := Policy, start_deadline_ms := D, degraded_perce
             readable => false,
             last_read => 0,
             live => #{},
+            hung => #{},
             next_ref => 1,
             conds => #{}
         }}
@@ -147,8 +159,10 @@ of a set of readings gives one model.
 observe(#{read := N, children := Children}, #{last_read := Last} = M) when N < Last ->
     learn(Children, M);
 observe(#{read := N, children := unreadable, live := Live}, M) ->
-    M#{readable := false, live := Live, last_read := N};
-observe(#{read := N, children := Children, live := Live}, #{slots := Slots, out := Out} = M) ->
+    M#{readable := false, live := Live, hung := #{}, last_read := N};
+observe(#{read := N, children := Children, live := Live} = Reading, M) ->
+    #{slots := Slots, out := Out} = M,
+    Hung = maps:with(maps:keys(Slots), maps:get(hung, Reading, #{})),
     Found = maps:from_list(Children),
     Slots1 = maps:map(
         fun(K, _State) ->
@@ -160,7 +174,9 @@ observe(#{read := N, children := Children, live := Live}, #{slots := Slots, out 
         end,
         Slots
     ),
-    (learn(Children, M))#{slots := Slots1, readable := true, live := Live, last_read := N}.
+    (learn(Children, M))#{
+        slots := Slots1, readable := true, live := Live, hung := Hung, last_read := N
+    }.
 
 %% The incarnations a readable reading saw.
 -spec learn([{non_neg_integer(), non_neg_integer()}] | unreadable, model()) -> model().
@@ -251,7 +267,10 @@ event({recovered, Windows}, #{slots := Slots, backoff := B} = M) when is_map(Win
     end,
     M#{backoff := maps:fold(Replay, B, Windows)}.
 
--doc "Start each absent slot that is free to start, then publish conditions.".
+-doc """
+Start each absent slot that is free to start, report the hung slots of the
+last reading unless the pool is degraded, then publish conditions.
+""".
 -spec plan(Model :: model()) -> {[effect()], model()}.
 plan(#{readable := false} = M) ->
     {[], publish(M)};
@@ -274,7 +293,20 @@ plan(#{slots := Slots, backoff := B, now := Now} = M) ->
         {[], M},
         lists:sort(maps:keys(Slots))
     ),
-    {lists:append(lists:reverse(Effects)), publish(M1)}.
+    {lists:append(lists:reverse(Effects)) ++ reports(M1), publish(M1#{hung := #{}})}.
+
+%% One report per hung slot, named after the reading that showed it.
+-spec reports(model()) -> [effect()].
+reports(#{hung := Hung, last_read := N, now := Now, params := #{start_deadline_ms := D}} = M) ->
+    case repair_allowed(M) of
+        true ->
+            lists:append([
+                [{report_hung, K, {hung, K, N}, G}, {arm, {hung, K, N}, Now + D}]
+             || {K, G} <- lists:sort(maps:to_list(Hung))
+            ]);
+        false ->
+            []
+    end.
 
 %% Free to start: neither quarantined nor held back.
 -spec free(non_neg_integer(), non_neg_integer(), chryso_backoff:backoff()) -> boolean().

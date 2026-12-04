@@ -193,9 +193,18 @@ run({Order, Params, Actions}) ->
     ),
     #{fleet => F, alone => Alone, fleet_effects => FE, alone_effects => AE, verdicts => Verdicts}.
 
-%% The verdict straight from the window, not through `verdict/1`.
+%% The verdict straight from the window and the conditions, not through
+%% `verdict/1`: hung only while the wanted generation runs.
 verdict_of(M) ->
-    maps:get(verdict, chryso_heartbeat:report(chryso_slot_live:window(M))).
+    case maps:get(verdict, chryso_heartbeat:report(chryso_slot_live:window(M))) of
+        hung ->
+            case status(initialized, M) of
+                true -> hung;
+                _ -> unknown
+            end;
+        Verdict ->
+            Verdict
+    end.
 
 status(Type, M) ->
     #{conditions := Cs} = chryso_slot_live:report(M),

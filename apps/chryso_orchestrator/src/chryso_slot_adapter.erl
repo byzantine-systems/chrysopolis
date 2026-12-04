@@ -3,7 +3,8 @@
 The `chryso_controller_adapter` of one slot's liveness controller
 (`chryso_slot_live`): it reads the slot through `chryso_pool_port`, sends
 round bumps through it, and keeps the slot's want across a controller
-restart.
+restart. Each read carries the slot's last committed identity as its want, so
+the controller watches whatever the slot lifecycle started.
 
 A bump that was never sent or whose answer was lost is no outcome: its
 deadline settles it as `issue_lost`. A read that was lost feeds nothing, so

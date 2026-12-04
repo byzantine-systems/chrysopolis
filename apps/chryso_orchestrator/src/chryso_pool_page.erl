@@ -78,7 +78,7 @@ Laws (`prop_pool_page`):
   snapshot
 """.
 
--export([slots/3, completions/2, identities/2, wants/2, report/2]).
+-export([slots/3, completions/2, identities/2, committed/3, wants/2, report/2]).
 -export_type([layout/0, slot/0, stats/0, reject/0, want_spec/0, window/0, completion/0]).
 
 -doc """
@@ -197,6 +197,24 @@ identity(K, Class, Bytes) ->
         _ ->
             none
     end.
+
+-doc """
+The generation and CRC of the identity last committed to slot `K` of `Slots`,
+as its header states them, or `none`. The seal is not recomputed: the worker
+checks it, and only a worker that took it reports this CRC.
+""".
+-spec committed(Pool :: binary(), K :: non_neg_integer(), Slots :: pos_integer()) ->
+    none | #{generation := pos_integer(), identity_crc := non_neg_integer()}.
+committed(Pool, K, Slots) when byte_size(Pool) =:= Slots * ?PER_SLOT ->
+    Bytes = binary:part(Pool, 2 * Slots * ?PAGE + K * ?IDENTITY, ?IDENTITY),
+    case chryso_abi_codec:worker_identity_header_from_binary(Bytes) of
+        #{slot := K, generation := G, crc32 := Crc} when G > 0 ->
+            #{generation => G, identity_crc => Crc};
+        _ ->
+            none
+    end;
+committed(_Pool, _K, _Slots) ->
+    none.
 
 -spec window(binary()) -> window().
 window(Bytes) when Bytes =:= ?ZERO_PAGE ->

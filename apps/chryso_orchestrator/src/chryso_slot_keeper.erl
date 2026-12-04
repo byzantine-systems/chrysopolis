@@ -13,12 +13,13 @@ so the operator places them on its own clock.
 | Request | Answer |
 |---|---|
 | `start_request(K)` | `{started, Incarnation}`, or `{start_failed, Why}` |
-| `read_request()` | `#{children, crashes, windows, live}` |
+| `read_request()` | `#{children, crashes, windows, live, hung}` |
 
 `children` lists `{Slot, Incarnation}` for every live controller, `crashes`
 the newest crash per slot as `{Slot, Incarnation, AgeMs}`, `windows` every
-kept crash age per slot, and `live` each live slot's liveness verdict, or
-`unknown` when its controller did not answer in time.
+kept crash age per slot, `live` each live slot's liveness verdict, or
+`unknown` when its controller did not answer in time, and `hung` the running
+generation of each slot whose verdict is `hung`.
 
 A restarted keeper adopts the controllers the slot supervisor still runs,
 numbering them afresh. Crash history does not survive it.
@@ -43,7 +44,8 @@ numbering them afresh. Crash history does not survive it.
     children := [{non_neg_integer(), pos_integer()}],
     crashes := [{non_neg_integer(), pos_integer(), non_neg_integer()}],
     windows := #{non_neg_integer() => [non_neg_integer()]},
-    live := #{non_neg_integer() => chryso_heartbeat:verdict()}
+    live := #{non_neg_integer() => chryso_heartbeat:verdict()},
+    hung := #{non_neg_integer() => pos_integer()}
 }.
 
 -type state() :: #{
@@ -137,20 +139,22 @@ handle_info(_Msg, S) ->
 -spec read(state()) -> read().
 read(#{running := Running, crashes := Crashes}) ->
     Now = now_ms(),
+    Verdicts = #{K => verdict(K) || K := _ <- Running},
     #{
         children => lists:sort([{K, Inc} || K := {_, _, Inc} <- Running]),
         crashes => lists:sort([{K, Inc, Now - At} || K := [{Inc, At} | _] <- Crashes]),
         windows => #{K => [Now - At || {_, At} <- List] || K := List <- Crashes},
-        live => #{K => verdict(K) || K := _ <- Running}
+        live => #{K => V || K := {V, _} <- Verdicts},
+        hung => #{K => G || K := {_, G} <- Verdicts, is_integer(G)}
     }.
 
 %% The controller never blocks, so a short call is enough. One that is busy
 %% dying or restarting answers nothing, and reads as unknown.
--spec verdict(non_neg_integer()) -> chryso_heartbeat:verdict().
+-spec verdict(non_neg_integer()) -> {chryso_heartbeat:verdict(), none | pos_integer()}.
 verdict(K) ->
     case chryso_controller:ask(chryso_slots:name(K), model, ?VERDICT_MS) of
-        {reply, Model} -> chryso_slot_live:verdict(Model);
-        unknown -> unknown
+        {reply, Model} -> {chryso_slot_live:verdict(Model), chryso_slot_live:hung(Model)};
+        unknown -> {unknown, none}
     end.
 
 -spec now_ms() -> integer().

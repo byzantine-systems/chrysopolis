@@ -8,7 +8,11 @@ reads its crash record back.
 
 - **exactly one**: a start never goes out for a slot whose controller is
   running in the world, so no slot ever has two
-- **never stops**: the only effects are starts and their deadlines
+- **never stops**: the only effects are starts, hang reports and their
+  deadlines
+- **hang reports**: a readable reading reports exactly the hung slots it
+  shows, each at its generation, and none while the pool is degraded; nothing
+  else reports
 - **convergence**: answering every start and reading the children again,
   past every backoff, leaves each slot running or quarantined, and a
   further reading plans nothing (a fixpoint)
@@ -42,6 +46,8 @@ reads its crash record back.
 | an old incarnation's crash counted | prop_a_stale_crash_is_the_identity |
 | unreadable children read as none, so every slot starts | prop_unreadable_starts_nothing |
 | `>=` for `>` at the degraded threshold | prop_the_degraded_guard |
+| a hung slot reported while the pool is degraded | prop_hang_reports |
+| a report repeated on every input | prop_hang_reports |
 | a refused backoff policy accepted | prop_init_accepts_exactly_the_valid |
 | a repeated slot accepted | prop_init_accepts_exactly_the_valid |
 | a percent above 100 accepted | prop_init_accepts_exactly_the_valid |
@@ -58,6 +64,7 @@ reads its crash record back.
     prop_a_stale_crash_is_the_identity/0,
     prop_unreadable_starts_nothing/0,
     prop_the_degraded_guard/0,
+    prop_hang_reports/0,
     prop_init_accepts_exactly_the_valid/0,
     prop_every_outcome_is_reached/0
 ]).
@@ -132,6 +139,7 @@ prop_never_stops() ->
              || #{effects := E} <- Steps,
                 X <- E,
                 element(1, X) =/= start_child,
+                element(1, X) =/= report_hung,
                 element(1, X) =/= arm
             ],
             ?WHENFAIL(io:format("~p~n", [Other]), Other =:= [])
@@ -433,6 +441,37 @@ prop_the_degraded_guard() ->
         end
     ).
 
+prop_hang_reports() ->
+    ?FORALL(
+        {P, Actions},
+        case_(),
+        begin
+            Steps = run(P, Actions),
+            Slots = maps:get(slots, P),
+            Pairs = [
+                {[{K, G} || {report_hung, K, _, G} <- E], expected_reports(In, Slots, P)}
+             || #{input := In, effects := E} <- Steps
+            ],
+            Wrong = [Pair || {Got, Want} = Pair <- Pairs, Got =/= Want],
+            collect(
+                lists:any(fun({Got, _}) -> Got =/= [] end, Pairs),
+                ?WHENFAIL(io:format("~p~n", [Wrong]), Wrong =:= [])
+            )
+        end
+    ).
+
+expected_reports({observed, #{children := Cs, live := Live}}, Slots, P) when is_list(Cs) ->
+    Hung = [K || K <- Slots, maps:get(K, Live, unknown) =:= hung],
+    case length(Hung) * 100 > maps:get(degraded_percent, P) * length(Slots) of
+        true -> [];
+        false -> [{K, generation(K)} || K <- Hung]
+    end;
+expected_reports(_, _, _) ->
+    [].
+
+%% The generation the simulated pool runs slot K at.
+generation(K) -> K + 1.
+
 pool_status(M) ->
     #{conditions := #{pool := C}} = chryso_pool_set:report(M),
     chryso_cond:status(degraded, C).
@@ -485,7 +524,8 @@ prop_every_outcome_is_reached() ->
                 unreadable,
                 adopted,
                 degraded,
-                not_degraded
+                not_degraded,
+                reported
             ],
             ?WHENFAIL(io:format("never reached: ~p~n", [Want -- Seen]), Want -- Seen =:= [])
         end
@@ -517,8 +557,9 @@ outcomes(P, Steps) ->
                 chryso_pool_set:slot(K, B) =:= absent
             ] ++
             [degraded || pool_status(M) =:= true] ++
-            [not_degraded || pool_status(M) =:= false]
-     || #{input := In, before := B, after_model := M} <- Steps
+            [not_degraded || pool_status(M) =:= false] ++
+            [reported || {report_hung, _, _, _} <- E]
+     || #{input := In, before := B, after_model := M, effects := E} <- Steps
     ]).
 
 as_tuple(T) when is_tuple(T) -> T;
@@ -641,7 +682,9 @@ pick(N, #{slots := Slots}) ->
 
 %% A reading of the world now, numbered after every reading so far.
 observation_of(#{children := C, live := Live, reads := R} = Env) ->
-    {{observed, #{read => R + 1, children => lists:sort(maps:to_list(C)), live => Live}}, Env#{
+    Hung = #{K => generation(K) || K := hung <- Live},
+    Children = lists:sort(maps:to_list(C)),
+    {{observed, #{read => R + 1, children => Children, live => Live, hung => Hung}}, Env#{
         reads := R + 1
     }}.
 
