@@ -25,6 +25,8 @@ completions read. `{echo, N}` on an image whose publish loses its
 notification (pool-quiet-image) needs the tick for every echo; `{spin,
 Chunks}` on pool-image needs it to finish a job longer than one wake's
 bounded batches, since the worker returns with the job still queued.
+`{early, Work}` publishes before the START, so the work waits for a worker
+that does not exist yet.
 
 `lifecycle/4` starts the orchestrator itself with the pool on and drives
 the slot lifecycle (`chryso_slot_fleet`) through its API alone: assign one
@@ -179,7 +181,8 @@ script(F, Slot, Gen, Slots, Layout, ChildBase) ->
 Print `POOL.<TAG>` with one record per step of the notification script on
 slot `Slot`, through a bare `chryso_pool_port` whose scan tick runs every
 `ScanMs` (0 for none), publishing `Work`: `{echo, N}` (at most 13 echoes,
-so none is full) or `{spin, Chunks}` (one spin of that many chunks).
+so none is full) or `{spin, Chunks}` (one spin of that many chunks), once the
+worker is ready, or before the START for `{early, Work}`.
 """.
 -spec notified(
     atom(),
@@ -187,8 +190,8 @@ so none is full) or `{spin, Chunks}` (one spin of that many chunks).
     {non_neg_integer(), non_neg_integer()},
     non_neg_integer(),
     non_neg_integer(),
-    {echo, 1..13} | {spin, pos_integer()}
-) -> ok.
+    Work | {early, Work}
+) -> ok when Work :: {echo, 1..13} | {spin, pos_integer()}.
 notified(Tag, Slot, {Small, Large}, ChildBase, ScanMs, Work) ->
     Name = chryso_test:tag(Tag),
     ok = chryso_orch:load_modules(),
@@ -209,7 +212,22 @@ notified(Tag, Slot, {Small, Large}, ChildBase, ScanMs, Work) ->
     chryso_test:emit_run("POOL." ++ Name, Records, 0).
 
 notify_script(Slot, Gen, Slots, Layout, ChildBase, Work) ->
-    {N, Workload, Payload, Want} = work(Work),
+    {Order, Kind} = order(Work),
+    {N, Workload, Payload, Want} = work(Kind),
+    Publish = fun() ->
+        [
+            port(
+                chryso_pool_port:publish_request(Slot, Gen, #{
+                    id => Id,
+                    workload => Workload,
+                    deadline => 0,
+                    kind => work,
+                    payload => Payload
+                })
+            )
+         || Id <- lists:seq(1, N)
+        ]
+    end,
     %% The port opens its channel on its own; a commit sent before is
     %% not_sent, so the first one that is sent is the probe's answer.
     {Commit, _} = await(fun() ->
@@ -218,6 +236,7 @@ notify_script(Slot, Gen, Slots, Layout, ChildBase, Work) ->
             Sent -> Sent
         end
     end),
+    Early = [A || early <- [Order], A <- Publish()],
     Start =
         case chryso_ctl:start_slot(ChildBase + Slot, Gen) of
             {ok, CtlResult} ->
@@ -229,20 +248,9 @@ notify_script(Slot, Gen, Slots, Layout, ChildBase, Work) ->
                 error
         end,
     {Ready, Tries} = await(fun() -> ready(Slot, Gen, Slots, Layout) end),
-    Published = [
-        port(
-            chryso_pool_port:publish_request(Slot, Gen, #{
-                id => Id,
-                workload => Workload,
-                deadline => 0,
-                kind => work,
-                payload => Payload
-            })
-        )
-     || Id <- lists:seq(1, N)
-    ],
+    Published = Early ++ [A || ready <- [Order], A <- Publish()],
     Accepted = length([ok || {ok, _} <- Published]),
-    {Entries, Waited} = await(fun() -> arrived(Slot, N) end, polls(Work)),
+    {Entries, Waited} = await(fun() -> arrived(Slot, N) end, polls(Kind)),
     Got =
         case Entries of
             false -> last_entries(Slot);
@@ -283,6 +291,10 @@ last_entries(Slot) ->
         #{window := #{entries := Entries}} -> [E || {_, #{}} = E <- Entries];
         _ -> []
     end.
+
+%% When the work goes out: before the slot's START, or once its worker is ready.
+order({early, Work}) -> {early, Work};
+order(Work) -> {ready, Work}.
 
 %% What to publish for each kind of work, and the answer each must carry:
 %% an echo answers its payload, a spin answers nothing.

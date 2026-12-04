@@ -50,6 +50,11 @@ notification, and drives slot 3 through a bare `chryso_pool_port` with its
 scan tick on (`chryso_pool:notified/6`): every echo published must come back,
 woken only by the tick's hints. pool-notification-negative runs the same with
 the tick off, and must fail because no completion arrived.
+
+pool-early-smoke is the other arrival order: on the same image the requests
+are published before the slot's START, so they wait for a worker that does not
+exist yet, and all must come back. pool-early-negative turns the tick off and
+must fail because none arrived, since the worker never reads its journal unasked.
 """
 
 from __future__ import annotations
@@ -351,6 +356,41 @@ async def pool_notification_negative(ctx: Context) -> None:
     if re.search(required, got) is None:
         raise ScenarioFailure(f"pool-quiet-image without a tick did not fail as predicted: {got}")
     ctx.record("pool-notification-negative", predicted=required, got=got)
+
+
+#: The notification script's echoes, published before the slot's START.
+EARLY_WORK = f"{{early, {{echo, {NOTIFY_COUNT}}}}}"
+
+
+@registry.scenario("pool-early-smoke", group=GROUP, timeout=1200)
+async def pool_early(ctx: Context) -> None:
+    """Requests published before their worker starts are all answered, in
+    order, with no notification but the tick's."""
+    pool = ctx.abi.pool
+    if pool is None:
+        raise ScenarioFailure("the ABI names no pool")
+    failures = [*default_failures(ctx.abi), slot_events(pool)]
+    async with ctx.boot("pool-quiet-image", failures=failures) as m:
+        await run_pool_notified(ctx, m, NOTIFY_SCAN_MS, EARLY_WORK)
+
+
+@registry.scenario("pool-early-negative", group="isolated", timeout=1200)
+async def pool_early_negative(ctx: Context) -> None:
+    """With the scan tick off, a worker never sees work published before it."""
+    pool = ctx.abi.pool
+    if pool is None:
+        raise ScenarioFailure("the ABI names no pool")
+    required = rf"arrived: count is 0, expected {NOTIFY_COUNT}"
+    got = "passed"
+    failures = [*default_failures(ctx.abi), slot_events(pool)]
+    async with ctx.boot("pool-quiet-image", failures=failures) as m:
+        try:
+            await run_pool_notified(ctx, m, 0, EARLY_WORK)
+        except ScenarioFailure as failure:
+            got = str(failure).split("\n", 1)[0]
+    if re.search(required, got) is None:
+        raise ScenarioFailure(f"early work without a tick did not fail as predicted: {got}")
+    ctx.record("pool-early-negative", predicted=required, got=got)
 
 
 #: A spin longer than one wake's batches (8 batches of 16 chunks).

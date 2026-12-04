@@ -20,6 +20,12 @@ internals:
 - P6 (committed): the port's committed set is the slots it committed since it
   last started; a killed port starts empty.
 
+`prop_publish_and_start_commute` is the arrival-order law (B6.12): on a fresh
+slot, publish then start gives the same completions, in the same order, as
+start then publish, as long as a scan follows. It splits the publishes around
+the start at every point, with scans before the start or not, under every
+wake mode, and judges the window against the requests themselves.
+
 | Planted defect | Caught by |
 |---|---|
 | a commit's ok answered `{refused, ok}` | prop_port_keeps_its_promises (P3) |
@@ -27,12 +33,14 @@ internals:
 | the scan skipping a committed slot | prop_port_keeps_its_promises (P2) |
 | a commit ok not adding its slot | prop_port_keeps_its_promises (P6) |
 | the committed set kept across a port restart | prop_port_keeps_its_promises (P6) |
+| a slot dropped from the scan once a hint was answered | prop_publish_and_start_commute |
 
 `prop_every_answer_is_reached` is the reachability claim behind those laws.
 """.
 -include_lib("proper/include/proper.hrl").
 
 -export([prop_port_keeps_its_promises/0, prop_every_answer_is_reached/0]).
+-export([prop_publish_and_start_commute/0]).
 -export([initial_state/0, command/1, precondition/2, next_state/3, postcondition/3]).
 -export([commit/1, start/1, publish/2, ack/1, wake_mode/2, scan/0, read/0, kill_port/0]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
@@ -96,6 +104,45 @@ reached(Want) ->
             ?WHENFAIL(io:format("never reached: ~p (seen ~p)~n", [Missing, Seen]), Missing =:= [])
         end
     ).
+
+%% Early of the Early + Late publishes go out before the start. The early ones
+%% meet a slot with no worker, so only a later wake can serve them.
+prop_publish_and_start_commute() ->
+    ?FORALL(
+        {{Early, Late}, Scans, Mode},
+        {split(), range(0, 2), oneof([normal, quiet, coalesce])},
+        begin
+            setup(),
+            N = Early + Late,
+            ok = commit(0),
+            ok = wake_mode(0, Mode),
+            Before = [publish(0, Id) || Id <- lists:seq(1, Early)],
+            _ = [scan() || _ <- lists:seq(1, Scans)],
+            ok = start(0),
+            After = [publish(0, Id) || Id <- lists:seq(Early + 1, N)],
+            _ = scan(),
+            #{0 := #{window := #{entries := Entries}}} = read(),
+            teardown(),
+            Got = [{Seq, Id, P} || {Seq, #{request_id := Id, payload := P}} <- Entries],
+            Want = [{Id, Id, payload(Id)} || Id <- lists:seq(1, N)],
+            ?WHENFAIL(
+                io:format("published ~p~ngot ~p~nwant ~p~n", [Before ++ After, Got, Want]),
+                aggregate(
+                    [order(Early, Late), {mode, Mode}, {scanned_first, Scans > 0}],
+                    Before ++ After =:= [{ok, Seq} || Seq <- lists:seq(1, N)] andalso
+                        Got =:= Want
+                )
+            )
+        end
+    ).
+
+%% At most the 13 requests the journal takes with no ack.
+split() ->
+    ?LET(N, range(1, ?CAP - ?RESERVE), ?LET(Early, range(0, N), {Early, N - Early})).
+
+order(0, _) -> start_first;
+order(_, 0) -> publish_first;
+order(_, _) -> split.
 
 %% Long enough to fill one slot's journal: a full answer needs 13 accepted
 %% publishes to one slot, and plain command lists stop near a dozen commands
