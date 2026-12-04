@@ -613,7 +613,8 @@ drain_script(Ref, {Small, _Large}, Chunks) ->
     Answer =
         receive
             {spin, A} -> A
-        after 180000 -> timeout
+            %% Longer than submit's own bound, so its answer always wins.
+        after 240000 -> timeout
         end,
     Owner =
         case chryso_slots:fleet() of
