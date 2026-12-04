@@ -45,6 +45,11 @@ slot from its identity, stopping the old incarnation and serving at a newer
 generation. pool-reset-negative uses disk-nc-reset-no-adopt, whose fleet
 adopts nothing, and must fail because the slot has no owner.
 
+pool-hang-smoke runs a worker's `stall` workload, which shows no life, and
+holds the pool to stopping that slot and bringing it back at a newer
+generation. pool-hang-negative uses disk-nc-hang-ignored, whose lifecycle drops
+the report, and must fail because the generation never rises.
+
 pool-notification-smoke boots pool-quiet-image, whose publish loses its
 notification, and drives slot 3 through a bare `chryso_pool_port` with its
 scan tick on (`chryso_pool:notified/6`): every echo published must come back,
@@ -77,6 +82,7 @@ from chryso_testbed.pool import (
     judge,
     judge_drain,
     judge_fault_matrix,
+    judge_hang,
     judge_lifecycle,
     judge_notified,
     judge_requests,
@@ -721,3 +727,62 @@ async def pool_reset_negative(ctx: Context) -> None:
     if re.search(required, got) is None:
         raise ScenarioFailure(f"the non-adopting fleet did not fail as predicted: {got}")
     ctx.record("pool-reset-negative", predicted=required, got=got)
+
+
+HANG_REF = 6161
+
+
+async def run_pool_hang(ctx: Context, m: Machine) -> None:
+    pool = ctx.abi.pool
+    if pool is None:
+        raise ScenarioFailure("the ABI names no pool")
+    async with ctx.step("fixture"), asyncio.timeout(400):
+        end = await m.console.wait(FIXTURE_END)
+        if "|done" not in end.text:
+            raise m.console.fail(f"the fixture stopped: {end.text}")
+    await booted(ctx, m)
+    small = pool.classes[0].count
+    call = (
+        f"chryso_pool:hang(hang, {{{small}, {pool.slots - small}}}, {pool.child_base}, {HANG_REF})."
+    )
+    async with ctx.step("hang"), asyncio.timeout(readiness_deadline(pool) * 2 + 600):
+        result = await probes.run(m, call, "POOL.HANG")
+        records = slot_records(result)
+        problems = judge_hang(records)
+        if problems:
+            raise m.console.fail(f"the hang broke a rule: {problems}")
+    slots = {r.kind: dict(r.fields) for r in records}
+    ctx.record("hang", slot=slots["assign"]["slot"], generation=slots["replaced"]["generation"])
+
+
+@registry.scenario("pool-hang-smoke", group=GROUP, timeout=1800)
+async def pool_hang(ctx: Context) -> None:
+    """A worker that shows no life is stopped and its slot comes back at a
+    newer generation, with nothing it held answered as done."""
+    pool = ctx.abi.pool
+    if pool is None:
+        raise ScenarioFailure("the ABI names no pool")
+    failures = [*default_failures(ctx.abi), slot_events(pool, ("ctl-start", "ctl-stop"))]
+    async with ctx.boot("pool-image", failures=failures) as m:
+        await run_pool_hang(ctx, m)
+
+
+@registry.scenario("pool-hang-negative", group="isolated", timeout=1800)
+async def pool_hang_negative(ctx: Context) -> None:
+    """A lifecycle that drops the hang report (disk-nc-hang-ignored) leaves the
+    hung worker in place."""
+    pool = ctx.abi.pool
+    if pool is None:
+        raise ScenarioFailure("the ABI names no pool")
+    required = r"replaced: generation is (\d+), expected above \1\D"
+    got = "passed"
+    failures = [*default_failures(ctx.abi), slot_events(pool, ("ctl-start", "ctl-stop"))]
+    disk = ctx.settings.disks["nc-hang-ignored"]
+    async with ctx.boot("pool-image", disk=disk, failures=failures) as m:
+        try:
+            await run_pool_hang(ctx, m)
+        except ScenarioFailure as failure:
+            got = str(failure).split("\n", 1)[0]
+    if re.search(required, got) is None:
+        raise ScenarioFailure(f"the hang-ignoring lifecycle did not fail as predicted: {got}")
+    ctx.record("pool-hang-negative", predicted=required, got=got)

@@ -54,6 +54,7 @@
             nc-drain-fence-only = "${config.packages.disk-nc-drain-fence-only}";
             nc-settle-skip = "${config.packages.disk-nc-settle-skip}";
             nc-reset-no-adopt = "${config.packages.disk-nc-reset-no-adopt}";
+            nc-hang-ignored = "${config.packages.disk-nc-hang-ignored}";
           };
           abi = "${../interfaces/generated/system-abi.json}";
           qemu = "${pkgs.qemu}/bin/qemu-system-aarch64";

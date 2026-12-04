@@ -1159,6 +1159,18 @@
           });
         };
 
+        # Negative control for pool-hang-smoke: the slot lifecycle drops the
+        # operator's hang report, so the hung worker is never stopped.
+        disk-nc-hang-ignored = mkDisk {
+          name = "chrysopolis-fat-nc-hang-ignored.img";
+          core = config.packages.core-modules.overrideAttrs (old: {
+            postPatch = (old.postPatch or "") + ''
+              substituteInPlace src/chryso_slot_life.erl --replace-fail \
+                'L#{hung := true};' 'L;'
+            '';
+          });
+        };
+
         # Bring-up image (console + clock + heap, no ERTS).
         default = withImageTests (mkSel4Image {
           imgName = "sel4-beam-image";

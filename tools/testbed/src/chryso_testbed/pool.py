@@ -786,6 +786,40 @@ def judge_fault_matrix(records: Sequence[frames.Frame]) -> list[str]:
     return problems
 
 
+#: The steps of `chryso_pool:hang/4`, in order (pool-hang-smoke).
+HANG_STEPS = ("assign", "stalled", "replaced", "answers", "echo", "replay")
+
+#: Every step's fixed fields for a hung worker that was stopped and replaced:
+#: the stall answers `unknown`, since the worker took it and never finished.
+HANG_TABLE: dict[str, dict[str, str]] = {
+    "assign": {"result": "assigned"},
+    "stalled": {"in_flight": "true"},
+    "replaced": {},
+    "answers": {"stall": "unknown"},
+    "echo": {"answer": "ok", "payload": "match"},
+    "replay": {"result": "match"},
+}
+#: What the echo behind the stall may answer: `unknown` if the worker took it
+#: before it was stopped, `retry` if not. It ran in neither case.
+BEHIND = ("unknown", "retry")
+
+
+def judge_hang(records: Sequence[frames.Frame]) -> list[str]:
+    """What separates the probe's records from a hang that was recovered (law
+    H1): every step once with its fixed fields, the echo behind the stall never
+    answered as done, and the slot back at a newer generation."""
+    problems: list[str] = []
+    seen = _by_step(records, HANG_STEPS, problems)
+    _held_to(seen, HANG_STEPS, HANG_TABLE, problems)
+    before, after = _generation(seen.get("assign")), _generation(seen.get("replaced"))
+    if before is None or after is None or after <= before:
+        problems.append(f"replaced: generation is {after}, expected above {before}")
+    behind = seen.get("answers", {}).get("behind")
+    if behind not in BEHIND:
+        problems.append(f"answers: behind is {behind}, expected one of {', '.join(BEHIND)}")
+    return problems
+
+
 #: The steps of each boot of the reset smoke.
 RESET_BEFORE_STEPS = ("assign", "pending")
 RESET_AFTER_STEPS = ("adopt", "echo", "replay")

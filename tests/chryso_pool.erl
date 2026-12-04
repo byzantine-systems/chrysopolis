@@ -42,7 +42,11 @@ drain a generous deadline, so the spin must answer `ok` before the slot
 stops; `timeout` mode gives it 2 s against a spin far longer, so the slot
 must be fenced and the spin answer `unknown`.
 
-Apart from `lifecycle/4` and `drain/4`, the orchestrator's modules are loaded, never
+`hang/4` runs the native `stall` workload, which neither moves progress nor
+answers rounds, with the liveness settings the orchestrator ships, and waits
+for the slot to come back at a newer generation.
+
+Apart from `lifecycle/4`, `drain/4` and `hang/4`, the orchestrator's modules are loaded, never
 started, so the probes take neither `/dev/chrysoctl` nor a controller with
 them.
 """.
@@ -50,7 +54,7 @@ them.
 -include("orchestrator_abi.hrl").
 
 -export([slots/4, requests/4, notified/6, lifecycle/4, drain/4]).
--export([fault_matrix/4, before_reset/4, after_reset/4]).
+-export([fault_matrix/4, before_reset/4, after_reset/4, hang/4]).
 
 -define(POOL, "/dev/chrysopool").
 %% The echo's payload, checked byte for byte in the completion.
@@ -828,6 +832,54 @@ matrix_script(Ref, {Small, _Large}, ChildBase) ->
     ].
 
 echo() -> #{workload => ?CHRYSO_NATIVE_WORKLOAD_ECHO, payload => ?ECHO}.
+
+%% More chunks than a small worker's budget runs in any test.
+-define(STALL_CHUNKS, 10000000).
+
+-doc """
+Print `POOL.<TAG>` with one record per step of a hang on a pool of `Small`
+small and `Large` large slots whose slot 0 is Root child `ChildBase`, for
+workload `Ref`: a stall in flight with an echo behind it, the slot back ready at
+a newer generation, what the two answered, and a fresh echo.
+""".
+-spec hang(atom(), {non_neg_integer(), non_neg_integer()}, non_neg_integer(), pos_integer()) -> ok.
+hang(Tag, {Small, Large}, ChildBase, Ref) ->
+    Name = chryso_test:tag(Tag),
+    ok = chryso_orch:ensure([
+        {pool, on},
+        {pool_layout, {Small, Large, ChildBase}},
+        {start_deadline_ms, 60000},
+        {pool_resync_ms, 200}
+    ]),
+    chryso_test:emit_run("POOL." ++ Name, hang_script(Ref, Small), 0).
+
+hang_script(Ref, Small) ->
+    Assigned = chryso_slots:assign(Ref, 0),
+    K =
+        case Assigned of
+            {assigned, Slot} -> Slot;
+            _ -> none
+        end,
+    {_, _, _} = await_ready(K),
+    G1 = slot_gen(K),
+    ok = sole_route(K, Small),
+    Stall = async(#{
+        workload => ?CHRYSO_NATIVE_WORKLOAD_STALL, payload => <<?STALL_CHUNKS:32/little>>
+    }),
+    InFlight = await_pending(K),
+    Behind = async(echo()),
+    G2 = await_back(K, G1),
+    Answers = [{stall, answer(collect(Stall))}, {behind, answer(collect(Behind))}],
+    ok = await_routed_at(K, G2),
+    Echo = chryso_dispatch:submit(0, echo(), 60000),
+    [
+        {assign, [{result, element(1, Assigned)}, {slot, slot_or(K)}, {generation, G1}]},
+        {stalled, [{in_flight, InFlight}]},
+        {replaced, [{generation, G2}]},
+        {answers, Answers},
+        {echo, [{answer, answer(Echo)}, {payload, payload(Echo)}]},
+        {replay, [{result, replay_result(chryso_slots:fleet_replay())}]}
+    ].
 
 %% The dispatcher routes work to any ready slot of the class, so a probe
 %% that aims at slot K first makes it the class's only ready slot: every
